@@ -1,0 +1,31 @@
+--- codec.c.src
++++ codec.c.src
+@@ -50,7 +50,7 @@
+ /* note what a slot holds */
+ int kind_label(struct rec *r)
+ {
+-	if (r->len > SLOT_MAX) return note("overrun", r->len);
++	if (r->len > SLOT_MAX) return note("overflow", r->len);
+ 	if (r->kind == 0) return note("free", 0);
+ 	return note("used", r->kind);
+ }
+@@ -73,7 +73,7 @@
+ 	if (n > SLOT_MAX) return -1;
+ 	r->buf = p;
+ 	r->len = n;
+-	r->flags = clamp_to(n, 0, 255) & 0xff;
++	r->flags = (int)fold16(p, n) & 0xff;
+ 	return scale(n, 5, 2);
+ }
+ 
+--- demo.h
++++ demo.h
+@@ -3,7 +3,7 @@
+ #define DEMO_H
+ 
+ #define SLOT_MAX   100          /* longest payload a slot accepts */
+-#define NOTE_LIMIT 25000        /* larger values are clipped */
++#define NOTE_LIMIT 250000       /* larger values are clipped */
+ 
+ struct rec {
+ 	int kind;                   /* 0 = free slot */

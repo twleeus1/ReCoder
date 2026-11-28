@@ -1,0 +1,399 @@
+"""The runner: generate variants -> compile and score the CU in copies (parallel, hash cache) -> improvement candidates and beam combinations. The real src is never touched."""
+import os, re, sys, json, time, hashlib, shutil, subprocess
+from concurrent.futures import ProcessPoolExecutor
+from . import core
+from .core import TARGETS, SP, P, db, now
+from . import patterns as PT
+
+# ---------------------------------------------------------------- applying text
+LEGACY_GUESS = '\ucd94\uc815'            # state value written by early versions (kept readable)
+
+def read_src(t, srcdir=None):
+    d = srcdir or core.srcroot(t)
+    return {f: open(d + '/' + f).read() for f, _ in core.src_files(t, srcdir)}
+
+def make_ctx(t, fn, files):
+    name = core.src_name(t, fn)
+    for f in sorted(files, key=lambda f: (f.replace('.src', '').endswith('.h'), f)):
+        L = files[f].split('\n'); r = core.find_func(L, name)
+        if r:
+            is_cpp = core.cu_of_src(t, f) is None or TARGETS[t]['cus'].get(core.cu_of_src(t, f), '').endswith('.cpp')
+            return PT.Ctx(t, fn, name, f, L, r[0], r[1], files, is_cpp)
+    return None
+
+def apply_variant(t, files, ctx, v):
+    """A new dict with one variant applied to files (file name -> text); the whole dict, not only the changed files."""
+    F = dict(files)
+    own = ctx.all
+    if v.lines is not None:
+        own = own[:ctx.a] + v.lines + own[ctx.b + 1:]
+    new_b = ctx.a + (len(v.lines) if v.lines is not None else ctx.b - ctx.a + 1) - 1
+    F[ctx.fname] = '\n'.join(own)
+    for f, cal, G in v.other:
+        L = F[f].split('\n'); r = core.find_func(L, cal)
+        if not r: raise ValueError('other func not found')
+        L = L[:r[0]] + G + L[r[1] + 1:]; F[f] = '\n'.join(L)
+        if f == ctx.fname:   # same file: locate the wanted function again
+            rr = core.find_func(L, ctx.name); ctx_a, new_b = rr if rr else (ctx.a, new_b)
+    for rx, rep in v.gsubs:
+        for f in F:
+            if f == ctx.fname:
+                L = F[f].split('\n'); r = core.find_func(L, ctx.name) or (ctx.a, new_b)
+                pre = re.sub(rx, rep, '\n'.join(L[:r[0]])); post = re.sub(rx, rep, '\n'.join(L[r[1] + 1:]))
+                F[f] = '\n'.join([x for x in (pre, '\n'.join(L[r[0]:r[1] + 1]), post)])
+            else:
+                F[f] = re.sub(rx, rep, F[f])
+    return F
+
+def diff_files(base, F): return {f: s for f, s in F.items() if base.get(f) != s}
+
+def jhash(t, cu, mods, extra=''):
+    h = hashlib.sha1(('%s|%s|%s|' % (t, cu, extra)).encode())
+    for f in sorted(mods): h.update(f.encode()); h.update(mods[f].encode())
+    return h.hexdigest()[:16]
+
+# ---------------------------------------------------------------- evaluation (worker process)
+def evaluate(job):
+    """job = (t, cu, mods, fns, extra, base) -> result dict (cached)."""
+    t, cu, mods, fns, extra, base = job
+    from . import fcmp
+    h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d' % fcmp.VERSION)   # a new comparer version invalidates the cache
+    c = core.db().execute('select result from cache where hash=?', (h,)).fetchone()
+    if c:
+        r = json.loads(c[0]); r['cached'] = True; return h, r
+    w = '%s/work/%s/v_%s_%d' % (SP, t, h, os.getpid())
+    shutil.rmtree(w, ignore_errors=True)
+    subprocess.run(['cp', '-al', base, w], check=True)
+    err = None
+    for f, s in mods.items():
+        p = w + '/src/' + f
+        if os.path.lexists(p): os.unlink(p)
+        open(p, 'w').write(s)
+        dst = dict(core.src_files(t, w + '/src')).get(f)
+        if dst: err = err or core.gen_one(t, p, w + '/' + dst, f)
+    if err: r = dict(error='gen: ' + err)
+    else:
+        if os.path.lexists(w + '/out'): shutil.rmtree(w + '/out')
+        o, e = core.compile_cu(t, w, cu, extra)
+        if e: r = dict(error='cc: ' + e)
+        else:
+            s = core.score(t, o, cu, fns)
+            r = dict(match=s['match'], total=s['total'], numgap=s['numgap'], line=len(s['linebad']),
+                     linebad=s['linebad'], fdiff=s['fdiff'], exact=s['exact'], align=s['align'], notes=s['notes'],
+                     funcs={k: v for k, v in s['funcs'].items()})
+            if 'weak' in s: r['weak'] = s['weak']
+    if not os.environ.get('RECODER_KEEP'): shutil.rmtree(w, ignore_errors=True)
+    con = core.db()
+    for _ in range(5):
+        try: con.execute('insert or replace into cache values(?,?)', (h, json.dumps(r))); con.commit(); break
+        except Exception: time.sleep(0.5)
+    return h, r
+
+def pool(jobs, J):
+    if not jobs: return []
+    with ProcessPoolExecutor(J) as ex: return list(ex.map(evaluate, jobs))
+
+# ---------------------------------------------------------------- baseline and the functions table
+_OCU = {}
+def orig_cu_funcs(t):
+    """Original ELF: CU file name -> set of function symbols (from .debug_aranges)."""
+    if t in _OCU: return _OCU[t]
+    if not core.feat(t, 'dwarf'): _OCU[t] = {}; return {}        # no debug information in the original: functions missing per CU are estimated by status from the address range
+    from elftools.elf.elffile import ELFFile
+    f = open(core.orig(t), 'rb'); e = ELFFile(f); dw = e.get_dwarf_info()
+    ar = dw.get_aranges(); names = {}
+    for cu in dw.iter_CUs():
+        n = cu.get_top_DIE().attributes.get('DW_AT_name')
+        if n: names[cu.cu_offset] = os.path.basename(n.value.decode())
+    st = e.get_section_by_name('.symtab'); r = {}
+    for s in st.iter_symbols():
+        if s['st_info']['type'] != 'STT_FUNC' or not s['st_size']: continue
+        off = ar.cu_offset_at_addr(s['st_value'] & ~1)
+        if off in names: r.setdefault(names[off], set()).add(s.name)
+    _OCU[t] = r; f.close(); return r
+
+def norm(n): return re.sub(r'\.(constprop|part|isra)\.\d+', r'.\1', n)
+
+def baseline(t, cus=None, J=8, store=True):
+    base = core.base_dir(t); cus = cus or list(TARGETS[t]['cus'])
+    res = pool([(t, cu, {}, (), '', base) for cu in cus], J)
+    out = {}
+    oc = orig_cu_funcs(t)
+    for cu, (h, r) in zip(cus, res):
+        if 'error' in r: print('baseline %s %s: %s' % (t, cu, r['error'])); continue
+        out[cu] = r
+    if core.feat(t, 'weakpass', False):
+        # weak symbols (the linker keeps one copy): when the copy of another CU matches the original, the mismatch of this CU is a 'foreign copy' (same rule as status.grade)
+        okw = {k for r in out.values() for k, v in r['funcs'].items() if core.is_ok(v[2])}
+        for cu, r in out.items():
+            for k in r.get('weak', ()):
+                v = r['funcs'].get(k)
+                if v and v[2] == 'DIFF' and k in okw: r['funcs'][k] = (v[0], v[1], 'FOREIGN'); r['total'] -= 1
+    RANK = {'match': 5, 'guess': 5, LEGACY_GUESS: 5, 'align': 4, 'renum': 3, 'diff': 2, 'foreign': 1}; best = {}; wp = core.feat(t, 'weakpass', False)
+    for cu in [c for c in cus if c in out]:
+        r = out[cu]
+        if not store: continue
+        con = db(); src = TARGETS[t]['cus'][cu].split('/')[-1]
+        have = {norm(k) for k in r['funcs']}
+        for k, v in r['funcs'].items():
+            st = {'MATCH': 'match', 'ALIGN': 'align', 'RENUM': 'renum', 'FOREIGN': 'foreign'}.get(v[2], 'diff')
+            old = con.execute('select state, note from functions where target=? and func=?', (t, k)).fetchone()
+            if old and old[0] in ('guess', LEGACY_GUESS) and st == 'match': st = 'guess'
+            if wp:                                           # the same name in several CUs (weak symbol): keep the best verdict seen in this scan
+                if RANK.get(st, 0) <= best.get(k, 0): continue
+                best[k] = RANK.get(st, 0)
+            note = old[1] if old else None; auto = ('alignment only', 'clone number differs', '\uc815\ub82c\ub9cc \ub2e4\ub984', '\ud074\ub860 \ubc88\ud638 \ub2e4\ub984')     # automatic notes (cause of align, renum) are refreshed, hand-written notes kept
+            if not note or note.startswith(auto): note = (r.get('notes') or {}).get(k) if st in ('align', 'renum', 'diff') else None
+            con.execute('insert into functions(target,cu,func,base,state,osize,rsize,diff,note,updated) values(?,?,?,?,?,?,?,?,?,?) '
+                        'on conflict(target,func) do update set cu=excluded.cu, base=excluded.base, state=excluded.state, osize=excluded.osize, '
+                        'rsize=excluded.rsize, diff=excluded.diff, note=excluded.note, updated=excluded.updated',
+                        (t, cu, k, core.src_name(t, k), st, v[0], v[1], None, note, now()))
+        for k in sorted(oc.get(src, ())):
+            if norm(k) not in have and not k.startswith(('__', '_GLOBAL_')) and '.' not in k.replace('.part', '').replace('.constprop', '').replace('.isra', ''):
+                con.execute('insert into functions(target,cu,func,base,state,updated) values(?,?,?,?,?,?) on conflict(target,func) '
+                            'do update set state=excluded.state, updated=excluded.updated', (t, cu, k, core.base_name(k), 'missing', now()))
+        # remove old entries that are not in this baseline (changed symbol numbers and the like)
+        keep = set(r['funcs']) | {k for k in oc.get(src, ()) if norm(k) not in have}
+        for k, st0 in con.execute('select func, state from functions where target=? and cu=?', (t, cu)).fetchall():
+            if wp and (k in best or st0 in ('foreign', 'missing')): continue      # rows recorded from another CU or managed by prov (foreign copies, target-level missing)
+            if k not in keep: con.execute('delete from functions where target=? and func=?', (t, k))
+        con.commit()
+    return out
+
+def fill_diff_lines(t, J=8):
+    """Refresh the diff line counts of the functions table - mismatching functions only."""
+    base = core.base_dir(t); con = db(); jobs = []
+    for cu in TARGETS[t]['cus']:
+        fns = tuple(r[0] for r in con.execute("select func from functions where target=? and cu=? and state='diff'", (t, cu)))
+        if fns: jobs.append((t, cu, {}, fns, '', base))
+    for h, r in pool(jobs, J):
+        for fn, v in r.get('fdiff', {}).items():
+            con.execute('update functions set diff=?, osize=?, rsize=? where target=? and func=?', (v[2], v[0], v[1], t, fn))
+    con.commit()
+
+# ---------------------------------------------------------------- search
+def key(r, fn):
+    fd = r.get('fdiff', {}).get(fn); d = fd[2] if fd else 10 ** 6
+    st = r.get('funcs', {}).get(fn); m = 1 if (st and core.is_ok(st[2])) else 0
+    return (r['match'], -d, -r['numgap'], -r['line']), d
+
+def new_matches(b, r):
+    """Functions that did not match in the baseline and are MATCH after the variant (symbol names; .part/.constprop numbers ignored)."""
+    was = {norm(k) for k, v in b.get('funcs', {}).items() if core.is_ok(v[2])}
+    return [k for k, v in r.get('funcs', {}).items() if core.is_ok(v[2]) and norm(k) not in was]
+
+def touched_funcs(t, files, F, names):
+    """Those of names (symbols) whose body the variant changed (function text compared per file)."""
+    out = []
+    for k in names:
+        nm = core.src_name(t, k)
+        for f in F:
+            if F[f] == files.get(f): continue
+            A = files[f].split('\n'); B_ = F[f].split('\n'); ra = core.find_func(A, nm); rb = core.find_func(B_, nm)
+            if ra and rb and A[ra[0]:ra[1] + 1] != B_[rb[0]:rb[1] + 1]: out.append(k); break
+    return out
+
+def classify(b, r, fn, touched=None):
+    """touched: newly matching functions that the variant edited (None = the old rule). When only the CU match count rises and no edited
+    function newly matches (and the function diff did not shrink either) the result is 'illusory' - an effect of alignment nops /
+    literal-pool alignment of the functions that follow."""
+    if 'error' in r: return 'error', None
+    kb, db_ = key(b, fn); kr, dr = key(r, fn)
+    if r['match'] < b['match']: return 'worse', dr
+    if r['match'] > b['match']:
+        if touched is None or touched or dr < db_: return 'better', dr
+        return 'illusory', dr
+    if dr < db_:
+        return ('better' if (r['numgap'] <= b['numgap'] and r['line'] <= b['line']) else 'mixed'), dr
+    if dr == db_ and (r['numgap'] < b['numgap'] or r['line'] < b['line']) and r['numgap'] <= b['numgap'] and r['line'] <= b['line']:
+        return 'better', dr
+    return 'same' if dr == db_ else 'worse', dr
+
+def gen_variants(ctx, pats=None):
+    """Variants per pattern. When the same name (pattern@site) appears again the later ones get #1, #2 ... appended
+    (the site tag is the first 32 characters of the line, so two similar lines collide and show/apply/combinations would always pick the first). The first keeps its name."""
+    out = []
+    for name in (pats or PT.ORDER):
+        seen = {}
+        try:
+            for v in PT.PATTERNS[name](ctx):
+                k = seen.get(v.name, 0); seen[v.name] = k + 1
+                if k: v.site = '%s#%d' % (v.site, k)
+                out.append(v)
+        except Exception as e:
+            print('  ! pattern %s: %s' % (name, e), file=sys.stderr)
+    return out
+
+from .srctext import call_added, _KW          # (kept here under their old names)
+
+def judge(t, files, F, b, r, fn):
+    """(result, dr, newly matching functions, edited newly matching functions). With added calls the result is 'risky' instead of better/mixed (never an automatic candidate)."""
+    if 'error' in r: return 'error', None, [], []
+    nm = new_matches(b, r); tc = touched_funcs(t, files, F, nm) if nm else []
+    if any(core.base_name(k) == core.base_name(fn) for k in nm) and not tc: tc = [k for k in nm if core.base_name(k) == core.base_name(fn)]
+    c, dr = classify(b, r, fn, tc)
+    if c in ('better', 'mixed') and call_added(files, F): c = 'risky'
+    return c, dr, nm, tc
+
+def record(t, fn, pat, h, b, r, res, dr, nm=(), tc=()):
+    db_ = key(b, fn)[1]
+    db().execute('insert into attempts(target,func,pattern,src_hash,cu_before,cu_after,fdiff_before,fdiff_after,numgap_d,line_d,result,at,newmatch,touched) '
+                 'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                 (t, fn, pat, h, b['match'], r.get('match'), db_, dr, (r['numgap'] - b['numgap']) if 'numgap' in r else None,
+                  (r['line'] - b['line']) if 'line' in r else None, res if 'error' not in r else 'error:' + r['error'][:120], now(),
+                  ','.join(nm), ','.join(tc)))
+
+def run(t, fns=None, J=12, beam=3, pats=None, quiet=False, combos=True):
+    t0 = time.time(); base = core.base_dir(t); files = read_src(t, base + '/src')
+    con = db()
+    if not fns:
+        fns = [r[0] for r in con.execute("select func from functions where target=? and state='diff' order by cu, func", (t,))]
+    else:
+        fns = [resolve(t, f) for f in fns]
+    byf = {}
+    for fn in fns:
+        row = con.execute('select cu from functions where target=? and func=?', (t, fn)).fetchone()
+        ctx = make_ctx(t, fn, files)
+        if not row or not ctx: print('skip %s (no CU / source position)' % fn); continue
+        byf[fn] = (row[0], ctx)
+    cus = sorted(set(c for c, _ in byf.values()))
+    B = {}
+    for cu, (h, r) in zip(cus, pool([(t, cu, {}, tuple(f for f in byf if byf[f][0] == cu), '', base) for cu in cus], J)):
+        B[cu] = r
+    jobs = []; meta = []
+    for fn, (cu, ctx) in byf.items():
+        seen = set()
+        for v in gen_variants(ctx, pats):
+            try: F = apply_variant(t, files, ctx, v)
+            except Exception as e: continue
+            mods = diff_files(files, F)
+            if not mods: continue
+            h = jhash(t, cu, mods, '|' + fn + '|' + os.path.basename(base))
+            if h in seen: continue
+            seen.add(h)
+            jobs.append((t, cu, mods, (fn,), '', base)); meta.append((fn, cu, v))
+    print('%s: %d functions, %d variants, %d parallel jobs' % (t, len(byf), len(jobs), J), flush=True)
+    res = pool(jobs, J)
+    good = {}; stats = {}; ill = {}; metaF = {}
+    for (fn, cu, v), j, (h, r) in zip(meta, jobs, res): metaF[h] = j[2]
+    for (fn, cu, v), (h, r) in zip(meta, res):
+        F = dict(files); F.update(metaF.get(h, {}))
+        c, dr, nm, tc = judge(t, files, F, B[cu], r, fn)
+        record(t, fn, v.name, h, B[cu], r, c, dr, nm, tc)
+        stats[c] = stats.get(c, 0) + 1
+        if c == 'illusory': ill.setdefault(fn, []).append((v.name, nm))
+        if c in ('better', 'mixed'): good.setdefault(fn, []).append((key(r, fn)[0], v, r, c))
+    con.commit()
+    # beam: combinations of the top 2-3 candidates
+    if combos:
+        cjobs = []; cmeta = []; mods_of = {}
+        for fn, L in good.items():
+            L.sort(key=lambda x: x[0], reverse=True)
+            top = [x[1] for x in L[:beam]]
+            cu, ctx = byf[fn]
+            combs = [(a, b) for i, a in enumerate(top) for b in top[i + 1:]] + ([tuple(top[:3])] if len(top) >= 3 else [])
+            for cmb in combs[:4]:
+                F = combine(t, files, fn, [v.name for v in cmb])
+                if F is None: continue
+                mods = diff_files(files, F)
+                cjobs.append((t, cu, mods, (fn,), '', base)); cmeta.append((fn, cu, '+'.join(v.name for v in cmb)))
+                mods_of[(fn, cmeta[-1][2])] = mods
+        if cjobs:
+            print('combination %d' % len(cjobs), flush=True)
+            for (fn, cu, nm), (h, r) in zip(cmeta, pool(cjobs, J)):
+                F = dict(files); F.update(mods_of[(fn, nm)])
+                c, dr, nmt, tc = judge(t, files, F, B[cu], r, fn)
+                record(t, fn, nm, h, B[cu], r, c, dr, nmt, tc); stats[c] = stats.get(c, 0) + 1
+                if c == 'illusory': ill.setdefault(fn, []).append((nm, nmt))
+                if c in ('better', 'mixed'):
+                    good.setdefault(fn, []).append((key(r, fn)[0], type('V', (), {'name': nm, 'risky': False})(), r, c))
+            con.commit()
+    dt = time.time() - t0
+    print('result: %s  (%.0f s)' % (' '.join('%s=%d' % kv for kv in sorted(stats.items())), dt))
+    if ill:
+        print('illusory (only the CU match count rose, the edited function did not newly match): %d - the newly matching functions are in attempts.newmatch:' % sum(len(x) for x in ill.values()))
+        for fn, L in ill.items():
+            print('  %-28s %d, e.g. %s -> new match %s' % (core.base_name(fn)[:28], len(L), L[0][0][:40], ','.join(core.base_name(k) for k in L[0][1])[:70]))
+    for fn, L in good.items():
+        b = B[byf[fn][0]]; bd = key(b, fn)[1]
+        L.sort(key=lambda x: x[0], reverse=True)
+        for k, v, r, c in L[:5]:
+            print('  %-28s %-48s CU %d→%d  diff %d→%d  num %+d line %+d %s%s' % (
+                core.base_name(fn)[:28], v.name[:48], b['match'], r['match'], bd, key(r, fn)[1],
+                r['numgap'] - b['numgap'], r['line'] - b['line'], c, ' (risky)' if getattr(v, 'risky', False) else ''))
+    return good, stats, dt, len(jobs)
+
+def combine(t, files, fn, names):
+    """Apply a list of variant names one after another (each time the function is located again and the variant of that name regenerated)."""
+    F = dict(files)
+    for nm in names:
+        ctx = make_ctx(t, fn, F)
+        if ctx is None: return None
+        pat = nm.split('@')[0]
+        vs = [v for v in gen_variants(ctx, [pat]) if v.name == nm]
+        if not vs: return None
+        F = apply_variant(t, F, ctx, vs[0])
+    return F
+
+def resolve(t, f):
+    r = db().execute('select func from functions where target=? and (func=? or base=?) order by state', (t, f, f)).fetchall()
+    if not r and '::' not in f:                         # class member by its short name: only when there is exactly one
+        r2 = db().execute("select func from functions where target=? and base like ? order by state", (t, '%::' + f)).fetchall()
+        if len(r2) == 1: r = r2
+    return r[0][0] if r else f
+
+# ---------------------------------------------------------------- full-build check and adoption
+def fullbuild(t, root, lint=False):
+    """Run the build script in root (the target directory or a copy; build settings of the target) -> matches per CU, link size, IDENTICAL.
+    With lint=True the semantic state per function (audit.state_of: grade + lint A/B items) is put into res['lint'] (for the apply gate audit.gate)."""
+    bd = core.C.build_dir; out = root + '/' + bd; shutil.rmtree(out, ignore_errors=True)
+    B = TARGETS[t]['build']; env = core.build_env()
+    fm = dict(root=root, out=bd if B['out'] == 'rel' else out)            # out='rel': a toolchain whose wrapper mounts only the current directory -> relative path
+    cmd = [c.format(**fm) for c in B['cmd']]; env.update({k: v.format(**fm) for k, v in B['env'].items()})
+    cwd = B['cwd'].format(**fm) if B.get('cwd') else None
+    env.update(TARGETS[t].get('env', {}))      # extra environment variables of the target (location of prebuilt libraries and the like)
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd, errors='replace', stdin=subprocess.DEVNULL)
+    lib = out + '/' + core.product(t)
+    if not os.path.exists(lib): return dict(error=(r.stdout + r.stderr)[-400:])
+    res = dict(size=os.path.getsize(lib), identical=open(lib, 'rb').read() == open(core.orig(t), 'rb').read(), cu={})
+    tot = 0; lines = 0; num = 0
+    for cu in TARGETS[t]['cus']:
+        o = out + '/%s.o' % cu
+        s = core.score(t, o, cu)
+        res['cu'][cu] = (s['match'], s['total'], s['numgap'], len(s['linebad'])); tot += s['match']; lines += len(s['linebad']); num += s['numgap']
+    res['match'] = tot; res['line'] = lines; res['numgap'] = num
+    if lint:
+        try:
+            from . import audit; res['lint'] = audit.state_of(t, {cu: out + '/%s.o' % cu for cu in TARGETS[t]['cus']})
+        except Exception as e: res['lint_error'] = repr(e)[:200]
+    shutil.rmtree(out, ignore_errors=True)
+    return res
+
+def verify_copy(t, F=None, lint=False):
+    """Copy the target directory to a work directory (replacing src when asked) and run the full build."""
+    from . import status
+    V = SP + '/verify'; status.link_project_dirs(V)
+    root = '%s/%s/%s' % (V, core.C.sources_rel, t); shutil.rmtree(root, ignore_errors=True)
+    if TARGETS[t].get('bakskip'): shutil.copytree(core.tdir(t), root, symlinks=True, ignore=shutil.ignore_patterns(*TARGETS[t]['bakskip']))
+    else: subprocess.run(['cp', '-a', core.tdir(t), root], check=True)
+    for x in core.C.verify_clean: shutil.rmtree(root + '/' + x, ignore_errors=True)
+    if F:
+        for f, s in F.items(): open(core.srcroot(t, root) + '/' + f, 'w').write(s)
+    status.copy_aux(V, TARGETS[t].get('aux', ()))
+    return fullbuild(t, root, lint=lint)
+
+def lint_gate(b, v):
+    """Compare the semantic state of the full builds before (b) and after (v) -> (functions that moved away [(function, new items)], number that came closer, JSON for attempts).
+    Without a state (lint error): (None, 0, reason)."""
+    from . import audit
+    if 'lint' not in b or 'lint' not in v:
+        return None, 0, json.dumps(dict(error=b.get('lint_error') or v.get('lint_error') or 'no lint state'), ensure_ascii=False)
+    w, better = audit.gate(b['lint'], v['lint'])
+    return w, better, json.dumps(dict(worse=[[fn, [list(k) for k in ks]] for fn, ks in w], better=better), ensure_ascii=False)
+
+def backup(t):
+    d = '%s/%s%s_%s' % (core.C.backup_dir, core.C.backup_prefix, t, time.strftime('%Y%m%d_%H%M%S'))
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    if TARGETS[t].get('bakskip'): shutil.copytree(core.tdir(t), d, symlinks=True, ignore=shutil.ignore_patterns(*TARGETS[t]['bakskip']))    # flat layout: leave out the build directories
+    else: subprocess.run(['cp', '-a', core.tdir(t), d], check=True)
+    return d

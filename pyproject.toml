@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recoder"
+version = "0.1.0"
+description = "Verification and search tooling for byte-matching rebuilds of ARM 32-bit ELF binaries built with GCC 4.6-5"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Geosmin" }]
+dependencies = [
+    "capstone>=5.0",
+    "pyelftools>=0.30",
+]
+keywords = ["reverse-engineering", "decompilation", "matching", "arm", "elf", "gcc"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Disassemblers",
+]
+
+[project.scripts]
+recoder = "recoder.cli:main"
+
+[tool.setuptools]
+packages = ["recoder", "recoder.toolchain", "recoder.tools", "recoder.tests", "recoder.mcp"]
+
+[tool.setuptools.package-data]
+recoder = ["db/*.sql", "knowledge/*.toml", "tests/fixtures/demo/*"]

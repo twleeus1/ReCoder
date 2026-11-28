@@ -1,0 +1,55 @@
+--- codec.c.src
++++ codec.c.src
+@@ -2,7 +2,7 @@
+ #include "demo.h"
+ 
+ @4
+-int slot_free(const struct rec *r)
++static int slot_free(const struct rec *r)
+ {
+ 	return r->kind == 0;
+ }
+@@ -17,6 +17,16 @@
+ 	return (t + (1 << (shift - 1))) >> shift;
+ }
+ 
++@18
++/* empty one slot; the only caller passes keep = 0 */
++static __attribute__((noinline)) void wipe(struct rec *r, int keep)
++{
++	r->kind = 0;
++	r->len = 0;
++	if (!keep) r->flags = 0;
++	r->buf = 0;
++}
++
+ @27
+ /* index of the first free slot; -2 when an oversized record comes first, -1 when the table is full */
+ int find_slot(const struct rec *r, int n)
+@@ -77,6 +87,16 @@
+ 	return scale(n, 5, 2);
+ }
+ 
++@82
++/* empty the whole table */
++void reset_all(struct rec *r, int n)
++{
++	int i;
++
++	for (i = 0; i < n; i++) wipe(&r[i], 0);
++	note("reset", n);
++}
++
+ @91
+ /* grow the payload length by a quarter */
+ int grow_len(struct rec *r)
+--- demo.h
++++ demo.h
+@@ -25,6 +25,7 @@
+ int kind_label(struct rec *r);
+ int rate_limit(int v);
+ int store_rec(struct rec *r, unsigned char *p, int n);
++void reset_all(struct rec *r, int n);
+ int grow_len(struct rec *r);
+ 
+ /* main.c */

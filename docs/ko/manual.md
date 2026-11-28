@@ -1,0 +1,198 @@
+# ReCoder 설명서
+
+바이트 일치 복원(원본 바이너리와 같은 바이트가 나오는 소스를 되찾는 일)에서 "어디가 아직 다른가"를 정확히 재고, 알려진 해법 패턴을
+불일치 함수마다 자동으로 시험하며, 소스를 고칠 때마다 검사 문을 거치게 하는 도구다. 소스 폴더(`<소스>/<대상>`)는 반영 명령 말고는
+건드리지 않는다 — 컴파일·채점은 모두 작업 폴더(`scratch`)의 사본에서 한다.
+
+이 문서의 예시는 가상의 프로젝트다: 대상 `app`(실행 파일), `libnet_v1`·`libnet_v2`(같은 공용 소스를 쓰는 두 판), 함수 `net_send`, `parse_header`.
+명령의 전체 목록과 입출력 계약은 [../commands.md](../commands.md)(자동 생성), 설정 키는 [config.md](config.md).
+
+## 1. 빌드 환경부터: `recoder env`
+바이트 일치는 **같은 컴파일러 판·같은 옵션**이 아니면 시작할 수 없다. 원본이 남긴 흔적에서 환경을 뽑는다.
+
+```
+recoder env detect orig/app.elf [-w] [--json] [-o detect.json]     # 항목별 값 + 확신(certain / inferred / unknown) + 근거
+recoder env dockerfile orig/app.elf [-o Dockerfile]                # Ubuntu 공식 아카이브 기반 크로스 툴체인 Dockerfile 초안
+recoder env verify app [--cu util]                                 # 설정한 툴체인으로 짧은 CU 하나를 컴파일해 원본과 대조
+```
+
+| 보는 곳 | 알 수 있는 것 |
+|---|---|
+| `.comment` | 컴파일러 판과 배포판 패키지 판(`GCC: (Ubuntu/Linaro 4.9.3-13ubuntu2) 4.9.3`). 문자열이 여럿이면 어느 것이 사용자 코드의 컴파일러인지 DWARF producer·런타임 CU 로 가린다 |
+| `DW_AT_producer` | 옵션(GCC 4.8 이상의 디버그 빌드만 기록), 언어 표준. 순서는 드라이버 묶음(-m, -g, -O, -std, -f) 안에서만 보존된다. `-I -D -W -w` 는 기록되지 않는다 |
+| `DW_AT_name` / `DW_AT_comp_dir` | 소스를 넘긴 경로(절대·상대)와 컴파일러의 작업 폴더. `X:\…` 꼴이면 Windows 에서 돌린 크로스 컴파일러 |
+| `.ARM.attributes`, ELF 머리 | 아키텍처·FPU·부동소수 인자 전달(armel/armhf)·Thumb 사용 가능 여부(링크본은 모든 객체의 합) |
+| 프로그램 머리·`.dynamic` | 정적/동적, `PT_GNU_RELRO`, `-z now`(정적 링크는 `.got` 이 RELRO 안에 있는지로 판단), soname·rpath·`DT_NEEDED` 순서 |
+| 심볼 표 | crt1.o 경로(크로스/네이티브 배치, 타깃 triple, gcc 계열), 함수 주소의 홀짝(ARM/Thumb), 매핑 심볼(`-ffunction-sections`), 클론 심볼(최적화 수준 단서), 객체 링크 순서 |
+| DWARF DIE | `low_pc` 0 이고 심볼이 없는 함수 = 링크 때 버려진 섹션(`--gc-sections`), 인라인·위치 목록(최적화 단서) |
+| 읽기 전용 문자열 | `__DATE__`/`__TIME__` 꼴 빌드 시각 후보, 정적 링크된 라이브러리의 판 문자열(zlib·libpng·libjpeg·freetype·OpenSSL 등), libc 판 |
+| ELF 뒤 | 링크 뒤에 덧붙인 꼬리 데이터(판 꼬리표 등) |
+
+`inferred` 는 간접 흔적이나 내장 표(패키지 판 → 배포판 릴리스)에서 추론한 것이므로 확인하고 쓴다. `dockerfile` 초안은 판을 아는 패키지는
+`패키지=판` 으로 고정하고, 모르면 설치 뒤 `gcc --version` 을 원본의 `.comment` 문자열과 대조해 **다르면 빌드가 실패**하게 한다
+(업데이트로 밀려난 판은 아카이브 색인에 없을 수 있다 — 그 표시도 초안에 들어간다). 배포판 패키지가 아닌 컴파일러(벤더 툴체인)는
+"아카이브에서 구할 수 없음"으로 표시하고 뼈대만 낸다.
+
+## 2. 프로젝트 준비
+```
+recoder init                   # 상태 DB(SQLite) 생성 + 패턴 지식 등록
+recoder status --all           # 모든 보고 단위를 사본에서 빌드 → SHA·함수 등급 기준선
+recoder scan app libnet_v1     # 대상의 CU 를 하나씩 컴파일 → functions 표(match/diff/missing, diff 줄 수)
+```
+DB 표: patterns, functions, attempts, cache, status, probes, provmeta.
+
+## 3. 날마다 쓰는 명령
+```
+recoder todo app                       # 불일치 목록(원본/재빌드 크기, diff 줄, 시도 수)
+recoder fn app net_send                # 상태·시도 요약·관련 지식·검토 문서의 꼬리표 줄
+recoder run app [함수…] [-j 16] [--pat a,b] [--beam 3] [--no-combo]   # 탐색(개선 후보만 출력)
+recoder show app net_send '패턴@위치[+패턴@위치]'      # 변형 diff 보기(적용 안 함)
+recoder apply app net_send '패턴@위치'                 # 사본 전체 빌드 확인 → 백업 → 반영 → 재확인(줄면 되돌림)
+recoder apply-patch app <patch|수정된 .src|폴더> [함수] [--dry-run] [--force] [--note ..]
+recoder rescore app net_send '변형'    # 기록된 변형을 지금 규칙으로 다시 채점
+recoder verify app                     # 현재 소스 전체 빌드(사본) 수치
+recoder pat list | pat show 이름 | pat add 이름 --cause .. --evidence .. [--variant 코드이름]
+recoder log app net_send [패턴 --result better|worse|same --note ..]
+recoder note app net_send 메모… [--state guess]
+recoder cmp <대상|원본 ELF> <.o> [함수…] [-v] [-q] [-d]
+recoder status [--all] [대상…] [--no-build] [--no-record] [-v]
+recoder lint <대상|all> [함수…] [-g A|B|C] [-a] [-v] [-d]      또는  recoder lint <원본 ELF> <.o> [함수…]
+recoder audit [대상…] [-v]             # 반영 이력 재검사
+recoder prov [대상…] [--refresh] [-v]  # 출처 표시
+recoder probe app net_send [--dump|--dump-only] [--probs 55,65,…] [--branch k,…]
+recoder crossport [원천…] [--to 대상,…] [--func 이름,…] [--from backups|current|both] [--all] [--apply]
+recoder export [대상…] [-o 파일.json.gz] ; recoder import <파일> [--dry-run] [--replace]
+recoder contracts [--write|--check] ; recoder selftest [-v]
+recoder scrub-list <원본…> -o 목록 ; recoder scrub-check <폴더…> [--words 목록]
+```
+모든 명령 공통: `--json`(JSON 문서 하나: result·evidence·limitations), `--no-evidence`(글 출력 끝의 `Evidence:`/`Limitations:` 줄 생략).
+
+### 반영 문
+`apply`·`apply-patch` 는 반영 전에 ① 진단 표기 검사(무시 옵션 없음) ② 사본 전체 빌드(현재/변경) ③ **의미 검사** — 함수별 lint A·B 항목을
+비교해, 반영 뒤에도 일치하지 않는 함수의 항목이 새로 생기면(의미 집합이 원본에서 멀어짐) 거부하고 attempts 에 `lint-rejected` 로 남긴다
+(`--force` 로만 반영 → `applied:lint-forced` / `manual:lint-forced`) ④ 호출 수가 느는 변형은 risky 로 보류. 통과하면 백업 → 반영 →
+실제 폴더에서 빌드 스크립트 재확인(일치 수가 줄면 되돌림). `apply-patch --dry-run` 은 판정만 보여 준다.
+
+`apply-patch --strict` 는 사람이 지켜보지 않는 반영(MCP 도구 `submit_patch`)용 엄격 방식이다. `--force` 를 쓸 수 없고, 위 검사에 더해
+* 의미 상태를 못 구하면 거부(`lint-unavailable`),
+* **착시(illusory)**: 일치 수는 느는데 새로 일치한 함수 가운데 이 수정이 고친(또는 새로 넣은) 함수가 하나도 없으면 거부,
+* **호출 추가(call-added)**: 수정 뒤에도 match/align 이 아닌 함수의 본문에 호출이 늘면 거부(원본과 일치하게 된 함수의 호출은 바이트가 증명하므로 통과).
+함수 귀속은 소스 글(중괄호 짝으로 찾은 함수 범위)로 한다. 함수 밖 수정(매크로·형·전역)은 귀속할 수 없어 착시 규칙을 적용하지 않는다.
+`--json` 결과의 `gates` 에 각 검사가 본 값이 들어 있다(`match_decreased, lint_state, lint_worse, illusory, call_added, new_match, edited, scope_change`).
+
+### 채점과 판정
+채점은 CU 전체 일치 수(fcmp: match + align), 대상 함수의 정규화 diff 줄 수, 번호 심볼 간격 불일치(`tools/numsyms`), 줄 표 불일치 함수 수
+(`tools/linetable`)로 한다. CU 일치 수가 줄면 worse, 늘면 better, 같으면 함수 diff 감소 + 번호·줄 표 악화 없음 = better(악화 동반은 mixed).
+같은 소스(해시)는 `cache` 표로 재컴파일하지 않는다(캐시 키에 비교기 판이 들어간다).
+**illusory(착시)**: CU 일치만 +1 이고 '새로 일치한 함수' 중 변형이 본문을 바꾼 함수가 없으며 대상 diff 도 안 줄었으면 뒤 함수의 정렬 nop·리터럴 풀
+정렬 효과일 뿐이다 → 후보·빔에서 뺀다. 빔: 함수별 상위 후보 3개의 2개·3개 조합.
+
+## 4. 비교기 fcmp
+원본(링크된 ELF·`.ko`)의 함수와 재빌드 `.o` 의 같은 이름 함수를 항목(명령·데이터 워드·분기표) 단위로 비교한다. ARM 과 Thumb-2 모두
+`$a/$t/$d` 매핑 심볼로 나눈다.
+
+| 등급 | 뜻 |
+|---|---|
+| match | 바이트 단위로 같음(재배치 자리는 가리킨 대상이 같아야 함) |
+| align | 명령·상수·대상은 같고 정렬 nop·리터럴 풀 패딩·풀 위치만 다름. 이 함수는 고칠 것이 없다 — 메모에 원인(앞 함수 크기 차이) |
+| diff | 명령이 다름(`@+오프셋(이유)`: bytes 명령·상수, sym 재배치 대상, call 호출 대상, lit 리터럴, target 분기 위치, length 길이) |
+| missing / extra | 원본 CU 에 있는데 재빌드에 없음(DWARF aranges, 없으면 STT_FILE 묶음) / 재빌드에만 있음(`--gc-sections` 대상은 정상) |
+| renum | 코드는 같고 클론 번호(`.part.N` 등)만 다름 — match 로 세지 않음 |
+| foreign | 약한(COMDAT) 함수가 다르지만 원본에는 다른 CU 의 사본이 링크된 것 — diff 로 세지 않음 |
+
+원칙: ① 가림은 재빌드 `.o` 에 **재배치가 있는 자리만**, 그리고 원본 값을 재배치 종류(ABS32, REL32+PIC 기준, GOT_BREL/GOTOFF, MOVW/MOVT 짝,
+호출·PLT·베니어)대로 풀어 **대상이 같은지 확인**한다(심볼 이름+오프셋, 문자열·상수 내용, 함수 안 위치, GOT 칸의 심볼). 다른 문자열·다른 심볼·
+GOT 칸 순서는 diff(sym). 재배치 없는 워드는 그대로 비교한다. ② pc 상대 분기·리터럴 적재는 오프셋이 아니라 가리킨 항목으로 비교(함수 밖
+16비트 `b helper.part.N` 은 이름). ③ 이름은 자르지 않고, 같은 이름 지역 함수는 원본 후보 전부와 비교(STT_FILE 묶음 우선). ④ 번호만 다른
+이름(`buf.1234` ↔ `buf.1240`)은 크기·읽기 전용 내용까지 같아야 인정. ⑤ 확인 못 하고 가리기만 한 자리는 `unverified masks` 수로 센다.
+한계: Thumb PIC(REL32) 기준 추적·TLS 는 가리기만, 풀 항목 순서가 바뀐 경우는 diff, 링크본 대 링크본(`.o` 가 없는 단위)은 재배치 정보가
+없어 주소 워드를 추정으로 가린다. 판정 규칙을 바꾸면 `fcmp.VERSION` 을 올린다.
+
+## 5. lint — 의미 대조(동작 차이 후보)
+원본과 재빌드 함수를 capstone 으로 풀어 **레지스터 값을 추적**(블록 단위 고정점)하고, 값이 *쓰이는 곳*에서 사실을 모아 집합으로 비교한다.
+레지스터 번호·블록 배치·명령 순서·리터럴 풀 위치·스택 프레임은 결과에 들어가지 않는다.
+
+| 등급 | 범주 |
+|---|---|
+| A 확실 | 문자열(str) · 호출 대상(call) · 실수 상수(flt) · 전역/함수 주소 이름(glob) · 로그 줄 번호(line: 로그 함수의 `__LINE__` 인자 — 자리는 원본 통계로 자동 판별) |
+| B 가능성 높음 | 정수 상수 \|v\|>255(num) · 호출 횟수(cnt) · 호출 인자 상수(arg) · 전역+오프셋(goff) · 이름 없는 읽기 전용 데이터(rb) |
+| C 참고 | 작은 상수(small) · 필드 오프셋(off) · 반환 직전 r0 상수(ret) · 상수 저장(store) · 전역 저장 순서(ord) · 펼친 본문에만 있는 것(inl) · 문자열 중간 주소(smid) |
+
+* 자기 `.part` 조각은 본체에 합친다. 한쪽에만 있는 호출 대상이 사용자 함수이고 상대 쪽에 그 본문의 흔적이 있으면(인라인 차이) 본문을 펼쳐 다시 비교한다.
+* 원본이 비 PIC 실행 파일이면 리터럴이 정수인지 주소인지 알 수 없다 → 두 해석을 다 들고 가서 재빌드 쪽(재배치로 확실)에 있는 해석을 고른다.
+* 대상은 status 의 빌드 사본의 `.o` 를 쓴다 — 사본이 현재 소스와 다르면 그 대상만 다시 빌드한다.
+* 한계: 값 추적은 근사다 — B·C 는 최적화 차이로도 달라진다. 값이 레지스터를 거치지 않는 차이(비교 방향, 산술식 구조, 자료형 폭)는 못 본다.
+
+## 6. audit · prov · status
+* **audit** — 반영 직전에 남긴 백업(`<backups>/<대상>_<시각>`)을 시간순으로 잇고 마지막에 현재 소스를 붙여, 구간마다 바뀐 CU 를 컴파일해
+  함수별 (등급, lint A·B 항목)을 구한다. 반영 뒤에도 일치하지 않는 함수의 항목이 늘어난 구간 = 의미가 원본에서 멀어진 반영. 고치지 않고 목록만 낸다.
+* **prov** — 함수별 출처 표시: `confirmed`(바이트 일치 + 추정 기록 없음) / `bytes-only`(바이트는 같지만 형태 일부가 추정: 자리표시 선언, 소스의
+  추정 주석, 죽은 가드 같은 탐색·수동 반영, 문서의 추정 기록) / `unverified`(미일치). 키워드·문서는 `[provenance]` 설정.
+* **status** — `[unit.*]` 보고 단위를 사본에서 빌드해 SHA 와 CU별 등급 수를 기록하고, 이전 기록보다 나빠지면 경고(종료 코드 2):
+  빌드 실패, SHA 일치→불일치, match 감소, diff·missing 증가, `done` 단위의 SHA 불일치.
+
+## 7. 대상 추가
+`recoder.toml` 에 `[target.<이름>]`(단일 CU 컴파일·채점)과 `[unit.<이름>]`(전체 빌드·SHA 보고)을 적는다. 값은 `recoder env detect` 결과에서 온다:
+`mount`(원본이 컴파일된 절대 경로 = `path.source_root`), `date`(`build.timestamps` 의 `__DATE__`/`__TIME__`), 툴체인의 `c_flags`
+(`flags.c.typed`), CU 표 `cus`(`cu.order` — 링크 순서). 예시는 [config.md](config.md)와 README.
+
+소스 배치는 두 가지다. 기본(`layout = "src"`): `<소스>/<대상>/src/` 에 편집본(`@N` 줄 고정 표시가 든 `.src`)을 두고 생성물은 `dest` 규칙의
+폴더로 간다. flat(`layout = "flat"`): 소스가 대상 폴더에 바로 있다. `.src` 의 `@N` 줄은 "다음 내용이 생성물의 N번째 줄에 온다"는 표시 —
+디버그 정보의 줄 번호를 원본에 맞춘다(linepad 방식 pad·trim·fit·fit-tail).
+
+## 8. 패턴 추가
+1. 변형 코드: `patterns.py` 에 `@pattern('이름')`(위치가 여럿이면 `@sites` 도) 함수 `gen(ctx)` 를 쓰고 `Variant(이름, 위치 꼬리표, 새 함수 줄 목록,
+   other=[(파일, 다른 함수, 새 줄)], gsubs=[(정규식, 치환)], risky=…)` 를 yield 한다. `ctx.L` 은 함수 줄(`@N` 줄 포함 — 건드리지 말 것),
+   `ctx.files` 는 모든 편집본 글. 줄 수는 되도록 유지한다.
+2. 원인·근거: `knowledge/patterns.toml`(또는 프로젝트의 `[knowledge] files`)에 `name, kind, cause, evidence, gcc, arch` 를 적고 `recoder init`.
+   `evidence` 는 "확인 사례 N건, 툴체인 X" 꼴로, `gcc`·`arch` 는 그 효과를 확인한 GCC 판과 코드 생성(arm/thumb2)이다 — 정보용이며 탐색은 모든 패턴을 시험한다.
+`__builtin_expect` 는 진단용으로만 쓰고 변형으로 넣지 않는다.
+
+## 9. probe — 분기 확률 진단
+1. 함수의 조건 분기(한 줄 안에서 닫히는 `if`/`while`/`for` 조건, 최상위 `&&`·`||` 피연산자)를 찾는다.
+2. 분기 하나에 `__builtin_expect(!!(조건), 0|1)` 를 넣고 `--param builtin-expect-probability=N`(기본 55,65,75,85,90,95,99)을 훑어 그 CU 만 컴파일,
+   대상 함수의 판정·diff 줄 수를 기준선과 비교. 좋아진 분기 상위 2개는 최선 확률 둘레를 1~2 % 간격으로 다시 훑는다.
+3. 일치가 안 나오면 좋은 설정 3개에 둘째 분기를 겹친다(같은 N).
+4. `-fdump-tree-profile_estimate-details-lineno` 덤프로 **지금 소스에 컴파일러가 매긴 예측 확률과 근거 휴리스틱**을 분기 줄에 붙이고,
+   목표 창에 드는 한 단계 변경(휴리스틱 하나 빼기·더하기·바꾸기 — 이 CU 덤프에서 관측된 값만)을 힌트로 낸다.
+5. 자연형 후보를 진단 표기 없이 채점: 가드·반환·비교·switch 계열 패턴 + 중첩 중복 가드 · 죽은 부정 가드(순수식만).
+판정: `probability-cause` / `probability-partial` / `not-probability`, 일치하는 자연형이 있으면 `+natural`.
+**진단 표기는 반영할 수 없다** — 반영 경로가 `[diag] markers` 가 새로 든 변경을 거부한다(`--force` 로도 통과 안 됨).
+한계: 확률 N 은 CU 전체에 하나, GCC 4.6 은 `--param` 이 없어 0/1 두 가지만, 여러 줄 조건·삼항·switch 는 대상 아님.
+
+## 10. crossport — 판 사이 이식
+한 대상에서 일치로 반영된 변경을 같은 묶음(`[families]`)의 다른 대상의 같은 이름 함수에 시험한다(예: `libnet_v1` → `libnet_v2`, 컴파일러 판이 달라도 됨).
+변경을 줄 묶음으로 나눠 대상 함수에서 **앞뒤 줄까지 같은 자리가 하나뿐일 때만** 넣는다. 채점은 `run` 과 같고, 개선만 보고하며 반영하지 않는다 —
+`--apply` 는 better 만 apply-patch 경로로 반영한다. 한계: 글 수준 이식이라 의미가 같은지는 반영 경로의 lint 가 본다.
+
+## 11. 툴체인 플러그인
+`recoder/toolchain/` 은 로컬·Docker·Wine 공통 인터페이스(`compile(T, w, cu, extra)` · `command()` · `caps` · `describe()`)만 갖고 프로젝트 값이 없다.
+`docker` 는 작업 폴더를 원본 절대 경로(`mount`)에 붙여 디버그 정보의 경로를 재현하고, `wine` 은 Windows 용 크로스 컴파일러를 Docker 안 Wine 으로 돌린다
+(`script` 는 이미 있는 래퍼를 부른다). `caps.expect_prob` 가 false 인 툴체인(GCC 4.6)은 probe 가 확률을 훑지 못한다.
+
+## 12. 근거·한계, 스냅샷, 계약, 금지어 검사
+* 모든 판정·보고 명령은 근거(어떤 바이트/명령/심볼/빌드/기록 비교로 판정했는지)와 한계(가림·근사·범위·툴체인)를 붙인다. 실제 값에서 만든다.
+* `export`/`import`: 대상별 상태·시도 이력·패턴 + 소스 파일 SHA-256 + 도구·툴체인 판을 JSON(.gz)으로. 캐시·산출물·백업은 담지 않는다.
+* `contracts`: argparse 정의 + `contracts.CONTRACTS` 에서 [../commands.md](../commands.md) 를 생성. 명령을 바꾸면 `recoder contracts --write`.
+* `scrub-list` 는 원본 바이너리의 심볼·문자열·DWARF 이름에서 금지어 목록을 만들고, `scrub-check` 는 공개할 폴더에 그 낱말·전자우편·홈 경로가
+  있는지 본다(바이너리는 안의 인쇄 가능한 문자열 — 심볼·DWARF 이름·경로·문자열 — 을 꺼내 같은 방식으로 검사하고, 압축 파일은 "들여다보지 못함"으로 따로 알린다). 원본에 들어 있지만 그 자체로 공개된 이름(툴체인 런타임 심볼, 배포판 패키지 판 조각, 공개 제품명)은
+  `knowledge/scrub_allow.toml` 에 **사유와 함께** 적혀 있어 "allowed" 로 따로 보고되고 건수에 넣지 않는다. 프로젝트가 확인한 낱말은 `[scrub] allow`.
+
+## 13. MCP 서버와 공개 테스트
+* `recoder mcp` — 표준 입출력 JSON-RPC(MCP) 서버. 표준 라이브러리만 쓴다. 도구 `status` `fcmp` `lint` `search_patterns` `env_detect` `probe`
+  `submit_patch` 는 각각 해당 명령을 `--json` 으로 자식 프로세스에서 돌리고 그 JSON 문서(result·evidence·limitations)를 그대로 돌려준다.
+  `submit_patch` 는 따로 쓰는 경로가 없다 — 수정(통합 diff 또는 파일 전체)을 `apply-patch --strict` 에 넘길 뿐이다(진단 표기 → 사본 빌드 비교 →
+  의미 검사 → 착시·호출 추가 → 백업 → 반영 → 제자리 재빌드 → 일치 수가 줄면 되돌림). 도구 호출은 한 번에 하나씩 돌고, 빌드 중에도 `ping` 에 답한다.
+  Claude Code 등록은 `recoder.toml` 옆의 `.mcp.json`(영문 README 의 "MCP server" 참고).
+* `recoder cmp <단위> [함수…]` — `.o` 를 주지 않으면 그 단위의 status 빌드 사본에 있는 `.o` 전부와 비교한다(소스가 바뀌었을 때만 다시 빌드).
+* `recoder pat search <낱말…>` — 패턴 지식(이름·원인·근거)을 낱말로 찾는다. 프로젝트 설정 없이도 된다.
+* 공개 테스트: `tests/test_fixtures.py`(패키지에 든 fixture `tests/fixtures/demo` — 컴파일러 불필요), `tests/test_example.py`(예제 프로젝트
+  `examples/demo` 를 사본에서 끝까지: env verify → status → run → apply → apply-patch → 바이트 일치), `tests/test_mcp.py`(MCP 서버를 실제 stdio 로).
+  컴파일이 필요한 테스트는 예제의 컴파일러가 든 Docker 이미지가 없으면 건너뛴다(`RECODER_VAR_IMAGE` 로 지정 가능).
+  프로젝트 설정이 없는 곳에서 `recoder selftest` 를 돌리면 예제 프로젝트 사본을 설정으로 삼아 돈다.
+
+## 14. 파일 구성
+`cli.py`(명령), `config.py`(설정 로더), `core.py`(어댑터·컴파일·채점·함수 위치), `fcmp.py`(비교기), `lint.py`(의미 대조), `search.py`(실행기·기준선·
+전체 빌드·백업), `patterns.py` + `knowledge/patterns.toml`(변형과 지식), `probe.py`, `crossport.py`, `audit.py`, `prov.py`, `status.py`,
+`guards.py`(진단 표기 검사·엄격 규칙), `report.py`(근거·한계·JSON), `snapshot.py`, `contracts.py`, `env.py`(빌드 환경 파악), `scrub.py` + `knowledge/scrub_allow.toml`,
+`toolchain/`(플러그인), `tools/`(linepad·linetable·numsyms·funcorder), `mcp/`(MCP 서버), `selftest.py` + `tests/`(+ `tests/fixtures/demo`). 예제 프로젝트는 저장소의 `examples/demo`.

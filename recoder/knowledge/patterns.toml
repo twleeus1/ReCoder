@@ -1,0 +1,616 @@
+# Pattern knowledge: variant patterns (kind = "code" - patterns.py has variant code of the same name) and knowledge that is
+# hard to turn into code (kind = "knowledge"). `recoder init` loads it into the patterns table of the DB; a project can add or
+# override entries with [knowledge] files in recoder.toml.
+#
+#   cause     what happens inside the compiler
+#   evidence  how often the effect was confirmed (a source change that produced a byte match) and with which toolchain
+#   gcc       GCC versions the effect was confirmed with (it may well exist in others)
+#   arch      code generation it was confirmed for: "arm" = A32, "thumb2" = Thumb-2
+#
+# Toolchains referred to below
+#   GCC 4.6.3  Linaro 4.6-2012.02 cross compiler, armv6 hard-float, ARM mode, -O2 (C++)
+#   GCC 4.7.3  Ubuntu 14.04, ARMv7 kernel module build, ARM mode, -O2 (C)
+#   GCC 4.9.3  Ubuntu 16.04 cross compiler, armv5t soft-float, ARM mode, -O3 (C and C++)
+#   GCC 5.4.0  Ubuntu 16.04 cross compiler, armv7-a hard-float, Thumb-2, -O3, -fstack-protector-strong (C and C++)
+
+[[pattern]]
+name = "ret_type"
+kind = "code"
+cause = "When the return type is narrower than int, unsigned or void, uncprop / copyrename merge the return PHI with the partition of a condition value or loop variable; registers and exits change"
+evidence = "confirmed in 3 cases (functions returning unsigned int / bool instead of int); toolchains GCC 4.9.3, GCC 4.6.3"
+gcc = ["4.6", "4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "cmp_zero"
+kind = "code"
+cause = "`!= 0` gets a branch probability of 50 %, `< 0` gets 27 % (opcode heuristic); the IRA order and the block placement change"
+evidence = "confirmed in 1 case (`if (f() < 0)` at a call site); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "dead_arg_check"
+kind = "code"
+cause = "An argument check in a helper that gets inlined is removed by VRP/DOM and leaves no code, but it lowers the frequency of the blocks below it and inverts IRA priorities"
+evidence = "confirmed in 1 case that fixed 12 callers at once (`if (name == NULL || key >= MAX) return;` in a static helper); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "uninit_local"
+kind = "code"
+cause = "When an uninitialised local (default definition) flows into the PHI of the split part, ipa-split refuses with \"need to pass non-param values\""
+evidence = "confirmed in 3 cases (a local declared without initialiser that is assigned on every used path); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "buf_2d"
+kind = "code"
+cause = "`char buf[1][N]` is placed by the stack protector in another phase (an aggregate that is not a plain char array), so its frame position differs"
+evidence = "confirmed in 1 case (diff 139 -> 45 lines); toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "copy_var"
+kind = "code"
+cause = "A copy variable for a loop bound or a parameter changes the order of SSA default definitions and the exit comparison (cmp/bls)"
+evidence = "confirmed in 2 cases (`n = cnt;` before the loop, `unsigned int len = size;`); toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "dup_guard"
+kind = "code"
+cause = "A duplicate guard on a condition that is already known (leaves no code) changes probabilities / frequencies before VRP; cold blocks and function splitting come out differently"
+evidence = "confirmed in 3 cases (`case 8: if (v == 8) {`, `if (argc > 0) x = argv[0]`); toolchains GCC 4.9.3, GCC 5.4.0"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "switch_default"
+kind = "code"
+cause = "A switch has no opcode prediction (50 %) and is laid out differently from an if chain; the position of default and empty cases changes the block order"
+evidence = "confirmed in 2 cases (if chain <-> switch with case -1 / default; case and default order); toolchains GCC 4.9.3, GCC 4.6.3"
+gcc = ["4.6", "4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "for_init_split"
+kind = "code"
+cause = "With the for initialiser on the same line the condition block gets line-table discriminators (d1/d2) - a line-table difference only"
+evidence = "confirmed in 2 cases (`unsigned int i = 0;` + `for (; ...)`, while + separate initialiser); toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "single_return"
+kind = "code"
+cause = "When every return value passes through one callee-saved register to a shared exit, the original had a single return (`goto out`)"
+evidence = "confirmed in 3 cases (`ret = errno; goto out;` ... `out: return ret;`); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "var_sign"
+kind = "code"
+cause = "The type of a variable (int / unsigned / long) changes the operand order of cmp, PRE sharing and the induction-variable choice"
+evidence = "confirmed in 3 cases (size as int, `unsigned int io[2]`, unsigned -> int loop counter); toolchains GCC 4.9.3, GCC 5.4.0"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "zero_init"
+kind = "code"
+cause = "An `= {0,}` initialiser differs from a memset call in the IRA conflict graph and in the call heuristic"
+evidence = "confirmed in 3 cases (`char buf[1024] = {0,};`, `struct info x = {0,};`, `{0, 0}`); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "if_else_swap"
+kind = "code"
+cause = "The polarity of an if (then/else exchanged) changes the fall-through block and the placement"
+evidence = "confirmed in 2 cases (`if (dir) {inc} else {dec}`, a triangle that stores in one arm); toolchains GCC 4.6.3, GCC 4.9.3"
+gcc = ["4.6", "4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "cast_sizeof"
+kind = "code"
+cause = "An unsigned multiplication chain (sizeof inserted) and the signedness of a cast change the order of SSA temporaries / reassoc and the CSWTCH numbering"
+evidence = "confirmed in 3 cases (`malloc(sizeof(unsigned int) * w * h)`, `new T[w * (h << 4)]`, `(unsigned long)` in a printk argument); toolchains GCC 4.6.3, GCC 4.7.3"
+gcc = ["4.6", "4.7"]
+arch = ["arm"]
+
+[[pattern]]
+name = "cond_split"
+kind = "code"
+cause = "A combined `a || b` condition has a return probability of 61 %; two ifs give the same code after ifcombine but another condition line and probability; nested if <-> &&"
+evidence = "confirmed in 3 cases (argument checks as two ifs, nested if instead of &&); toolchains GCC 4.9.3, GCC 4.6.3"
+gcc = ["4.6", "4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "operand_order"
+kind = "code"
+cause = "When the order of the `a || b` tests or of comparison operands comes out reversed, the source order is the other way round"
+evidence = "confirmed in 3 cases (order of NULL checks of three arguments, operand order of a comparison); toolchains GCC 4.9.3, GCC 5.4.0"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "elseif_to_if"
+kind = "code"
+cause = "An else-if chain versus independent ifs changes the branch probabilities"
+evidence = "confirmed in 2 cases (else-if chain -> independent ifs); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "delete_guard"
+kind = "code"
+cause = "`if (p) delete[] p;` tests twice (delete tests again) - the original has delete[] / free without a guard"
+evidence = "confirmed in 3 cases; toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "assign_in_cond"
+kind = "code"
+cause = "The two-line form `ret = f(); if (ret ...)` and the one-line form `if ((ret = f()) ...)` differ in the line of the cmp and in uncprop names"
+evidence = "confirmed in 3 cases (`n = cmd(...); if (n ...)`, `if ((ret = sem_wait()) == -1)`); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "final_return"
+kind = "code"
+cause = "Presence of a final `return 0;` in a double / int function changes the return block, the zero fill of init-regs and the placement"
+evidence = "confirmed in 4 cases (missing final return in a non-void function); toolchains GCC 4.6.3, GCC 5.4.0"
+gcc = ["4.6", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "check_hoist"
+kind = "code"
+cause = "A value check (with return) inside the else arm of an if / else-if chain: moved behind the chain, VRP1 threads the constant arms past the check and a later joiner is not duplicated; inside the else, VRP1 copies blocks per constant path"
+evidence = "confirmed in 1 case (`else { v = strtod(); if (v < 0 || v > 7) return -1; }` -> check after the chain, diff 116 -> 0); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "narrow_flag"
+kind = "code"
+cause = "An int flag that only receives 0/1 and is declared char becomes the same value as a char field store; IRA priorities and the register assignment follow the original"
+evidence = "confirmed in 1 case (flag copied into a char member, diff 55 -> 14); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "blank_line"
+kind = "code"
+cause = "A blank-line difference between line pins changes later log __LINE__ constants (mov #544 vs ldr =543) and the line table - delete one blank line according to the line numbers of the original"
+evidence = "confirmed in 1 case; toolchain GCC 4.9.3"
+gcc = ["4.6", "4.7", "4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "mask_test"
+kind = "code"
+cause = "Bit test `x & ~(2^k-1)` instead of the range check `x > 2^k-1`: combined with a preceding `x = y >> 1` it folds to `lsrs y, #k+1` (the comparison form stays `cmp x, #2^k`)"
+evidence = "confirmed in 1 case (`lsrs r3, fp, #19` as in the original); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "decl_order"
+kind = "code"
+cause = "The order of the names in a one-line multi-declaration (DECL_UID) changes the SSA / IRA order and with it the register assignment"
+evidence = "confirmed in 1 case (`int ret = 0, i, val;`, diff 30 -> 5); toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "ioctl_struct"
+kind = "code"
+cause = "With -fstack-protector-strong an array local is phase 2 and cannot share a stack slot with phase-0 locals; when in the original another local shares the slot of an inlined ioctl argument and the slot below is unused, the helper argument is a struct without array (a named file-scope type; an anonymous struct inside the function adds lexical-block DIEs)"
+evidence = "confirmed in 1 case (three inline ioctl helpers `arg[2]` -> struct); toolchain GCC 4.9.3 (cfgexpand.c add_stack_protection_conflicts)"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "null_return"
+kind = "code"
+cause = "After a NULL check `return p;` (p is NULL) and `return NULL;` have the same value, but the return PHI argument is a variable partition versus a constant; the order of error blocks and the source register of `mov r0` change"
+evidence = "confirmed in 1 case (allocation failure `return ctx;` -> `return NULL;`, diff 7 -> 0); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "calloc_split"
+kind = "code"
+cause = "malloc + NULL check + memset is folded into calloc by the strlen pass of GCC 5 (after ivopts and bb-reorder): the call is calloc, but block frequencies / order of the earlier passes differ from a direct calloc (placement of the NULL-return block)"
+evidence = "confirmed in 1 case (error block moves right behind the main exit, diff 10 -> 6); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "mul_int_flip"
+kind = "code"
+cause = "The register order of an unsigned `a*b` mul follows the SSA-number ordering; `(unsigned)((int)a*(int)b)` adds a conversion statement with a new SSA name and flips it (same value)"
+evidence = "confirmed in 1 case (`x * y > LIMIT`, function matched); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "ucopy_iv_base"
+kind = "code"
+cause = "GCC 5: `(P +- v) * w` with an int parameter P and unsigned w is an (unsigned)P NOP conversion and sorts behind SSA names in the IV base `P*w`; an unsigned copy uP sorts by SSA number and flips the mul operands"
+evidence = "confirmed in 1 case (`unsigned int ucy = cy;`, mul ahead of the loop matched); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "idx_to_ptrarith"
+kind = "code"
+cause = "`p = &a[i*w + j]` and `p = a + i*w + j` associate differently in GENERIC; the operand order of the add changes (add r6,r5,r9 <-> r9,r5)"
+evidence = "confirmed in 1 case (row fill `p = fb + (cy+x)*width + (cx-y)`); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "shift_mask_tmp"
+kind = "code"
+cause = "fold turns `(x<<8)&0xff00` into `(unsigned short)(x<<8)` (uxth); with the shift split into a copy variable the and.w stays"
+evidence = "confirmed in 1 case (`unsigned int t = v << 8; ... (t & 0xff00)`); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "dup_guard_ret"
+kind = "code"
+cause = "GCC 5: an early-return guard repeated once more after the body (a dead guard removed by VRP) makes profile_estimate lower the frequency of the success path, so bb-reorder takes the -1 return block first into the trace ahead of the epilogue; after an `A || B` guard a repeated B changes the comparison order of ifcombine (B first)"
+evidence = "confirmed in 2 cases (`if (argc < 2) return -1;` repeated after a formatting call, `if (argv == NULL) return -1;`); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "fmt_nul"
+kind = "code"
+cause = "A format string with an embedded \\0 is not a candidate for .rodata.str merging; it is placed in .rodata next to __FUNCTION__ and its address is formed as `add rX, rF, #off`"
+evidence = "confirmed in 2 cases (\"...%d\\0\" format strings); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "case_merge"
+kind = "code"
+cause = "Neighbouring cases with the same body written separately make ivopts keep a second IV for the i==0 comparison; merged with fallthrough it uses (i+1)==1 and one IV"
+evidence = "confirmed in 2 cases (case 3 / case 4 merged, code and line table matched); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "struct_arr1"
+kind = "code"
+cause = "GCC 5 -fstack-protector-strong: a struct local without array is phase 0 and shares a stack slot with phase-0 locals of other blocks (the struct of an inlined helper); when the frame of the original is larger and that struct sits right below the canary, the original declared an array (v[1]) -> phase 2, no sharing"
+evidence = "confirmed in 1 case (frame 0x5c rebuilt vs 0x84 original -> `struct T backup[1]`); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+# ---------------------------------------------------------------- knowledge without variant code
+
+[[pattern]]
+name = "K_funcname_numbering"
+kind = "knowledge"
+cause = "The numbers of `__FUNCTION__.N` and static locals are the DECL_UID counter of the translation unit - fixed by the set of headers, #includes in the middle of the file and the positions of local declarations (measured at -O3)"
+evidence = "confirmed in 2 cases (52 numbered symbols of one CU reproduced; placeholder declarations used to pad the counter); toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "K_clone_numbering"
+kind = "knowledge"
+cause = "The numbers of .constprop.N / .part.N clones come out right only when the CU has all its log calls and splits; a partial CU is compared with clone numbers ignored"
+evidence = "confirmed in 2 cases (creation order visible with -fdump-tree-fnsplit); toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "K_link_tail"
+kind = "knowledge"
+cause = "A statically linked executable may need `-Wl,-z,now` (the whole .got inside PT_GNU_RELRO) and may carry bytes appended after the ELF image (a version trailer); both are reported by `recoder env detect`"
+evidence = "confirmed in 10 cases (static executables with a 39-41 byte trailer); toolchains GCC 4.9.3, GCC 5.4.0 with binutils 2.26"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "K_return_line"
+kind = "knowledge"
+cause = "The mov of a constant return at the end of a function is attributed to the `}` line -> the return statement is one line above; the __LINE__ of a multi-line log call is its last line (GCC 4.9)"
+evidence = "confirmed in 2 cases; toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "K_implicit_decl"
+kind = "knowledge"
+cause = "A lexical_block DIE that the original lacks is the trace of an implicit function declaration (block-scope extern) - put the prototype into a header"
+evidence = "confirmed in 1 case (several helper calls without prototype); toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "K_cond_line_pos"
+kind = "knowledge"
+cause = "Whether `&&` / `||` is put at the end or at the start of a line changes the lines and discriminators of the condition blocks"
+evidence = "confirmed in 2 cases; toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "K_expect_probe"
+kind = "knowledge"
+cause = "Diagnosis only: `__builtin_expect` + `--param builtin-expect-probability=N` find the probability range of the original layout, and `-fdisable-tree-<pass>` confirms the pass responsible (never in the final source) - automated by `recoder probe`"
+evidence = "confirmed in 4 cases (e.g. a branch that matches only at 19-20 %); toolchains GCC 4.9.3, GCC 5.4.0 (GCC 4.6 has no such --param)"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "K_ipa_split_diag"
+kind = "knowledge"
+cause = "Whether a function is split shows in the refusal reasons of `-fdump-tree-fnsplit-details-blocks`; functions the original did not split are recognised by their DWARF (inlined body, no .part symbol)"
+evidence = "confirmed in 2 cases; toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "K_inline_budget"
+kind = "knowledge"
+cause = "Inlining differences show in `-fdump-ipa-inline-details` (inline-unit-growth limit, badness); the estimated function size cascades into emission order and .bss anchors"
+evidence = "confirmed in 2 cases (a helper at the edge of the unit-growth budget); toolchain GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "K_block_scope"
+kind = "knowledge"
+cause = "Block-scope locals share stack slots -> declare in a block as in `{ struct linger l; ... }`; a different order of inlined DIEs also hints at block scope"
+evidence = "confirmed in 2 cases; toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "K_ioctl_obj8"
+kind = "knowledge"
+cause = "An unused 4-byte slot in the frame of the original -> an ioctl argument or similar is an 8-byte object (`int io[2]`)"
+evidence = "confirmed in 2 cases; toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "K_anchor_order"
+kind = "knowledge"
+cause = "Anchor offsets into .bss / .data / .rodata follow the order of first reference in function emission order - while functions are still missing only the offsets differ"
+evidence = "confirmed in 2 cases; toolchains GCC 4.9.3, GCC 5.4.0"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "K_copyrename_phi"
+kind = "knowledge"
+cause = "copyrename of GCC 4.9 merges an anonymous PHI result only when all arguments are in the same partition (impossible with a constant argument) -> solved through the return type or a copy of the loop variable"
+evidence = "confirmed in 2 cases; toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "K_atoi_strtol"
+kind = "knowledge"
+cause = "atoi (inlined from stdlib.h) versus strtol decides the return register of uncprop; a main loop written as `int run = 1; while (run)` reproduces an abstract DIE of the original"
+evidence = "confirmed in 1 case; toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "K_switch_merge"
+kind = "knowledge"
+cause = "When `ret == -17 || ret == 0` is merged into cmn/cmpne the original was a switch (case -EEXIST: case 0:)"
+evidence = "confirmed in 1 case; toolchain GCC 4.9.3"
+gcc = ["4.9"]
+arch = ["arm"]
+
+[[pattern]]
+name = "K_literal_retval"
+kind = "knowledge"
+cause = "Constant return values of a double function stay as vldr literals / vmov immediates -> when the set of constants differs from the original, the return value or return type in the source is wrong (not a code-shape problem). Check this before searching for layout or register causes - `recoder lint` reports it as a float-constant difference"
+evidence = "confirmed in 8 cases (error return 0 -> -44, return type int -> double); toolchain GCC 5.4.0"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "G5_char_param"
+kind = "knowledge"
+cause = "GCC 5: declaring a parameter / local as char or unsigned char (in the prototype too) fixes the operand order of tst/cmp and the extension instructions; an explicit final `return;` line decides the return block and the line table"
+evidence = "confirmed in 2 cases (a log function with a `char level` parameter); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_dup_guard_freq"
+kind = "knowledge"
+cause = "GCC 5: a duplicate guard that leaves no code (a condition already true) changes block frequencies and the IPA-CP evaluation, and with them bb-reorder ties, clone creation, emission order and inlining order (put the guard on the case line or the line table gets a discriminator)"
+evidence = "confirmed in 5 cases (e.g. a guard that makes a .constprop clone disappear); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_early_inline"
+kind = "knowledge"
+cause = "Early inlining of GCC 5 also checks growth*(num_calls+1) > early-inlining-insns (14) -> a split head with two calls needs growth <= 4; the IPA inlining order follows badness (self size of the caller) and cannot be changed through frequencies alone"
+evidence = "confirmed in 2 cases (read from -fdump-ipa-inline-details); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_ifcvt_prob"
+kind = "knowledge"
+cause = "ifcvt find_if_case_2 of GCC 5 converts only when the else probability is above 50 %; whether ce3 emits an itet and whether a loop entry is if-converted depends on branch probabilities (loop exit 9 % heuristic) - guards, continue or while do not change them"
+evidence = "observed in 3 cases with __builtin_expect; no natural source form found yet; toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_incr_order"
+kind = "knowledge"
+cause = "GCC 5: the order of loop increments (`j++; p++;` vs `p++; j++;`) fixes the SSA numbers and flips the operand order of the end-pointer comparison (GCC 4.9 behaves the other way round)"
+evidence = "confirmed in 2 cases (`cmp r5, r4` fixed by swapping the increments); toolchains GCC 5.4.0, GCC 4.9.3"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "G5_inline_cast_loop_unsigned"
+kind = "knowledge"
+cause = "Changing the loop variable of an inlined helper from int to unsigned changes VRP decisions and makes the threading / IV (post-increment vstmia) of a `<= 0` check at the call site come out as in the original"
+evidence = "confirmed in 1 case; toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_inline_size_guard"
+kind = "knowledge"
+cause = "Shrinking a small function to the original form lowers its early-inline size and gets it inlined at its call sites. Duplicate guards that only VRP removes (e.g. `ctx != NULL` after a dereference) raise the self size of the inline summary without changing code, which keeps the calls"
+evidence = "confirmed in 1 case (self size 46 -> 51 keeps five calls; read from -fdump-ipa-inline-details); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_named_subexpr"
+kind = "knowledge"
+cause = "PRE of GCC 5 does not hoist an expression (ch+1) used on only part of the paths -> when the original computes it once after a check, stores it in a stack slot and reloads it in several places, the source kept it in a local (`int ch_no = ch + 1`). A frame larger by 8 bytes is the clue"
+evidence = "confirmed in 2 cases; toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_phi_decl_uid"
+kind = "knowledge"
+cause = "GCC 5: into-SSA creates PHIs in DECL_UID order of the variables (declaration order) and numbers them at once -> the declaration order of loop variables fixes PHI versions and the operand order of a mul. Other declaration orders mostly do not matter"
+evidence = "confirmed in 1 case (`unsigned int x, y;` with x first); exhaustive permutations of other declarations in 2 functions had no effect; toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_scalar_struct_phase0"
+kind = "knowledge"
+cause = "Layout under -fstack-protector-strong: arrays (phase 2) go on top by descending size, structs without arrays are phase 0 (below). When a large array of 64-bit settings lies below a smaller array in the original, it is a struct of scalar fields"
+evidence = "confirmed in 1 case (`cfg[26]` -> struct of 26 members); toolchain GCC 5.4.0"
+gcc = ["4.9", "5.4"]
+arch = ["arm", "thumb2"]
+
+[[pattern]]
+name = "G5_spill_pre_hash"
+kind = "knowledge"
+cause = "The order of LRA spill slots in GCC 5 is (frequency, pseudo number); the numbers are fixed when PRE creates reaching_reg in hash-bucket order of the expression table, whose size is proportional to the number of insn uids -> the amount of preceding code flips it"
+evidence = "observed in 1 case (two stack slots exchanged; 90 source variants without effect); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_ssa_operand_sort"
+kind = "knowledge"
+cause = "GCC 5: fold sorts the SSA operands of commutative operations and comparisons by ascending version number and the arm mulsi3 pattern reverses them in RTL -> the order in the source expression does not matter; only conversion statements (new SSA names), local copy variables and the loop form move the operand order of cmp / mul / add"
+evidence = "confirmed in 6 cases (`int count, i` order, `int y = y1;` copy, `unsigned int i`, `sizeof(int) * w * h`); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_stack_phase"
+kind = "knowledge"
+cause = "cfgexpand of GCC 5: inside phase 2 (non-char arrays) variables are placed from the top by descending size -> the relative position of two arrays changes only with type / size; structs without arrays are phase 0"
+evidence = "confirmed in 1 case (`char result[1][256]`), 1 case still open; toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "G5_unsigned_cbz"
+kind = "knowledge"
+cause = "GCC 5: an unsigned length / index gives the register assignment of the original but turns `<= 0` / `> 256` checks into cbz (==0) / bhi, or ivopts switches the exit test to a pointer IV - cast in the comparison only: `(unsigned int)cnt > 256`"
+evidence = "confirmed in 1 case (`int i;` + `(unsigned int)cnt > 256` + `i != cnt`); toolchain GCC 5.4.0"
+gcc = ["5.4"]
+arch = ["thumb2"]
+
+[[pattern]]
+name = "bittest_var_prob"
+kind = "knowledge"
+cause = "`if (x & BIT) continue;` has no probability heuristic (50 %). When the original keeps the loop body hotter yet uses a tst instruction, the source was `int t = x & BIT; if (t == BIT) continue;` - the opcode heuristic (== constant -> false) applies before fold turns (x&C)==C into !=0, and RTL still gets a tst. Writing `(x & C) == C` directly is folded by the parser and has no effect"
+evidence = "confirmed in 1 case (loop-exit block position matched, diff 46 -> 34); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "clamp_gt"
+kind = "knowledge"
+cause = "A size clamp `if (size >= N) size = N;` lets PRE split (size_t)size into two registers; `if (size > N) size = N;` gives the single-register cmp/movge MIN form of the original and lets the early-return condition value be reused as the loop counter"
+evidence = "confirmed in 2 cases (diff 219 -> 173, 457 -> 430); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "count_var_final"
+kind = "knowledge"
+cause = "Computing a count after a for loop from the loop variable (`k - start - 1`) makes the skipped path use the same expression; when the skipped path of the original loads a constant 0, the source used a separate counter (n++ from 0) that SCEV replaces by its final value"
+evidence = "confirmed in 1 case (diff 79 -> 65); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "dead_cond_branch_prob"
+kind = "knowledge"
+cause = "`if (a == 1)` makes the then side cold (opcode heuristic: == constant predicted false). When the original keeps the then side in line, a dead extra condition that is already known true (`&& p != NULL`, nonnull heuristic) raises the probability above 50 % (DOM removes the code)"
+evidence = "confirmed in 1 case (diff 314 -> 242; diagnosed with __builtin_expect); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "decl_init_order_int_i"
+kind = "knowledge"
+cause = "The order and registers of the initial movs of loop variables and locals that start from the same 0 / constant (mov ip,#0; mov r1,ip; mov r3,ip) follow the declaration order - declare `int i, len = strlen(s);` at the head of the function instead of `int i` inside the for"
+evidence = "confirmed in 1 case; a second function gave diff 0 but could not be adopted (inline budget of the CU); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "map_iter_const"
+kind = "knowledge"
+cause = "Receiving the result of map::find in a const_iterator flips the operand order (cmp rA,rB) of std::min(size, osize) in the inlined string compare of lower_bound -> the original used a non-const iterator"
+evidence = "confirmed in 1 case; toolchain GCC 4.6.3 (libstdc++ 4.6)"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "phi_const_cse_join"
+kind = "knowledge"
+cause = "When the same constant argument of a PHI (e.g. bool false) arrives from different condition arms, cse1 replaces each copy of the constant 0 by a register known to be 0 on that path and crossjump cannot merge them. When the original has one block (mov fp,#0) the source has a block where those paths join first - the form `if (b) b = false;` creates it"
+evidence = "confirmed in 1 case (diff 518 -> 356; (set r9 (reg p)) REG_EQUAL 0 seen in -fdump-rtl-cse1); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "strlen_in_cond"
+kind = "knowledge"
+cause = "A strlen call directly in the loop condition (`k < (int)strlen(s)`) makes the header more than a condition, so loop-header copying skips it (do_while_loop_p) and PRE moves the strlen to the modifying path -> the `mov k,#1; b check` shape of the original with bl strlen only on the modifying path. Re-computing a len variable in the body gives header copying and a guard instead"
+evidence = "confirmed in 2 cases (diff 1016 -> 790, 638 -> 518); toolchain GCC 4.6.3"
+gcc = ["4.6"]
+arch = ["arm"]
+
+[[pattern]]
+name = "vec_assign_call_order"
+kind = "knowledge"
+cause = "`vector<double> v; v[i] = f();` computes the address of the inlined operator[] before the call and keeps it live across it, using one more callee-saved register and moving the value through VFP + spill. When the original calls first (no fp in the push list, ldrd/strd copies through integer registers) and computes the address afterwards, the source was `double d = f(); v[i] = d;` (or a set(i, f()) method)"
+evidence = "confirmed in 1 case (push list and frame size matched, diff 1017 -> 994); toolchain GCC 4.6.3 (libstdc++ 4.6)"
+gcc = ["4.6"]
+arch = ["arm"]

@@ -1,0 +1,42 @@
+# ReCoder example project: restore the sources of orig/demo.elf (see README.md for the walk-through).
+# Almost every value below comes out of `recoder env detect orig/demo.elf`.
+
+[project]
+name = "demo"
+sources = "src"                    # one directory per target below it: src/demo
+originals = "orig"
+db = ".recoder/recoder.db"
+scratch = ".recoder/work"          # build copies, caches, backups (safe to delete)
+build_dir = "_rcbuild"
+
+[vars]                             # per-machine values; override with the environment variables RECODER_VAR_IMAGE / RECODER_VAR_LD
+IMAGE = "recoder-demo"             # Docker image with the compiler (built from ./Dockerfile)
+LD = "arm-linux-gnueabi-ld"        # an ARM cross linker on the host (line-table comparison of objects with several code sections)
+
+[tools]
+ld = "${LD}"
+
+[toolchain.gcc49]                  # env detect: compiler.version / compiler.package
+kind = "docker"
+image = "${IMAGE}"
+cc = "arm-linux-gnueabi-gcc-4.9 -std=c11"
+cxx = "arm-linux-gnueabi-g++-4.9 -std=c++11"
+c_flags = "-g1 -O2 -mfloat-abi=softfp -mfpu=vfp"        # env detect: flags.c
+note = "GCC 4.9.3-13ubuntu2 (Ubuntu 16.04), ARMv5T, ARM mode"
+
+[target.demo]                      # single-CU compile + scoring
+toolchain = "gcc49"
+orig = "demo.elf"
+mount = "/src/demo"                # env detect: path.source_root - the work copy is mounted here inside the container
+dest_default = "lib"               # src/<name> is generated into lib/<name>
+linepad = "pad"                    # how '@N' pins of *.src files are honoured
+bakskip = ["_build", "_rcbuild"]   # build products are left out of backups and verification copies
+build = { cmd = ["sh", "{root}/build.sh"], env = { OUT = "{out}", IMAGE = "${IMAGE}" } }
+cus = { util = "lib/util.c", codec = "lib/codec.c", main = "lib/main.c" }      # env detect: cu.order
+
+[unit.demo]                        # full build + SHA report (recoder status)
+label = "demo.elf"
+cmd = ["sh", "build.sh"]
+env = { OUT = "{root}/_build", IMAGE = "${IMAGE}" }
+prod = [["demo.elf", "_build/demo.elf"]]
+objs = "_build/*.o"

@@ -1,0 +1,207 @@
+"""`recoder status --all`: build every report unit of the configuration ([unit.*]) in a copy -> record SHA equality and the grade
+counts (fcmp) per CU in the DB (status table) and warn when something got worse than the previous record. The source tree is
+only read (builds happen in copies; products live below the status work directory of the configuration)."""
+import os, sys, re, json, glob, time, shutil, hashlib, subprocess
+from concurrent.futures import ThreadPoolExecutor
+from . import core
+from .core import P, db, now
+
+C = core.C
+ST = C.status_dir                 # root of build copies and products
+EB = C.originals
+
+# report units (order = order in the configuration file = report order). done=True: already identical to the original (SHA equality is expected).
+TARGETS = C.units
+BYNAME = {t['name']: t for t in TARGETS}
+SKIP = C.copy_skip
+
+def entries():
+    """Report entries: (key, display name, build unit, original file, relative path of the product, done)."""
+    out = []
+    for t in TARGETS:
+        for o, p in t['prod']:
+            key = o[:-4] if t.get('split') else t['name']
+            out.append((key, o if t.get('split') else t['label'], t, o, p, t['done']))
+    return out
+
+def root_of(t): return '%s/%s/%s' % (ST, C.sources_rel, t['dir'])
+
+def link_project_dirs(base):
+    """Symlink project directories next to the build copy (link_dirs of the configuration: tools, originals, headers that build scripts reach by relative path)."""
+    os.makedirs(base + '/' + C.sources_rel, exist_ok=True)
+    for d in C.link_dirs:
+        if not os.path.lexists(base + '/' + d) and os.path.exists(P + '/' + d):
+            try: os.symlink(P + '/' + d, base + '/' + d)
+            except FileExistsError: pass
+
+def copy_aux(base, aux):
+    """Files of other target directories that a build script calls (aux of the configuration): put into the copy at the same path relative to the sources."""
+    for rel in aux:
+        dst = '%s/%s/%s' % (base, C.sources_rel, rel)
+        if not os.path.exists(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.copyfile(C.sources + '/' + rel, dst)
+
+def prepare(t):
+    """<sources>/<dir> -> copy at <status work directory>/<sources>/<dir> (build directories excluded)."""
+    link_project_dirs(ST)
+    root = root_of(t); shutil.rmtree(root, ignore_errors=True)
+    shutil.copytree(C.sources + '/' + t['dir'], root, symlinks=True, ignore=shutil.ignore_patterns(*SKIP))
+    for f in t.get('clean', []):
+        if os.path.exists(root + '/' + f): os.unlink(root + '/' + f)
+    copy_aux(ST, t.get('aux', ()))
+    return root
+
+def build(t, log=None):
+    """Run build.sh in the copy -> dict(rc, sec, out (tail of the output), root)."""
+    root = prepare(t); t0 = time.time()
+    env = core.build_env(); env.update({k: v.format(root=root) for k, v in t['env'].items()})
+    cmd = [c.format(root=root) for c in t['cmd']]
+    r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
+    txt = r.stdout + ('\n--- stderr\n' + r.stderr if r.stderr.strip() else '')
+    os.makedirs(ST + '/logs', exist_ok=True); open('%s/logs/%s.log' % (ST, t['name']), 'w').write(txt)
+    return dict(rc=r.returncode, sec=time.time() - t0, out=txt, root=root)
+
+def sha(p):
+    h = hashlib.sha256(); h.update(open(p, 'rb').read()); return h.hexdigest()
+
+def objs_of(t, root=None):
+    if not t.get('objs'): return []
+    return sorted(glob.glob((root or root_of(t)) + '/' + t['objs']))
+
+# ---------------------------------------------------------------- compare and record
+KEYS = ('match', 'align', 'diff', 'missing', 'renum', 'foreign', 'extra')
+
+def _target_missing(O, rows, have):
+    """Original without DWARF: functions of the original inside the address range of user code that are in none of the .o files."""
+    from . import fcmp
+    span = [x['oaddr'] for x in rows if x.get('oaddr') is not None and x.get('main')]
+    if not span: return []
+    lo, hi = min(span), max(span); out = []
+    for n, sh, v, sz, t, bd in O.syms:
+        if t != 'STT_FUNC' or not sz or sh == 'SHN_UNDEF' or not lo <= (v & ~1) <= hi: continue
+        if fcmp.nclone(n) in have or n.startswith('__'): continue
+        out.append(n)
+    return sorted(set(out))
+
+def grade(t, origf, prodrel, root=None):
+    """Grade counts per CU of one report unit. -> dict(total={...}, cu={CU: {...}}, unver, bad=[(CU, function, grade, note)])"""
+    from . import fcmp
+    root = root or root_of(t); orig = EB + '/' + origf
+    tot = {k: 0 for k in KEYS}; cu = {}; bad = []; unver = 0; rows = []; have = set()
+    objs = objs_of(t, root) if t.get('objs') else [root + '/' + prodrel]       # a unit without .o files: linked file against linked file
+    O = fcmp.load(orig)
+    for o in objs:
+        r = fcmp.compare_obj(orig, o); R = fcmp.load(o)
+        name = os.path.basename(o)[:-2] if o.endswith('.o') else os.path.basename(o)
+        cu[name] = {k: r['count'][k] for k in KEYS}; unver += r['unver']
+        for k in KEYS: tot[k] += r['count'][k]
+        for x in r['funcs']:
+            g = 'foreign' if x.get('foreign') else ('renum' if x['renum'] else x['grade'])
+            if 'si' in x:
+                sh = R.syms[x['si']][1]; sn = R.secs[sh].name if isinstance(sh, int) else ''
+                x['main'] = not sn.startswith(('.text.startup', '.text.unlikely', '.text.exit', '.text.hot'))
+                have.add(fcmp.nclone(x['name'])); x['weaksym'] = R.syms[x['si']][5] == 'STB_WEAK'; x['cuname'] = name
+            x['_cu'] = name; rows.append(x)
+            if g in ('align', 'diff', 'missing', 'renum'): bad.append((name, x['name'], g, x.get('note') or (('@+0x%x %s' % (x['at'], x['why'])) if x.get('at') is not None else '')))
+    # weak symbols (the linker keeps one copy): when the copy of another CU matches the original, the mismatch of this CU is a 'foreign copy'
+    okw = {x['name'] for x in rows if x['grade'] in ('match', 'align')}
+    for x in rows:
+        if x['grade'] == 'diff' and not x.get('foreign') and not x['renum'] and x.get('weaksym') and x['name'] in okw:
+            x['foreign'] = True; tot['diff'] -= 1; tot['foreign'] += 1; cu[x['cuname']]['diff'] -= 1; cu[x['cuname']]['foreign'] += 1
+            bad[:] = [b_ for b_ in bad if not (b_[0] == x['cuname'] and b_[1] == x['name'])]
+    # conversely, when no CU matches (only foreign), turn it back into a real mismatch
+    for x in rows:
+        if x.get('foreign') and x['name'] not in okw:
+            okw.add(x['name']); tot['foreign'] -= 1; tot['diff'] += 1; bad.append(('(weak symbol)', x['name'], 'diff', 'the copy of every CU differs from the original'))
+    if t.get('objs') and not O.rel and not getattr(O, '_cu_dwarf', False):
+        ms = _target_missing(O, rows, have)
+        tot['missing'] += len(ms); bad += [('(target)', n, 'missing', 'inside the user-code range of the original but in no .o') for n in ms]
+        if ms: cu['(missing from the whole target)'] = dict({k: 0 for k in KEYS}, missing=len(ms))
+    funcs = [(x.get('cuname') or x.get('_cu') or '', x['name'], 'foreign' if x.get('foreign') else ('renum' if x['renum'] else x['grade']), x.get('osize'), x.get('rsize')) for x in rows]
+    funcs += [('(target)', n, 'missing', None, None) for n in (ms if (t.get('objs') and not O.rel and not getattr(O, '_cu_dwarf', False)) else [])]
+    return dict(total=tot, cu=cu, unver=unver, bad=bad, funcs=funcs)
+
+SCHEMA = core.SCHEMA
+
+def last(con, key):
+    r = con.execute('select at, built, sha_ok, total, cu, rsize from status where key=? order by id desc limit 1', (key,)).fetchone()
+    return None if not r else dict(at=r[0], built=r[1], sha_ok=r[2], total=json.loads(r[3] or '{}'), cu=json.loads(r[4] or '{}'), rsize=r[5])
+
+def worse(prev, cur):
+    """List of the points that got worse than the previous record."""
+    w = []
+    if prev is None: return w
+    if prev['built'] and not cur['built']: w.append('build failed (succeeded before)')
+    if prev['sha_ok'] and not cur['sha_ok']: w.append('SHA equal -> different')
+    p, c = prev['total'], cur['total']
+    if p and c:
+        if c.get('match', 0) < p.get('match', 0): w.append('match %d → %d' % (p.get('match', 0), c.get('match', 0)))
+        if c.get('match', 0) + c.get('align', 0) < p.get('match', 0) + p.get('align', 0): w.append('match+align %d → %d' % (p.get('match', 0) + p.get('align', 0), c.get('match', 0) + c.get('align', 0)))
+        for k in ('diff', 'missing'):
+            if c.get(k, 0) > p.get(k, 0): w.append('%s %d → %d' % (k, p.get(k, 0), c.get(k, 0)))
+        for n, v in cur['cu'].items():
+            q = prev['cu'].get(n)
+            if q and (v.get('match', 0) + v.get('align', 0) < q.get('match', 0) + q.get('align', 0)): w.append('CU %s match+align %d → %d' % (n, q.get('match', 0) + q.get('align', 0), v.get('match', 0) + v.get('align', 0)))
+    return w
+
+def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
+    """Build the targets (all when empty) -> compare -> record. -> (rows, warnings)"""
+    con = db(); con.executescript(SCHEMA)
+    ts = [t for t in TARGETS if not names or t['name'] in names or any(o[:-4] in names for o, _ in t['prod'] if t.get('split'))]
+    B = {}
+    if do_build:
+        def one(t):
+            r = build(t); print('  built %-18s %.0f s' % (t['name'], r['sec']), flush=True); return t['name'], r
+        with ThreadPoolExecutor(J) as ex: B = dict(ex.map(one, ts))
+    rows = []; warns = []
+    for key, label, t, origf, prodrel, done in entries():
+        if t not in ts: continue
+        root = root_of(t); prod = root + '/' + prodrel; orig = EB + '/' + origf
+        cur = dict(built=int(os.path.exists(prod)), sha_ok=0, total={}, cu={}, rsize=None)
+        note = ''
+        if cur['built']:
+            cur['sha_ok'] = int(sha(prod) == sha(orig)); cur['rsize'] = os.path.getsize(prod)
+            try:
+                g = grade(t, origf, prodrel, root); cur['total'] = g['total']; cur['cu'] = g['cu']; cur['bad'] = g['bad']; cur['unver'] = g['unver']; cur['funcs'] = g['funcs']
+            except Exception as e:
+                note = 'comparison error: %r' % (e,)
+        else:
+            note = 'no build product: ' + (B.get(t['name'], {}).get('out', '')[-200:].replace('\n', ' / '))
+        prev = last(con, key); w = worse(prev, cur)
+        if done and cur['built'] and not cur['sha_ok']: w.append('SHA differs although the target is marked done')
+        if not cur['built'] and not w: w.append('build failed')
+        if record:
+            con.execute('insert into status(key,label,at,built,sha_ok,osize,rsize,sha,total,cu,sec,note) values(?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (key, label, now(), cur['built'], cur['sha_ok'], os.path.getsize(orig), cur['rsize'], sha(prod) if cur['built'] else None,
+                         json.dumps(cur['total']), json.dumps(cur['cu'], ensure_ascii=False), B.get(t['name'], {}).get('sec'), note))
+        rows.append((key, label, done, cur, prev, note))
+        for x in w: warns.append((label, x))
+    if record: con.commit()
+    return rows, warns
+
+def table(rows, verbose=False):
+    L = ['%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s  %-16s %s' % ('target', 'state', 'SHA', 'match', 'align', 'diff', 'missing', 'renum', 'foreign', 'extra', 'prov confirmed/bytes/unverified', 'vs previous')]
+    try: from . import prov
+    except Exception: prov = None
+    for key, label, done, cur, prev, note in rows:
+        c = cur['total']; d = ''
+        if prev and prev['total'] and c:
+            dd = ['%s%+d' % (k, c.get(k, 0) - prev['total'].get(k, 0)) for k in ('match', 'align', 'diff', 'missing') if c.get(k, 0) != prev['total'].get(k, 0)]
+            if bool(prev['sha_ok']) != bool(cur['sha_ok']): dd.append('SHA changed')
+            d = ' '.join(dd) or 'same'
+        elif prev is None: d = '(first record)'
+        elif prev is False: d = ''
+        L.append('%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s  %-16s %s%s' % (label, 'done' if done else 'wip', ('same' if cur['sha_ok'] else 'DIFF') if cur['built'] else 'no-build',
+                 c.get('match', '-'), c.get('align', '-'), c.get('diff', '-'), c.get('missing', '-'), c.get('renum', '-'), c.get('foreign', '-'), c.get('extra', '-'),
+                 (prov.short(key) if prov else '') or '-', d, ('  ' + note) if note else ''))
+        if verbose:
+            for n, v in cur['cu'].items():
+                if any(v.get(k) for k in ('align', 'diff', 'missing', 'renum')): L.append('      %-24s match %d align %d diff %d missing %d renum %d' % (n, v['match'], v['align'], v['diff'], v['missing'], v['renum']))
+    return '\n'.join(L)
+
+def show_last():
+    con = db(); con.executescript(SCHEMA); rows = []
+    for key, label, t, origf, prodrel, done in entries():
+        p = last(con, key)
+        if p: rows.append((key, label + ' @' + p['at'][5:16], done, p, False, ''))
+    return rows

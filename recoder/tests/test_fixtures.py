@@ -1,0 +1,157 @@
+"""Public fixture tests - they need no compiler and no project configuration.
+
+Fixtures (tests/fixtures/demo, built by examples/demo/regen.sh from sources written for this purpose):
+  demo.elf      the "original": a small statically linked ARM image (GCC 4.9, -g1 -O2, compiled at /src/demo)
+  codec.o       the same CU compiled from an unfinished restoration - functions written differently on purpose, so that every grade
+                of the comparer and every kind of lint finding occurs:   find_slot (several returns instead of one), pick_entry (&& instead
+                of nested ifs), gain_of (unchanged, but shifted: align), kind_label (wrong string), rate_limit (wrong constant),
+                store_rec (wrong callee), reset_all + its helper clone (not restored: missing), slot_free (not static: extra),
+                scale.constprop (clone number differs: renum), grow_len (match)
+  util.o main.o CUs restored completely (all match)
+  codec.c.src   the source text codec.o was compiled from (for the pattern tests)
+run(verbose, out) -> (passed, failed)."""
+import os, re, hashlib
+from .. import fcmp, lint, srctext, guards, scrub
+from .. import patterns as PT
+from . import demo
+
+TITLE = 'public fixture tests (comparer grades · lint findings · pattern variants · env detect · strict rules · fixture hygiene)'
+ELF = demo.fix('demo.elf')
+
+def _grades(o):
+    r = fcmp.compare_obj(ELF, demo.fix(o))
+    return r, {x['name']: ('renum' if x['renum'] else x['grade']) for x in r['funcs']}, {x['name']: x for x in r['funcs']}
+
+def f1_grades():
+    """fcmp grades of the unfinished CU: match, align, diff, missing, extra and renum each occur where they were planted."""
+    r, g, by = _grades('codec.o')
+    assert g == {'find_slot': 'diff', 'pick_entry': 'diff', 'gain_of': 'align', 'kind_label': 'diff', 'rate_limit': 'diff', 'store_rec': 'diff', 'grow_len': 'match',
+                 'scale.constprop.0': 'renum', 'slot_free': 'extra', 'reset_all': 'missing', 'wipe.constprop.1': 'missing'}, g
+    assert r['count'] == dict(match=1, align=1, diff=5, missing=2, extra=1, renum=1, foreign=0) and r['cu'] == 'codec.c' and r['unver'] == 0, r['count']
+    assert by['kind_label']['why'] == 'sym' and by['kind_label']['osize'] == by['kind_label']['rsize']          # same code, the string it points to differs
+    assert by['store_rec']['why'] == 'target'                                                                      # the call goes to another function
+    assert by['scale.constprop.0']['oname'] == 'scale.constprop.2' and 'clone number differs' in by['scale.constprop.0']['note']
+    n = by['gain_of']['note']; assert n.startswith('alignment only') and 'size difference of preceding functions' in n and by['gain_of']['osize'] != by['gain_of']['rsize'], n
+    t = fcmp.fmt(r); assert 'MATCH 1 / ALIGN 1 / DIFF 5 / MISSING 2 / not in original 1 / renumbered 1' in t, t.splitlines()[-1]
+
+def f2_complete_cus_and_self():
+    """Completely restored CUs are all match; the original compared with itself (linked file against linked file) matches in every function."""
+    for o, n in (('util.o', 3), ('main.o', 1)):
+        r, g, by = _grades(o); assert set(g.values()) == {'match'} and len(g) == n and r['count']['match'] == n, (o, g)
+    r = fcmp.compare_obj(ELF, ELF); assert r['count']['match'] == 14 and sum(r['count'].values()) == 14, r['count']
+
+def f3_named_and_difflines():
+    """Comparing selected functions only; diff line counts shrink to 0 for a match and are positive for a diff."""
+    r = fcmp.compare_obj(ELF, demo.fix('codec.o'), ['grow_len', 'pick_entry'], diff=True)
+    assert sorted(x['name'] for x in r['funcs']) == ['grow_len', 'pick_entry'] and r['count']['missing'] == 0, r['funcs']
+    d = fcmp.difflines(ELF, demo.fix('codec.o'), ['grow_len', 'pick_entry', 'find_slot', 'reset_all'])
+    assert d['grow_len'][2] == 0 and d['pick_entry'][2] > 0 and d['find_slot'][2] > 0 and d['reset_all'][1] == 0, d
+
+def f4_lint_findings():
+    """lint: the planted behaviour differences are found with their grade (A string, A call target, B integer constant); the two functions
+    that differ only in shape (find_slot, pick_entry) have no A / B item."""
+    rows = {x['name']: x for x in lint.lint_obj(ELF, demo.fix('codec.o'))}
+    assert set(rows) == {'find_slot', 'pick_entry', 'kind_label', 'rate_limit', 'store_rec'}, sorted(rows)
+    assert {n: x['top'] for n, x in rows.items()} == {'find_slot': None, 'pick_entry': 'C', 'kind_label': 'A', 'rate_limit': 'B', 'store_rec': 'A'}
+    assert rows['kind_label']['diff']['str'] == ([b'overflow'], [b'overrun'])
+    assert rows['store_rec']['diff']['call'] == (['fold16'], ['clamp_to'])
+    assert rows['rate_limit']['diff']['num'] == ([250000], [25000])
+    assert lint.keyset(rows['find_slot']['diff']) == set() and lint.keyset(rows['pick_entry']['diff']) == set()
+    assert ('str', 'o', "'overflow'") in lint.keyset(rows['kind_label']['diff']) and ('call', 'r', 'clamp_to') in lint.keyset(rows['store_rec']['diff'])
+    t = '\n'.join(lint.fmt_row(rows['kind_label'])); assert "original only: 'overflow'" in t and "rebuilt only: 'overrun'" in t, t
+    assert lint.lint_obj(ELF, demo.fix('util.o')) == [] and len(lint.lint_obj(ELF, demo.fix('util.o'), all_funcs=True)) == 3
+
+def _ctx(name):
+    L = open(demo.fix('codec.c.src')).read().split('\n'); r = srctext.find_func(L, name)
+    return PT.Ctx('demo', name, name, 'codec.c.src', L, r[0], r[1], {'codec.c.src': '\n'.join(L)}, False)
+
+def f5_pattern_single_return():
+    """Pattern single_return on find_slot: every return goes through one exit (`goto out_`), the declaration fills the blank line after
+    the brace (so no line moves) and the '@N' pins stay."""
+    ctx = _ctx('find_slot'); vs = {v.name: v for v in PT.PATTERNS['single_return'](ctx)}
+    assert set(vs) == {'single_return@goto', 'single_return@goto_init0'}, sorted(vs)
+    N = vs['single_return@goto'].lines; t = '\n'.join(N)
+    assert N[1] == '{' and N[2] == '\tint ret_;' and N[3] == '\tint i;', N[:6]
+    assert '\t\tif (slot_free(&r[i])) { ret_ = i; goto out_; }' in N and '\t\tif (r[i].len > SLOT_MAX) { ret_ = -2; goto out_; }' in N and '\tret_ = -1;' in N, t
+    assert N[-2].replace(' ', '').replace('\t', '') == 'out_:returnret_;' and N[-1] == '}' and len(N) == len(ctx.L) + 1 and 'return i;' not in t
+    assert vs['single_return@goto_init0'].lines[2] == '\tint ret_ = 0;'
+    assert not list(PT.PATTERNS['single_return'](_ctx('grow_len')))                    # one return only: nothing to do
+
+def f6_pattern_cond_split():
+    """Pattern cond_split on pick_entry: `if (A && B) S` becomes nested ifs on the same line; no variant of any pattern carries a diagnostic marker."""
+    ctx = _ctx('pick_entry'); vs = list(PT.PATTERNS['cond_split'](ctx))
+    assert [v.name for v in vs] == ['cond_split@and:if_(idx_>=_0_&&_idx_<_n)_return_'], [v.name for v in vs]
+    assert vs[0].lines[2] == '\tif (idx >= 0) if (idx < n) return (int)fold16(r[idx].buf, r[idx].len);' and len(vs[0].lines) == len(ctx.L), vs[0].lines
+    for fn in ('find_slot', 'pick_entry', 'kind_label', 'rate_limit', 'store_rec'):
+        c = _ctx(fn)
+        for p, gen in PT.PATTERNS.items():
+            for v in gen(c):
+                assert not guards.diag_hits({'f': '\n'.join(c.L)}, {'f': '\n'.join(v.lines or [])}), (fn, v.name)
+
+def f7_env_detect():
+    """env detect on the fixture original: compiler and package revision, recorded options, build path, CU order; the Dockerfile draft pins the package."""
+    from .. import env
+    r = env.detect(ELF); it = {x['key']: x for x in r['items']}
+    assert it['compiler.user']['value']['version'] == '4.9.3' and it['compiler.user']['confidence'] == env.CERTAIN, it['compiler.user']
+    assert it['distro']['value']['release'] == '16.04' and it['distro']['value']['package_revision'] == '4.9.3-13ubuntu2' and it['distro']['confidence'] == env.INFERRED
+    fl = it['flags.c']['value']; assert all(x in fl for x in ('-g1', '-O2', '-std=c11', '-mfloat-abi=softfp', '-mfpu=vfp')), fl
+    assert it['path.source_root']['value'] == '/src/demo/lib' and it['arm.code_mode']['value'] == 'ARM' and it['elf.kind']['value'].startswith('statically linked')
+    assert [os.path.basename(x) for x in it['cu.order']['value']] == ['util.c', 'codec.c', 'main.c'], it['cu.order']['value']
+    text, notes = env.dockerfile(r)
+    assert 'FROM ubuntu:16.04' in text and 'gcc-4.9-arm-linux-gnueabi=4.9.3-13ubuntu2' in text and demo.BANNER in text, text
+
+def f8_func_spans():
+    """Function spans by brace matching: attributes, multi-line headers, one-line bodies; struct / initialiser / macro blocks are not functions."""
+    L = open(demo.fix('codec.c.src')).read().split('\n')
+    assert [n for a, b, c, n in srctext.func_spans(L)] == ['slot_free', 'scale', 'find_slot', 'pick_entry', 'gain_of', 'kind_label', 'rate_limit', 'store_rec', 'grow_len']
+    for a, b, c, n in srctext.func_spans(L): assert srctext.find_func(L, n) == (a, c), n
+    T = ['struct a { int x; };', 'static const int tab[] = { 1, 2 };', 'int Foo::bar(int a,', '             int b) const', '{', '\tif (a) { return 1; } /* } */', '\treturn 0; // {', '}',
+         'enum e { A, B };', 'int g(void) { return 1; }', '#define M(x) do { \\', '   x } while (0)', 'static __attribute__((noinline)) void h(struct a v)', '{', '\tputs("}{");', '}']
+    assert srctext.func_spans(T) == [(2, 4, 7, 'Foo::bar'), (9, 9, 9, 'g'), (12, 13, 15, 'h')], srctext.func_spans(T)
+
+def _st(**g): return {n: dict(grade=v, keys=set(), c=set(), cu='x') for n, v in g.items()}
+
+def f9_strict_rules():
+    """The strict rules of apply-patch --strict (guards.strict): an illusory gain (the count rises, no edited function newly matches),
+    calls added to a function that does not match (calls of a matching function pass), edits outside functions, no state."""
+    A = 'int k;\nint f(int a)\n{\n\treturn a + 1;\n}\nint g(int a)\n{\n\treturn a;\n}\nint h(int a)\n{\n\treturn a * 2;\n}\n'
+    ident = lambda s: s
+    S = lambda F, b, v, mb, mv: guards.strict('t', {'x.c': A}, {'x.c': F}, dict(match=mb, lint=_st(**b)), dict(match=mv, lint=_st(**v)), name_of=ident)
+    B = A.replace('return a + 1;', 'return 1 + a;')                                              # f edited, but it is h that newly matches
+    r = S(B, dict(f='diff', g='match', h='diff'), dict(f='diff', g='match', h='match'), 1, 2)
+    assert r['illusory'] and r['new_match'] == ['h'] and r['edited'] == ['f'] and not r['scope_change'] and r['call_added'] == [], r
+    r = S(B, dict(f='diff', g='match', h='diff'), dict(f='match', g='match', h='match'), 1, 3); assert not r['illusory'] and r['new_match'] == ['f', 'h'], r
+    r = S(B, dict(f='diff', g='match', h='diff'), dict(f='diff', g='match', h='diff'), 1, 1); assert not r['illusory'], r       # no gain, nothing illusory
+    C = A.replace('int k;', 'long k;')                                                           # an edit outside functions cannot be attributed
+    r = S(C, dict(f='diff', g='match', h='diff'), dict(f='diff', g='match', h='match'), 1, 2); assert r['scope_change'] and not r['illusory'] and r['edited'] == [], r
+    D = A.replace('return a + 1;', 'return put(a) + 1;')                                         # a call added to f
+    r = S(D, dict(f='diff', g='match', h='diff'), dict(f='diff', g='match', h='diff'), 1, 1); assert r['call_added'] == ['put'], r
+    r = S(D, dict(f='diff', g='match', h='diff'), dict(f='match', g='match', h='diff'), 1, 2); assert r['call_added'] == [] and not r['illusory'], r   # f matches: its calls are proven by bytes
+    E = A + 'int extra(int a)\n{\n\treturn put(a);\n}\n'                                         # a new function that is not in the original at all
+    r = S(E, dict(f='diff', g='match', h='diff'), dict(f='diff', g='match', h='diff'), 1, 1); assert r['call_added'] == ['put'] and r['edited'] == ['extra'], r
+    G = A.replace('return a;', 'return a; /* note("x") in a comment, "call(" in a string is none either */').replace('int k;', 'int k; int proto(int);')
+    r = S(G, dict(f='diff', g='match', h='diff'), dict(f='diff', g='match', h='diff'), 1, 1); assert r['call_added'] == [], r
+    r = guards.strict('t', {'x.c': A}, {'x.c': B}, dict(match=1), dict(match=2), name_of=ident); assert r['state'] is False and not r['illusory'], r
+    r = S(B, dict(f='diff', **{'s.constprop': 'renum'}), dict(f='diff', **{'s.constprop': 'match'}), 0, 1); assert r['illusory'] and r['new_match'] == ['s.constprop'], r
+
+def f10_fixture_hygiene():
+    """The fixtures carry no trace of the machine they were built on: every path inside them is below /src/demo, no home directory, no
+    e-mail address; and the fixture original is the file of the example project."""
+    for f in sorted(os.listdir(demo.FIX)):
+        b = open(demo.fix(f), 'rb').read(); t = scrub.binary_text(b, demo.fix(f)) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        paths = set(re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t)) if b'\0' in b[:8192] else set()
+        assert all(p.startswith('/src/demo') for p in paths), (f, sorted(paths))
+        assert len(b) < 16384, (f, len(b))
+    assert len(scrub.binary_text(open(ELF, 'rb').read(), ELF).split('\n')) > 40 and 'find_slot' in scrub.binary_text(open(ELF, 'rb').read())
+    if demo.example_dir():
+        h = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
+        assert h(ELF) == h(demo.EXAMPLE + '/orig/demo.elf') and h(demo.fix('codec.c.src')) == h(demo.EXAMPLE + '/src/demo/src/codec.c.src'), 'fixtures and example differ: run examples/demo/regen.sh'
+
+TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
+         f9_strict_rules, f10_fixture_hygiene]
+
+def run(verbose=False, out=print, toolchain=True):
+    if not demo.have_fixtures():
+        out('  --   fixtures missing (%s)' % demo.FIX); return 0, 1
+    return demo.run_tests(TESTS, verbose, out)

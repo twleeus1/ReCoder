@@ -1,0 +1,5 @@
+# state and scratch copies of recoder, generated sources, build products
+.recoder/
+src/demo/lib/
+src/demo/_build/
+src/demo/_rcbuild/

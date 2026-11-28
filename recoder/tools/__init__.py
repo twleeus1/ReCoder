@@ -1,0 +1,1 @@
+"""Scoring helpers (used as functions inside the package): linepad (line-pinned source generation), linetable (.debug_line comparison), numsyms (numbered-symbol gaps), funcorder (function placement order)."""

@@ -1,0 +1,30 @@
+---
+name: recoder-probe-diagnosis
+description: 분기 확률 진단(recoder probe) 사용법과 결과 읽는 법 — 어느 분기를 몇 % 로 보면 일치하는지, 그 확률을 내는 자연 소스 형태 찾기. 블록 배치·분기 방향만 다른 함수가 정체됐을 때 읽는다.
+---
+# probe — 분기 확률 진단
+
+증상: 명령은 거의 같은데 블록 순서·분기 방향·조기 return 위치·fnsplit(.part) 여부가 다르다. 원인은 대개 컴파일러가 분기에 매긴 **예측 확률**이다.
+
+```
+recoder probe <대상> <함수> [-j 24] [--top 8]        # 분기마다 __builtin_expect + 확률 훑기 → 자연형 후보 시험
+recoder probe <대상> <함수> --dump                    # + fnsplit / ipa-inline / IRA / 예측(profile_estimate) 덤프 요약
+recoder probe <대상> <함수> --dump-only               # 덤프 요약만(빠름)
+recoder probe <대상> <함수> --branch 4 --probs 76,78,80,82   # 특정 분기·확률만
+```
+하는 일(전부 작업 폴더 사본에서): ① 조건 분기(if/while/for 조건, `&&` `||` 피연산자) 찾기 ② 분기 하나에 `__builtin_expect(!!(조건), 0|1)` 를 넣고 `--param builtin-expect-probability=N` 을 훑어 그 CU 만 컴파일·fcmp ③ 좋아진 분기는 최선 확률 둘레를 1~2 % 간격으로 다시 ④ 일치가 안 나오면 두 분기 조합 ⑤ 진단 표기 없는 자연형 후보(기존 패턴의 가드·반환·비교·switch 계열 + 중첩 중복 가드 + 죽은 부정 가드) 채점.
+
+## 결과 읽기
+* `#4 L33 if fd == -1 → match diff 0 (p=20%)` — 4번 분기(함수 안 33번째 줄)의 조건이 **참일 확률을 20 %** 로 보면 일치한다. `[p:diff …]` 는 확률별 diff 줄 수(M = 일치).
+* `prediction for the current source (bb 7): true 3.8% <- opcode values nonequal 28%, call 71%, negative return 4%` — 컴파일러가 지금 소스에 매긴 확률과 그 근거 휴리스틱. 목표 확률과의 차이가 고칠 방향이다.
+* `prediction-combination hints` — 지금 휴리스틱에서 하나를 빼거나/더하거나/바꿔 목표 창에 드는 조합(이 CU 덤프에서 실제로 관측된 값만 씀). 예: 비교가 0 과의 비교면 opcode 휴리스틱이 없어진다, 실패 경로의 반환값이 음수 상수가 아니면 negative return 이 없어진다, 경로에 호출이 생기면 call 이 붙는다.
+* 판정: 분기 확률이 원인(진단 표기로 일치) / 부분(줄지만 다른 원인이 겹침) / 확률이 아님(식 구조·자료형·인라인·레지스터 할당을 볼 것 — `--dump` 의 inline·IRA 요약).
+* 자연형 후보가 match 로 나오면 출력된 명령(`recoder apply …` 또는 `recoder apply-patch …`)으로 반영한다.
+
+## 규칙
+* 진단 표기(`__builtin_expect`, `--param`)는 사본에만 있다. 진단 결과를 그대로 소스에 넣지 않는다 — 반영 경로가 거부한다. [no-diag-markers]
+* 자연형으로 중복·죽은 가드를 쓸 때는 순수식만. [pure-guards]
+* 자연형을 못 찾은 채 근거 있는 가설이 정해진 횟수만큼 실패하면 probe 결과(분기, 확률, 지금 예측)를 프로젝트의 검토 문서(`review_doc`)에 적고 넘어간다. [ten-failures]
+
+## 한계
+확률 N 은 CU 전체에 하나라 분기마다 다른 확률의 조합은 못 본다. GCC 4.6 은 `--param builtin-expect-probability` 가 없어 0/1 두 가지(고정 확률)만 본다. 여러 줄에 걸친 조건·삼항·switch 는 진단 대상이 아니다.
