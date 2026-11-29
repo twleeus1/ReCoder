@@ -31,7 +31,7 @@ CONTRACTS = {
     'audit':       ('backups · ' + DBA + ' · ' + SRC, SP + '(audit)', 'worse, unverified, with_items', '0'),
     'prov':        (DBF + ' · source comments · documents', DBF + '.prov(--refresh)', 'counts{target: {confirmed, bytes, unverified}}', '0'),
     'probe':       (SRC + ' · ' + DBF, 'DB probes/attempts/cache · ' + SP + ' (diagnostic copy)', 'target, func, cu, base, nbranch, branches[{k, line, kind, cond, cells, best}], best, combo, natural{tried, found[…]}, verdict, dump', '0'),
-    'crossport':   (SRC + ' · backups · ' + DBF + '/attempts', DBA + ' · DB cache · ' + SP + ' (with --apply the same as apply-patch)', 'found[{target, func, src, via, hunk, judge, ok, cu_before, cu_after, diff_before, diff_after, patch, cmd}], tried, pairs, changes, applied', '0'),
+    'crossport':   (SRC + ' · backups · ' + DBF + '/attempts', DBA + ' · DB cache · ' + SP + ' (with --apply the same as apply-patch)', 'found[{target, func, src, via, hunk, helpers, judge, ok, cu_before, cu_after, diff_before, diff_after, patch, cmd}], tried, pairs, changes, stats{judge: n}, na, reasons{na: {reason: n}, error: {reason: n}}, unported[{target, func, src, tried, reasons}], applied', '0'),
     'export':      ('DB · ' + SRC + ' (hashes)', 'snapshot file', 'file, sha256, targets, patterns, rows, bytes', '0'),
     'import':      ('snapshot file', 'DB patterns/functions/attempts/status/probes/provmeta', 'file, sha256, snapshot_at, added, skipped, drift, version_diff, dry_run', '0'),
     'contracts':   ('argparse definitions', 'docs/commands.md (--write)', 'commands, in_sync', '0 / 1 (--check: the document is stale)'),

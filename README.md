@@ -121,7 +121,7 @@ step-by-step walk-through to a byte-identical rebuild - is in [`examples/demo`](
 | `apply-patch` | apply a manual edit through the same gate; `--strict` adds the rules for unattended use (no `--force`, illusory gains and added calls rejected) |
 | `pat` | the pattern knowledge: `list`, `show`, `add`, and `search <word...>` (works without a project) |
 | `probe` | branch-probability diagnosis (`__builtin_expect` sweeps in a scratch copy) and natural source forms that reproduce the found layout |
-| `crossport` | port a change that produced a match in one target to the same function in sibling targets |
+| `crossport` | port a change that produced a match in one target to the same function in sibling targets - together with the inlined helpers it calls, with line pins moved to the sibling's numbering; candidates the sibling cannot compile are reported as not applicable, with the reason |
 | `audit`, `prov` | re-check applied changes; label each function `confirmed / bytes-only / unverified` |
 | `export`, `import` | snapshot of the state database |
 | `scrub-list`, `scrub-check` | build a forbidden-word list from binaries and check a tree for leaks before publishing |
@@ -249,6 +249,11 @@ read-only call is stopped (`submit_patch` is never interrupted).
   the gate rejects any change that introduces them and there is no override.
 - **Dead / duplicate guards only with pure expressions** (no call, assignment or increment).
 - **Originals are read-only.** `env`, `cmp`, `lint`, `scrub-list` only read the files you point them at.
+- **Commands may run side by side.** Several shells or agents can work on one project at once. Writes
+  to the state DB wait for its lock; every work directory that is rebuilt in place (the baseline copy,
+  the build copy behind `status` / `cmp` / `lint`, the verify copy) is rebuilt by one process while the
+  others wait and then read a whole copy; `apply` / `apply-patch` on one target run one after the other.
+  (The locks are `flock` files below the scratch directory; on a platform without `flock` they do nothing, so do not run in parallel there.)
 - **Nothing is downloaded.** `env dockerfile` only writes a draft; you decide what to build and fetch.
 - **Check before publishing.** A forbidden-word list made from your originals (`scrub-list`) stays
   private; `scrub-check` verifies that names, paths, e-mail addresses and home directories from them
@@ -268,8 +273,9 @@ read-only call is stopped (`submit_patch` is never interrupted).
   the merge of all objects, libraries included. The built-in tables (package revision → release,
   library banners) are small; unknown revisions are reported as such.
 - `lint` tracks values approximately; its B/C grades also react to optimisation differences, and
-  differences that never pass through a register value (comparison direction, arithmetic structure,
-  type widths) are invisible to it.
+  differences that never pass through a register value (arithmetic structure, type widths) are
+  invisible to it. Its path facts (which call always follows which, which comparison decides a call)
+  see calls and block fills only, and react to the way the compiler merges or splits branches.
 - `probe` uses one probability per translation unit, and GCC 4.6 has no
   `--param builtin-expect-probability` (only the fixed 0/1 settings are tried there).
 - Comparing linked file against linked file (units without `.o` files) has no relocations to go by;

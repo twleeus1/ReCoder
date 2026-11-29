@@ -7,10 +7,20 @@ point per block), a set of facts is extracted on each side, and the sets are com
   glob   names of referenced globals / functions (+offset)     off    field offsets from a pointer (add #0x400 + [#5] is merged to 0x405)
   line   the __LINE__ argument of log functions (the argument position is found from statistics of the original)    arg    constant call arguments (function, position, value)
   ret    constant in r0 right before return             store  constants stored to fields / globals (target, value)
+Path facts (the same calls and constants, another way between them). A call site is named by its target, and by target + constant
+arguments (the __LINE__ argument left out); a block that stores the same small constant to FILL bytes or more (an inlined memset, an
+aggregate initialisation) counts as a call of the pseudo target (fill)(value, bytes). On the block graph (cut at calls that do not return):
+  follow  (X, E): after every X call an E call follows on every path out of the function (an endless loop leaves at its entry block) -
+          e.g. the original skips a clean-up with `continue` where the rebuild always runs it
+  path    the comparison that decides whether a call happens: (call, relation, constant) for a conditional branch (return, tail call,
+          conditionally executed call) one outcome of which leads to the call on every path while the other can leave without it;
+          pathv the same without a constant (register against register: only the class of the relation), or decided by a switch table
 Register numbers, block placement, instruction order, literal-pool positions and the stack frame do not enter the result (stack-relative accesses are dropped).
-Grades  A certain (strings, call targets, floats, global names, log lines)  B likely (large integer constants, call counts, constant arguments, global offsets)
-        C for reference (small constants, field offsets, returns, stores, order of global stores, items only in an expanded body,
-          addresses into the middle of a string - these also change with optimisation differences)
+Grades  A certain (strings, call targets, floats, global names, log lines)  B likely (large integer constants, call counts, constant arguments, global offsets,
+          call always followed by)
+        C for reference (call conditions - comparisons that mean the same after an earlier test read differently -, small constants, field offsets,
+          returns, stores, order of global stores, items only in an expanded body, addresses into the middle of a string - these also change with
+          optimisation differences)
 A function's own .part pieces are merged into the body; when a call target exists on one side only, is a user function, and traces of its
 body are found on the other side, the body is expanded (an inlining difference) and the comparison repeated.
 A value of the original (linked file) that may be an integer or an address is decided by looking at the rebuilt side (certain through relocations).
@@ -22,8 +32,12 @@ from .fcmp import u16, u32, sx, M32, norm
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from capstone import arm_const as AC
 
-VERSION = 2            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
+VERSION = 3            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
+                       # 3: path facts (call always followed by, call condition); stack arguments are the contiguous slots the function does not read back;
+                       #    Thumb-2 word switch tables (adr + ldr.w pc) and the length of tbb / tbh tables
 CAP = 6                      # size limit of a value set (beyond it: 'unknown')
+FILL = 12                    # a block that stores the same small constant to this many bytes or more is an inlined memset / aggregate initialisation (a pseudo call for the path facts)
+FILLNAME = '(fill)'
 TINY = 255                   # integer constants with |v| <= TINY are grade C
 RN = {AC.ARM_REG_R0 + i: i for i in range(13)}; RN[AC.ARM_REG_SP] = 13; RN[AC.ARM_REG_LR] = 14; RN[AC.ARM_REG_PC] = 15
 _CL = re.compile(r'\.(constprop|part|isra|clone|lto_priv)(\.\d+)?')
@@ -41,7 +55,10 @@ for _k, _n in (('mov', ('MOV', 'MOVW')), ('movt', ('MOVT',)), ('mvn', ('MVN',)),
 _W = {}
 for _n, _w in (('LDR', 4), ('LDRB', 1), ('LDRH', 2), ('LDRSB', 1), ('LDRSH', 2), ('LDRD', 8), ('STR', 4), ('STRB', 1), ('STRH', 2), ('STRD', 8)):
     for _i in _ids(_n): _W[_i] = _w
-_ID = {n: getattr(AC, 'ARM_INS_' + n, -1) for n in ('CMN', 'ORR', 'AND', 'BIC', 'EOR', 'LSL', 'LSR', 'ASR', 'BLX', 'TBH', 'LDMIB', 'LDMDB', 'LDMDA', 'STMDB', 'STMDA', 'STMIB', 'CBZ')}
+_ID = {n: getattr(AC, 'ARM_INS_' + n, -1) for n in ('CMN', 'ORR', 'AND', 'BIC', 'EOR', 'LSL', 'LSR', 'ASR', 'BLX', 'TBH', 'LDMIB', 'LDMDB', 'LDMDA', 'STMDB', 'STMDA', 'STMIB', 'CBZ', 'TST', 'TEQ')}
+_CCN = {getattr(AC, 'ARM_CC_' + n): n for n in ('EQ', 'NE', 'HS', 'LO', 'MI', 'PL', 'VS', 'VC', 'HI', 'LS', 'GE', 'LT', 'GT', 'LE')}
+_CCINV = dict(EQ='NE', NE='EQ', HS='LO', LO='HS', MI='PL', PL='MI', VS='VC', VC='VS', HI='LS', LS='HI', GE='LT', LT='GE', GT='LE', LE='GT')
+_CCSWAP = dict(EQ='EQ', NE='NE', HS='LS', LS='HS', LO='HI', HI='LO', GE='LE', LE='GE', LT='GT', GT='LT')      # condition after exchanging the two compared operands
 _MD = {}
 def _md(thumb):
     m = _MD.get(thumb)
@@ -136,23 +153,35 @@ def _flows(B, ins):
             if icall: I.k = 'icall'
             elif m and m[1] == 15 and m[2] >= 0: f = ('tbl', _table(B, I, at))
             elif m and m[1] == 13: f = ('ret',)
-            else: f = ('jr', -1)
+            else:
+                f = ('jr', -1)
+                if m and m[2] >= 0 and m[5] == 2:           # Thumb-2 switch with a word table: adr rX, table ; ldr.w pc, [rX, rY, lsl #2]
+                    for J in reversed(ins[max(0, n - 4):n]):
+                        if J.k == 'adr' and J.ops and J.ops[0][1] == m[1] and J.p and J.p[0] == 'adr' and J.p[2] is not None:
+                            ts = _table(B, I, at, J.p[2])
+                            if ts: f = ('tbl', ts)
+                            break
+                        if m[1] in J.rw or J.flow is not None: break
         elif k == 'add' and ops and ops[0][1] == 15:
             ts = []; q = n + 2
             while q < len(ins) and ins[q].k == 'b' and not ins[q].cc and ins[q].o == ins[q - 1].o + ins[q - 1].n: ts.append(ins[q].o); q += 1
             f = ('tbl', ts)
         elif k == 'tb':
-            ts = []
+            ts = []; lim = None
+            for J in reversed(ins[max(0, n - 4):n]):            # `cmp rX, #N ; bhi default ; tbb [pc, rX]`: the table has N + 1 entries (padding after it is not an entry)
+                if J.k == 'cmp' and len(J.ops) == 2 and J.ops[1][0] == 'i' and not J.cc: lim = J.ops[1][1] + 1; break
+                if J.sf: break
             for o, sz, kind, base in B.items:
                 if kind == 'J' and base == I.o + 4:
+                    if lim is not None and (o - base) // sz >= lim: continue
                     t = base + 2 * int.from_bytes(B.d[o:o + sz], 'little')
                     if t in at: ts.append(t)
             f = ('tbl', ts)
         I.flow = f; prev = I
 
-def _table(B, I, at):
-    """Address table after ldr pc, [pc, rX, lsl #2] -> target offsets inside the function."""
-    o = I.o + 8 if not I.thumb else ((B.start + I.o + 4) & ~3) - B.start + 0
+def _table(B, I, at, start=None):
+    """Address table after ldr pc, [pc, rX, lsl #2] (or at offset start) -> target offsets inside the function."""
+    o = start if start is not None else (I.o + 8 if not I.thumb else ((B.start + I.o + 4) & ~3) - B.start + 0)
     ts = []; k = B.item_at(o)
     while k is not None and k < len(B.items) and B.items[k][2] == 'D' and B.items[k][1] == 4:
         off = B.items[k][0]; w = u32(B.d, off); r = B.rel.get(off)
@@ -207,7 +236,7 @@ def meet(a, b, tag):
         if len(u) > CAP or any(q[0] not in _SETK for q in u): r.append(opq((tag, i)))
         else: r.append(u)
     s = {k: v for k, v in a.s.items() if b.s.get(k) == v}
-    return St(r, a.f | b.f, s, {k for k in (a.sf | b.sf) if k in s})
+    return St(r, a.f | b.f, s, {k for k in (a.sf | b.sf) if k in s} | (a.sf & b.sf))
 
 def _textlike(b):
     for enc in ('utf-8', 'euc-kr'):
@@ -241,14 +270,19 @@ def rodesc(X, sec, addr):
 
 # ================================================================ fact sets
 class Facts:
-    __slots__ = ('val', 'flt', 'call', 'cref', 'off', 'arg', 'ret', 'store', 'ncode', 'seq')
+    __slots__ = ('val', 'flt', 'call', 'cref', 'off', 'arg', 'ret', 'store', 'ncode', 'seq', 'guard', 'ckey', 'nparts', 'amb', 'after')
     def __init__(self):
         self.val = set(); self.flt = set(); self.call = collections.Counter(); self.cref = {}; self.off = set(); self.arg = set(); self.ret = set(); self.store = set(); self.ncode = 0; self.seq = []
+        self.after = set()                                  # (call X, call E): after every X site an E call follows on every path out of the function
+        self.amb = set()                                    # call targets with a site whose constant argument has several values (merged tails): compared by target only
+        self.guard = set(); self.ckey = set(); self.nparts = 0      # guard: (call, constant arguments|None, flag source, constant, operands exchanged, condition); ckey: (call, constant arguments) of every call site
     def copy(self):
         f = Facts(); f.val = set(self.val); f.flt = set(self.flt); f.call = collections.Counter(self.call); f.cref = dict(self.cref); f.off = set(self.off)
-        f.arg = set(self.arg); f.ret = set(self.ret); f.store = set(self.store); f.ncode = self.ncode; f.seq = list(self.seq); return f
+        f.arg = set(self.arg); f.ret = set(self.ret); f.store = set(self.store); f.ncode = self.ncode; f.seq = list(self.seq)
+        f.guard = set(self.guard); f.ckey = set(self.ckey); f.nparts = self.nparts; f.amb = set(self.amb); f.after = set(self.after); return f
     def merge(self, g, n=1, ret=False):
         self.val |= g.val; self.flt |= g.flt; self.off |= g.off; self.arg |= g.arg; self.store |= g.store; self.seq = self.seq + [(o + (1 << 24), n, f) for o, n, f in g.seq]
+        self.guard |= g.guard; self.ckey |= g.ckey; self.amb |= g.amb; self.after |= g.after
         if ret: self.ret |= g.ret
         for k, v in g.call.items(): self.call[k] += v * n
         for k, v in g.cref.items(): self.cref.setdefault(k, v)
@@ -259,6 +293,10 @@ class Fn:
         self.o = obj; self.si = si; self.B = B = obj.body(si); self.rel = obj.rel; self.L = L if L is not None else (None if obj.rel else obj)
         self.exe = (not obj.rel) and obj.e['e_type'] == 'ET_EXEC'
         self.ins = decode(B); self.bias = 4 if B.thumb else 8; self._res = {}; self._tk = {}      # _tk: block start -> state along the taken path of a conditional branch (block)
+        self.sites = []; self.fk = {}                       # call sites of the final pass (offset, target, constant arguments, condition) and flag sources (offset of a flag-setting instruction -> what it compares)
+        self.trace = None                                   # debugging: set to {} before run() to collect guard fact -> offsets of the deciding instructions
+        self.spread = set()                                 # stack slots (offset from the stack pointer at entry) that the function reads back: locals and spills, never outgoing arguments
+        self.cst = []                                       # stores of a small constant in the final pass (offset, value, bytes, condition) - a block that stores the same constant FILL bytes or more is an inlined memset / aggregate initialisation
         self.gotv = V(('got', 0)) if obj.rel else (V(('A', obj.got)) if obj.got is not None else None)
         self.escaped = any(I.k in ('add', 'mov') and len(I.ops) >= 2 and I.ops[0][1] not in (13, 7, 11) and any(op[:2] == ('r', 13) for op in I.ops[1:]) for I in self.ins)
 
@@ -523,7 +561,177 @@ class Fn:
                 fix(collections.deque(range(nb)))
         for i in range(len(L)):
             self.block(L[i], ends[i], (IN[i] or unknown(i)).copy(), F)
+        self._paths(F, L, ends, succ, pred, at)
         return F
+
+    # ---- path facts: the comparison that decides whether a call happens
+    def _flagkey(self, I, st):
+        """What a flag-setting instruction compares -> (kind, constant|('amb', value)|None, operands exchanged) or None (not usable).
+        `subs rd, rn, #K` reads as `cmp rn, #K`, `adds` as `cmn`, `ands` as `tst`, `movs rd, rm` as `cmp rm, #0`; other flag setters keep their mnemonic."""
+        if I.cc: return None                                # a conditional compare (cmpne ...) builds a compound condition
+        k = I.k; ops = I.ops
+        def cv(op):
+            if op[0] == 'i': return op[1]
+            if op[0] == 'r' and 0 <= op[1] < 15 and not op[2]:
+                v = st.r[op[1]]
+                if len(v) == 1:                             # a constant in a register counts only when it does not fit an immediate: a register that holds an
+                    a = next(iter(v))                       # encodable constant is a variable that happens to be constant here (initial value of a loop counter)
+                    if a[0] == 'c' and not _immediate(a[1]): return ('amb', a[1]) if self.ambv(a[1]) else a[1]
+            return None
+        neg = lambda K: (-K) if isinstance(K, int) else None
+        if not ops: return None
+        if k == 'cmp':
+            if len(ops) != 2: return None
+            kind = 'tst' if I.id == _ID['TST'] else ('teq' if I.id == _ID['TEQ'] else 'cmp')
+            b = cv(ops[1]); a = cv(ops[0]) if b is None and ops[1][0] == 'r' and not ops[1][2] else None
+            K, rev = (b, False) if b is not None else ((a, True) if a is not None else (None, False))
+            return (kind, neg(K) if I.id == _ID['CMN'] else K, rev)
+        if k == 'sub': return ('cmp', cv(ops[-1]), False)
+        if k == 'add': return ('cmp', neg(cv(ops[-1])), False)
+        if k == 'rsb': return ('cmp', cv(ops[-1]), True)
+        if k == 'log' and I.id == _ID['AND']: return ('tst', cv(ops[-1]), False)
+        if k == 'mov' and len(ops) == 2 and ops[1][0] == 'r' and not ops[1][2]: return ('cmp', 0, False)
+        if k in ('bl', 'icall', 'bad'): return None
+        return ('f:' + I.mn.split('.')[0], next((op[1] for op in ops if op[0] == 'i'), None), False)
+    def _paths(self, F, L, ends, succ, pred, at):
+        """Path facts. A block 'must' reach call C when every path from its start to an exit of the function passes a C call (an endless
+        loop exits at its entry block: 'before the next round').
+          after  (X, C) when C must follow every X site;
+          guard  a conditional branch (or return, or tail call) with one outcome that must and one that need not is the comparison that
+                 decides C; so is the condition of a conditionally executed call.
+        Sites of one call key (target, or target + constant arguments) count as one, so merged or duplicated tails give the same facts."""
+        if not self.sites and not self.cst: return
+        import bisect
+        ins = self.ins; nb = len(L); N = len(ins); bidx = {s_: i for i, s_ in enumerate(L)}
+        bs = [[] for _ in range(nb)]; fill = {}
+        for o, v, w, cc in self.cst:                        # stores of one constant in one block, added up: FILL bytes or more count as a call of the pseudo target (fill)(value, bytes)
+            n = at.get(o)
+            if n is None: continue
+            q = fill.setdefault((bisect.bisect_right(L, n) - 1, v, cc), [n, 0]); q[0] = min(q[0], n); q[1] += w
+        sites = list(self.sites)
+        for (i, v, cc), (n, w) in fill.items():
+            if w >= FILL: sites.append((ins[n].o, FILLNAME, ((1, ('c', v)), (2, ('c', w))), cc))
+        for o, cb, sg, cc in sites:
+            n = at.get(o)
+            if n is not None: bs[bisect.bisect_right(L, n) - 1].append((n, cb, sg, cc)); F.ckey.add((cb, sg))
+        for b in bs: b.sort(key=lambda x: x[0])
+        nr = NORETURN | _NORET.get(id(self.L), frozenset()); cut = set()
+        for i in range(nb):                                 # a call that does not return ends its block here: what follows in the layout is not a successor
+            q = next((q for q, x in enumerate(bs[i]) if x[3] is None and x[1] in nr), None)
+            if q is not None and not (bs[i][q][0] == ends[i] - 1 and not succ[i]): del bs[i][q + 1:]; cut.add(i)
+        if cut:
+            succ = [[] if i in cut else ss for i, ss in enumerate(succ)]; pred = [[] for _ in range(nb)]
+            for i, ss in enumerate(succ):
+                for j in ss:
+                    if i not in pred[j]: pred[j].append(i)
+        last = [ins[ends[i] - 1] for i in range(nb)]; ex = [False] * nb
+        for i in range(nb):
+            f = last[i].flow
+            ex[i] = (not succ[i]) or (f is not None and (f[0] in ('ret', 'jr') or (f[0] == 'br' and f[1] is None) or (f[0] == 'tbl' and not f[1])))
+        def back(start, stop=None):
+            seen = set(start); st = list(start)
+            while st:
+                i = st.pop()
+                for p in pred[i]:
+                    if p not in seen and (stop is None or p not in stop): seen.add(p); st.append(p)
+            return seen
+        reach = back([i for i in range(nb) if ex[i]])
+        if len(reach) < nb:                                 # blocks that never leave (endless loop): each terminal cycle exits at its entry blocks
+            for comp in _sccs([i for i in range(nb) if i not in reach], succ):
+                cs = set(comp)
+                if any(j not in cs for i in comp for j in succ[i]): continue
+                ent = [i for i in comp if i == 0 or any(p not in cs for p in pred[i])] or [min(comp)]
+                for i in ent: ex[i] = True
+        def flagsrc(n, i):
+            """The flag-setting instruction that an instruction at index n of block i depends on (searched back through single predecessors)."""
+            for _ in range(6):
+                m = n - 1
+                while m >= L[i]:
+                    J = ins[m]
+                    if J.k in ('bl', 'icall'): return None
+                    if J.sf: return self.fk.get(J.o)
+                    m -= 1
+                if len(pred[i]) != 1 or pred[i][0] == i: return None
+                i = pred[i][0]; n = ends[i]
+            return None
+        conds = []                                          # (block, taken block|None, fall-through block|None, flag source, condition of the taken outcome, key of a conditional tail call)
+        for i in range(nb):
+            X = last[i]; f = X.flow
+            if i in cut or f is None or not (X.cc or X.k == 'cb') or f[0] == 'tbl': continue
+            if X.k == 'cb': fs = ('cmp', 0, False); cc = 'EQ' if X.id == _ID['CBZ'] else 'NE'
+            else: fs = flagsrc(ends[i] - 1, i); cc = _CCN.get(X.ccv)
+            if fs is None or cc is None: continue
+            e = ends[i]; ftb = bidx[e] if (e < N and ins[e].o == X.o + X.n) else None
+            tb = bidx[at[f[1]]] if (f[0] == 'br' and f[1] is not None) else None
+            tail = next(((cb, sg) for n, cb, sg, c_ in bs[i] if n == e - 1), None) if tb is None else None
+            if tb is not None and tb == ftb: continue
+            conds.append((i, tb, ftb, fs, cc, tail))
+        tbls = [i for i in range(nb) if i not in cut and last[i].flow is not None and last[i].flow[0] == 'tbl' and len(succ[i]) > 1]
+        csites = []                                         # conditionally executed calls inside a block: (block, position in bs, target, arguments, flag source, condition)
+        for i in range(nb):
+            for q, (n, cb, sg, cc) in enumerate(bs[i]):
+                if cc is None or (n == ends[i] - 1 and ins[n].flow is not None): continue
+                fs = flagsrc(n, i)
+                if fs is not None: csites.append((i, q, cb, sg, fs, cc))
+        keys = set()
+        for b in bs:
+            for n, cb, sg, cc in b: keys.add((cb, None)); keys.add((cb, sg))
+        # loops (cycles of blocks): a branch in front of a loop whose other outcome goes where the loop leaves to is the copied loop test
+        # (`if (n > 0) do ... while (i < n)`), not a condition of its own - whether the compiler copies the test must not change the facts
+        loop = {}; xto = {}
+        def canon(i):                                       # through blocks that only pass on (no call, one successor)
+            seen = set()
+            while i is not None and i not in seen and not bs[i] and not ex[i] and len(succ[i]) == 1 and i not in loop: seen.add(i); i = succ[i][0]
+            return i
+        for q, comp in enumerate(_sccs(list(range(nb)), succ)):
+            if len(comp) > 1 or comp[0] in succ[comp[0]]:
+                for i in comp: loop[i] = q
+        for i, q in loop.items():
+            for j in succ[i]:
+                if loop.get(j) != q: xto.setdefault(canon(j), set()).add(q)
+        lsites = {}
+        for i, q in loop.items(): lsites.setdefault(q, []).append(i)
+        def enters(m, x, q):
+            seen = {m}; fr = [m]
+            for _ in range(4):
+                if any(loop.get(i) == q for i in fr): return True
+                fr = [j for i in fr for j in succ[i] if j != x and j not in seen and not seen.add(j)]
+            return False
+        if self.trace is not None: self.trace[None] = dict(bs=bs, succ=succ, ex=ex, starts=L, ends=ends)
+        exits = [i for i in range(nb) if ex[i]]
+        xs = {}                                             # key -> its sites (block, position among the sites of the block)
+        for i in range(nb):
+            for q, (n, cb, sg, cc) in enumerate(bs[i]): xs.setdefault((cb, None), []).append((i, q)); xs.setdefault((cb, sg), []).append((i, q))
+        for key in keys:
+            kc, ks = key
+            hit = lambda cb, sg: cb == kc and (ks is None or sg == ks)
+            lastq = {}                                          # block -> position of its last unconditional site of this call
+            for i, q in xs[key]:
+                if bs[i][q][3] is None: lastq[i] = max(q, lastq.get(i, -1))
+            has = set(lastq)
+            miss = back([i for i in exits if i not in has], has)          # blocks from whose start an exit is reachable without the call
+            endm = {i for i in range(nb) if not ex[i] and succ[i] and all(j not in miss for j in succ[i])}
+            for xk, ss in xs.items():                           # after every X site, is this call inevitable (the stores of a fill have no place among the calls of their block)
+                if xk[0] == kc: continue
+                if kc == FILLNAME or xk[0] == FILLNAME: ok = all(i in endm for i, q in ss)
+                else: ok = all(q < lastq.get(i, -1) or i in endm for i, q in ss)
+                if ok: F.after.add((xk, key))
+            for i, tb, ftb, fs, cc, tail in conds:
+                mt = (tb not in miss) if tb is not None else (tail is not None and hit(*tail))
+                mf = (ftb not in miss) if ftb is not None else False
+                if mt != mf:
+                    m, x = (tb, ftb) if mt else (ftb, tb)
+                    if x is not None and m is not None and any(loop.get(i) != q and any(j in has for j in lsites[q]) and enters(m, x, q) for q in xto.get(canon(x), ())): continue
+                    g = (kc, ks, fs[0], fs[1], fs[2], cc if mt else _CCINV[cc]); F.guard.add(g)
+                    if self.trace is not None: self.trace.setdefault(g, []).append(last[i].o)
+            for i in tbls:                                  # a table branch whose targets differ: decided by a switch
+                if len({j in miss for j in succ[i]}) == 2: F.guard.add((kc, ks, 'switch', None, False, 'EQ'))
+            for i, q, cb, sg, fs, cc in csites:
+                if not hit(cb, sg): continue
+                if any(c_ is None and hit(cb2, sg2) for n, cb2, sg2, c_ in bs[i][q + 1:]): continue
+                if not ex[i] and succ[i] and all(j not in miss for j in succ[i]): continue
+                F.guard.add((kc, ks, fs[0], fs[1], fs[2], cc))
+                if self.trace is not None: self.trace.setdefault((kc, ks, fs[0], fs[1], fs[2], cc), []).append(ins[bs[i][q][0]].o)
 
     # ---- one instruction
     def rv(self, st, I, n):
@@ -540,10 +748,12 @@ class Fn:
         if n < 4: st.f &= ~(1 << n)
     def generic(self, I, st, F):
         for op in I.ops:
-            if op[0] == 'm': self.maddr(I, st, op, F)
+            if op[0] == 'm': self.maddr(I, st, op, F, store=I.k in ('st', 'vst', 'stm'))
         for n in I.rr: self.use(st, n, F)
         for n in I.rw: self.wr(st, I, n, None)
-    def step(self, I, st, F): self._step(I, st, F)
+    def step(self, I, st, F):
+        if F is not None and I.sf: self.fk[I.o] = self._flagkey(I, st)
+        self._step(I, st, F)
     def block(self, lo, hi, st, F):
         """Run a block. Conditionally executed instructions: the run with one condition (then) and the directly following run with the opposite condition (else) are executed apart and joined."""
         ins = self.ins; n = lo; self._tk.pop(lo, None)
@@ -597,6 +807,9 @@ class Fn:
                     self.consume(iv, F)
                     if index < 4: st.f &= ~(1 << index)
         else: av = addc(bv, disp)
+        if not store and av is not None:
+            for a in av:
+                if a[0] == 'sp' and a[1] is not None: self.spread.add(a[1] & ~3); self.spread.add((a[1] + I.w - 1) & ~3)
         if base < 4: st.f &= ~(1 << base)
         if F is not None:
             for a in (av if av is not None else bv):
@@ -629,16 +842,23 @@ class Fn:
         if F is not None:
             F.call[name] += 1
             if handle is not None: F.cref[name] = handle
-            cb = cbase(name)
+            cb = cbase(name); sg = []
             for i in range(4):
                 if st.f >> i & 1:
-                    for d in self.kdescs(st.r[i], True): F.arg.add((cb, i, d))
+                    for d in self.kdescs(st.r[i], True):
+                        F.arg.add((cb, i, d))
+                        if d[0] != '+': sg.append((i, _keydesc(d)))     # the key of a call site: constants, strings and globals (a pointer + offset left in a register depends on register allocation)
                     self.consume(st.r[i], F)
             sp = self.spk(st)
-            if sp is not None:
-                for k in range(0, 32, 4):
-                    if (sp + k) in st.sf:
-                        for d in self.kdescs(st.s[sp + k], True): F.arg.add((cb, 4 + k // 4, d))
+            if sp is not None:                                  # stack arguments: the slots from sp upward that were written since the previous call, up to the first
+                for k in range(0, 32, 4):                       # one that was not written or that the function reads back (a spilled constant next to the arguments)
+                    if (sp + k) not in st.sf or (sp + k) in self.spread: break
+                    v = st.s.get(sp + k)
+                    if v is None or not known(v): continue
+                    for d in self.kdescs(v, True):
+                        F.arg.add((cb, 4 + k // 4, d))
+                        if d[0] != '+': sg.append((4 + k // 4, _keydesc(d)))
+            self.sites.append((I.o, cb, tuple(sorted(set(sg), key=repr)), _CCN.get(I.ccv) if I.cc else None))
         for r in (0, 1, 2, 3, 12, 14): st.r[r] = opq((I.o, r))
         st.f = 0; st.sf = set()
         if self.escaped and st.s:                                   # function that leaks the address of a local: stack slots cannot be trusted after a call (only slots holding the GOT base are kept)
@@ -790,13 +1010,14 @@ class Fn:
             for i, r in enumerate(rs):
                 if r < 0 or r == 15: continue
                 v = R[r] if r != 13 else V(('sp', None))
+                if F is not None and len(v) == 1 and av is not None:
+                    a = next(iter(v))
+                    if a[0] == 'c' and abs(sx(a[1], 32)) < 0x1000: self.cst.append((I.o, sx(a[1], 32), I.w if I.w != 8 else 4, _CCN.get(I.ccv) if I.cc else None))
                 if stack:
                     if spo is not None and I.w in (4, 8):
-                        st.s[spo + 4 * i] = v
-                        if known(v): st.sf.add(spo + 4 * i)
-                        else: st.sf.discard(spo + 4 * i)
+                        st.s[spo + 4 * i] = v; st.sf.add(spo + 4 * i)       # sf: slots written since the previous call (whether the value is known is asked at the call)
                     elif spo is not None:
-                        st.s.pop(spo & ~3, None); st.sf.discard(spo & ~3)
+                        st.s.pop(spo & ~3, None); st.sf.add(spo & ~3)
                 elif F is not None and av is not None:
                     for a in av:
                         dd = ('+', a[2] + 4 * i) if a[0] == 'o' else self.desc(a if a[0] != 'c' or self.rel else ('A', a[1]))
@@ -836,7 +1057,7 @@ class Fn:
             spb = self.spk(st) if base == 13 else None
             for i, r in enumerate(rs):
                 v = self.lit(o + 4 * i) if o is not None else None
-                if v is None and spb is not None: v = st.s.get(spb + dec + 4 * i) or opq(('stk', I.o, r))
+                if v is None and spb is not None: v = st.s.get(spb + dec + 4 * i) or opq(('stk', I.o, r)); self.spread.add(spb + dec + 4 * i)
                 self.wr(st, I, r, v)
             if I.wb and base not in rs:
                 self.wr(st, I, base, addc(bv, 4 * len(rs)) if (bv and I.id not in (_ID['LDMDB'], _ID['LDMDA'])) else None)
@@ -859,9 +1080,7 @@ class Fn:
                 for i, r in enumerate(rs):
                     if r < 0 or r == 13 or r > 14: continue             # lr (r14) is used as a value register as well (stm sp, {r8, lr} - stack arguments)
                     if sp is not None:
-                        st.s[sp + dec + 4 * i] = R[r]
-                        if known(R[r]): st.sf.add(sp + dec + 4 * i)
-                        else: st.sf.discard(sp + dec + 4 * i)
+                        st.s[sp + dec + 4 * i] = R[r]; st.sf.add(sp + dec + 4 * i)
                     self.use(st, r, F)
             if I.wb: self.wr(st, I, base, addc(bv, 4 * len(rs)) if (bv and I.id not in (_ID['STMDB'], _ID['STMDA'])) else (addc(bv, -4 * len(rs)) if bv else None))
             return
@@ -875,7 +1094,7 @@ class Fn:
         if k == 'adr':
             t = I.p[2] if (I.p and I.p[0] == 'adr') else None
             if t is None: return self.generic(I, st, F)
-            self.wr(st, I, ops[0][1], V(('pc', t)) if self.rel else V(('A', (self.B.start + t) & M32))); return
+            self.wr(st, I, ops[0][1], V(('pc', t))); return     # a place inside the function, the same value kind in a linked file and in a .o (a switch table base stays live into the case blocks)
         if k == 'cmp':
             for op in ops:
                 if op[0] == 'r' and 0 <= op[1] < 13:
@@ -921,6 +1140,129 @@ class Fn:
         elif a[0] in ('A', 'c') and not self.rel and O.kind(None, a[1]) == 'ro': return O.read(None, a[1], n)
         return None
 
+# calls that do not return (C library / C++ runtime); a call found as the last instruction of a code run is added per object (noret)
+NORETURN = frozenset(('abort', 'exit', '_exit', '_Exit', 'quick_exit', '__stack_chk_fail', '__chk_fail', '__fortify_fail', '__assert_fail', '__assert_perror_fail', '__assert',
+                      'pthread_exit', 'longjmp', 'siglongjmp', '_longjmp', '__longjmp_chk', '_Unwind_Resume', '__cxa_throw', '__cxa_rethrow', '__cxa_bad_cast', '__cxa_bad_typeid',
+                      '__cxa_pure_virtual', '__cxa_deleted_virtual', '__cxa_throw_bad_array_new_length', '__cxa_call_unexpected', '_ZSt9terminatev', '_ZSt10unexpectedv',
+                      '_ZSt17__throw_bad_allocv', '_ZSt16__throw_bad_castv', '_ZSt18__throw_bad_typeidv', '_ZSt21__throw_bad_exceptionv', '_ZSt25__throw_bad_function_callv',
+                      '_ZSt19__throw_logic_errorPKc', '_ZSt20__throw_length_errorPKc', '_ZSt20__throw_out_of_rangePKc', '_ZSt24__throw_out_of_range_fmtPKcz',
+                      '_ZSt24__throw_invalid_argumentPKc', '_ZSt20__throw_domain_errorPKc', '_ZSt21__throw_runtime_errorPKc', '_ZSt19__throw_range_errorPKc',
+                      '_ZSt22__throw_overflow_errorPKc', '_ZSt23__throw_underflow_errorPKc', '_ZSt19__throw_ios_failurePKc', '_ZSt20__throw_system_errori',
+                      '__aeabi_unwind_cpp_pr0', 'err', 'errx', 'verr', 'verrx'))
+_NRSCAN = {}                 # (path of the original, path of an object) -> result of noret_scan
+_NORET = {}                  # id(linked original or reference object) -> names of calls that do not return (NORETURN + what the objects show)
+
+def noret_scan(X, sis=None, L=None):
+    """Calls that end a code run (`bl f` followed by data or by the end of the function): f does not return. -> {name} (clone suffix removed)."""
+    c = X.__dict__.setdefault('_lint_noret', {}); out = set()
+    for si in (sis if sis is not None else [i for n, i in X.func_syms()]):
+        r = c.get(si)
+        if r is None:
+            r = c[si] = set(); B = X.body(si); it = B.items; d = B.d
+            for q, (o, n, k, _) in enumerate(it):
+                if k not in 'AT' or (q + 1 < len(it) and it[q + 1][2] == k and it[q + 1][0] == o + n): continue
+                e = o + n
+                if e - 4 < 0 or e - 4 < (it[q][0] if k == 'T' and n >= 4 else 0): continue
+                if k == 'A':
+                    w = u32(d, e - 4)
+                    if (w & 0xff000000) != 0xeb000000: continue
+                    t = (e - 4 + 8 + (sx(w & 0xffffff, 24) << 2))
+                else:
+                    h1, h2 = u16(d, e - 4), u16(d, e - 2)
+                    if (h1 & 0xf800) != 0xf000 or (h2 & 0xc000) != 0xc000: continue
+                    S = (h1 >> 10) & 1; j1 = (h2 >> 13) & 1; j2 = (h2 >> 11) & 1
+                    v = (S << 24) | ((~(j1 ^ S) & 1) << 23) | ((~(j2 ^ S) & 1) << 22) | ((h1 & 0x3ff) << 12) | ((h2 & 0x7ff) << 1)
+                    t = e - 4 + 4 + sx(v, 25)
+                    if not h2 & 0x1000: t &= ~3
+                rl = B.rel.get(e - 4); ns = ()
+                if X.rel:
+                    if rl is None: continue
+                    sym = X.syms[rl[1]]
+                    if sym[4] != 'STT_SECTION' and sym[0] and not sym[0].startswith('.L'): ns = [sym[0].split('@')[0]]
+                    elif isinstance(sym[1], int): ns = X.names_at(sym[1], (sym[2] + t - (e - 4)) & ~1)
+                else:
+                    a = (B.start + t) & M32 & ~1; ns = X.names_at(None, a)
+                if ns: r.add(cbase(fcmp._canon(list(ns), L if L is not None else (None if X.rel else X)) or sorted(ns)[0]))
+        out |= r
+    return out
+
+def _sccs(nodes, succ):
+    """Strongly connected components of the subgraph induced by nodes (iterative Tarjan) -> [[node...]]."""
+    ns = set(nodes); idx = {}; low = {}; on = set(); stack = []; out = []; c = 0
+    for r in nodes:
+        if r in idx: continue
+        work = [(r, 0)]
+        while work:
+            v, pi = work[-1]
+            if pi == 0: idx[v] = low[v] = c; c += 1; stack.append(v); on.add(v)
+            ss = [w for w in succ[v] if w in ns]; adv = False
+            while pi < len(ss):
+                w = ss[pi]; pi += 1
+                if w not in idx: work[-1] = (v, pi); work.append((w, 0)); adv = True; break
+                if w in on: low[v] = min(low[v], idx[w])
+            if adv: continue
+            work.pop()
+            if work: u = work[-1][0]; low[u] = min(low[u], low[v])
+            if low[v] == idx[v]:
+                comp = []
+                while True:
+                    w = stack.pop(); on.discard(w); comp.append(w)
+                    if w == v: break
+                out.append(comp)
+    return out
+
+def _immediate(v):
+    """Does a constant (or its negation / complement) fit the immediate of a compare: ARM (8 bits rotated by an even amount) or Thumb-2 (8 bits shifted, repeated byte patterns)."""
+    for x in (v & M32, -v & M32, ~v & M32):
+        if x < 256: return True
+        for r in range(0, 32, 2):
+            if ((x << r) | (x >> (32 - r))) & M32 < 256: return True
+        n = x.bit_length()
+        if x >> (n - 8) << (n - 8) == x: return True
+        b = x & 0xff
+        if x in (b | b << 16, (b | b << 16) << 8, b * 0x01010101): return True
+    return False
+
+def guard_rel(kind, K, rev, cc):
+    """Flag source + condition -> normalised relation (relation, constant|None) or None. `> K` reads as `>= K+1`, unsigned `>= 1` as `!= 0`;
+    without a constant only the class of the relation stays (operand order unknown: `<` and `>` are one class, `>=` and `<=` another)."""
+    if kind == 'switch': return ('switch', None)
+    if rev: cc = _CCSWAP.get(cc)
+    if cc is None: return None
+    if kind == 'cmp' or kind == 'teq':
+        if kind == 'teq' and cc not in ('EQ', 'NE'): return None
+        if K is None:
+            r = dict(EQ='==', NE='!=', LT='<', GT='<', GE='>=', LE='>=', LO='u<', HI='u<', HS='u>=', LS='u>=').get(cc)
+            return (r, None) if r else None
+        if cc == 'EQ': return ('==', sx(K & M32, 32))
+        if cc == 'NE': return ('!=', sx(K & M32, 32))
+        if cc in ('HS', 'LO', 'HI', 'LS'):
+            u = K & M32
+            if cc in ('HI', 'LS'):
+                if u == M32: return ('u>' if cc == 'HI' else 'u<=', -1)
+                u += 1
+            r = 'u>=' if cc in ('HS', 'HI') else 'u<'
+            if u == 1: return ('!=' if r == 'u>=' else '==', 0)
+            return (r, sx(u, 32))
+        if cc in ('GE', 'LT', 'GT', 'LE', 'MI', 'PL'):
+            v = sx(K & M32, 32)
+            if cc in ('GT', 'LE'):
+                if v == 0x7fffffff: return ('>' if cc == 'GT' else '<=', v)
+                v += 1
+            return ('>=' if cc in ('GE', 'GT', 'PL') else '<', v)
+        return None
+    if kind == 'tst':
+        if cc not in ('EQ', 'NE'): return None
+        return ('&==0' if cc == 'EQ' else '&!=0', None if K is None else K & M32)
+    return (kind[2:] + ' ' + cc.lower(), None)      # other flag setters (shifts, float compares): the mnemonic and the condition only
+
+def _keydesc(d):
+    """Argument value as part of a call-site key: by content, not by address (the same string at two addresses is one value). A value of a
+    linked file that may be an address or an integer is read as the address when that is the likelier reading."""
+    if d[0] == 'amb': return d[2] if _addr_first(d[2]) else ('c', d[1])
+    if d[0] == 'ps': return ('s', d[1])
+    return d
+
 def _laddr(L, name, bind):
     """Address of a name in the linked file L (the global one when several share the name; None when locals collide)."""
     g = getattr(L, '_lint_gaddr', None)
@@ -958,14 +1300,14 @@ def unit_facts(O, si, L, seen=None):
     for nm in list(F.call):
         h = F.cref.get(nm)
         if '.part' in nm and cbase(nm) == me and h is not None and h not in seen:
-            n = F.call.pop(nm); F.merge(unit_facts(O, h, L, seen), n, ret=True)
+            n = F.call.pop(nm); U = unit_facts(O, h, L, seen); F.merge(U, n, ret=True); F.nparts += 1 + U.nparts
     c[k] = F; return F
 
 # ================================================================ comparison
-CATS = ('str', 'call', 'flt', 'glob', 'line', 'num', 'cnt', 'arg', 'goff', 'rb', 'small', 'off', 'ret', 'store', 'ord', 'inl', 'smid')
+CATS = ('str', 'call', 'flt', 'glob', 'line', 'num', 'cnt', 'arg', 'goff', 'rb', 'follow', 'path', 'small', 'pathv', 'off', 'ret', 'store', 'ord', 'inl', 'smid')
 CATNAME = dict(str='string', call='call target', flt='float constant', glob='global / function address', line='log line number', num='integer constant', cnt='call count', arg='call argument',
-               goff='global offset', rb='read-only data', small='small constant', off='field offset', ret='return constant', store='constant store', ord='order of global stores', inl='only in expanded body', smid='address inside a string')
-GRADE = dict(str='A', call='A', flt='A', glob='A', line='A', num='B', cnt='B', arg='B', goff='B', rb='B', small='C', off='C', ret='C', store='C', ord='C', inl='C', smid='C')
+               goff='global offset', rb='read-only data', follow='call always followed by', path='call condition', pathv='call condition (no constant)', small='small constant', off='field offset', ret='return constant', store='constant store', ord='order of global stores', inl='only in expanded body', smid='address inside a string')
+GRADE = dict(str='A', call='A', flt='A', glob='A', line='A', num='B', cnt='B', arg='B', goff='B', rb='B', follow='B', path='C', pathv='C', small='C', off='C', ret='C', store='C', ord='C', inl='C', smid='C')
 
 def _alts(d):
     """Candidate readings of a fact value (a value of a linked file that may be an address or an integer, data that may be a short string or an address table)."""
@@ -994,6 +1336,44 @@ def _settle(mine, other):
         out.add(next((x for x in al if x in uni), al[0]))
     return out
 
+def _path(F, other, linepos={}):
+    """Path facts with ambiguous values settled against the other side -> ({(call, arguments|None, (relation, constant))}, {(call, arguments)}, {(call X, call E)})."""
+    uni = {x for cb, sg in other.ckey for i, d in sg for x in _alts(d)}
+    ks = {g[3] for g in other.guard if isinstance(g[3], int)} | {g[3][1] for g in other.guard if isinstance(g[3], tuple)}
+    memo = {}
+    def ssig(cb, sg):                                   # the __LINE__ argument of a log call is left out (compared as 'line'): a shifted line is the same site
+        if sg is None: return None
+        r = memo.get((cb, sg))
+        if r is None:
+            lp = linepos.get(cb)
+            r = memo[(cb, sg)] = tuple(sorted({(i, next((x for x in _alts(d) if x in uni), _alts(d)[0])) for i, d in sg if i != lp}, key=repr))
+        return r
+    out = set()
+    for cb, sg, kind, K, rev, cc in F.guard:
+        if isinstance(K, tuple): K = K[1] if K[1] in ks else None       # a constant of the linked file that may be an address: an integer only when the other side compares with it too
+        r = guard_rel(kind, K, rev, cc)
+        if r is not None: out.add((cb, ssig(cb, sg), r))
+    return out, {(cb, ssig(cb, sg)) for cb, sg in F.ckey}, {((x[0], ssig(*x)), (e[0], ssig(*e))) for x, e in F.after}
+
+def _overlap(ka, kb):
+    """Call keys (target, arguments) of both sides that may not name the same sites on the two sides: a key that only one side has and that
+    cannot be told apart from a common key of the same target (no argument position in common, or equal values at every common position -
+    a merged tail carries the values of several sites, a site whose argument is unknown lacks the position) taints that common key."""
+    by = {}; out = set()
+    for cb, sg in ka ^ kb: by.setdefault(cb, []).append(sg)     # (a site without any known argument is a key too: it may be any of the others)
+    if not by: return out
+    def D(sg):
+        d = {}
+        for i, v in sg: d.setdefault(i, set()).add(v)
+        return d
+    for cb, sg in ka & kb:
+        if not sg or cb not in by: continue
+        dc = D(sg)
+        for u in by[cb]:
+            du = D(u); c = set(dc) & set(du)
+            if not c or all(dc[i] & du[i] for i in c): out.add((cb, sg)); break
+    return out
+
 def _split(F, other, linepos):
     """Fact set -> sets per category (after settling amb values)."""
     val = _settle(F.val, other.val); arg = _settle(F.arg, other.arg); store = _settle(F.store, other.store)
@@ -1019,6 +1399,8 @@ def _split(F, other, linepos):
     calls = collections.Counter()
     for n, v in F.call.items(): calls[cbase(n)] += v
     c['call'] = set(calls); c['cnt'] = calls
+    p, c['pkey'], c['follow'] = _path(F, other, linepos)
+    c['path'] = {q for q in p if q[2][1] is not None}; c['pathv'] = {q for q in p if q[2][1] is None}
     return c
 
 def _diff(a, b):
@@ -1035,6 +1417,24 @@ def _diff(a, b):
             continue
         if k == 'arg':                                  # arguments of call targets that exist on one side only or whose clone shape differs are not compared
             both = a['call'] & b['call']; x = {q for q in a[k] if q[0] in both}; y = {q for q in b[k] if q[0] in both}
+        elif k in ('path', 'pathv', 'follow'):          # path facts: only for calls that both sides have (by target, and by target + the same constant arguments
+            both = a['call'] & b['call']                    # where those tell the sites of a target apart)
+            if any(q[0] == FILLNAME for q in a['pkey']) and any(q[0] == FILLNAME for q in b['pkey']): both = both | {FILLNAME}
+            keys = (a['pkey'] & b['pkey']) - _overlap(a['pkey'], b['pkey'])
+            ok = lambda q: q[0] in both and (q[1] is None or (q[1] and (q[0], q[1]) in keys))
+            if k == 'follow':
+                x = {q for q in a[k] if ok(q[0]) and ok(q[1])}; y = {q for q in b[k] if ok(q[0]) and ok(q[1])}
+                def lean(only):                             # a pair that a more general differing pair covers (the target as a whole instead of target + arguments) is left out
+                    g = lambda q: [((q[0][0], a_), (q[1][0], b_)) for a_ in {q[0][1], None} for b_ in {q[1][1], None} if (a_, b_) != (q[0][1], q[1][1])]
+                    return {q for q in only if not any(h in only for h in g(q))}
+                if x != y: out[k] = (sorted(lean(x - y), key=repr), sorted(lean(y - x), key=repr))
+                continue
+            x = {q for q in a[k] if ok(q)}; y = {q for q in b[k] if ok(q)}
+            if k == 'path':                             # a call that one side decides by a switch table and the other by compares: the compare constants are not comparable
+                sw = {(q[0], q[1]) for q in a['pathv'] ^ b['pathv'] if q[2][0] == 'switch'}
+                x = {q for q in x if (q[0], q[1]) not in sw}; y = {q for q in y if (q[0], q[1]) not in sw}
+            gen = {(q[0], q[2]) for q in x ^ y if q[1] is None}          # already said for the target as a whole: the per-argument items are left out
+            x = {q for q in x if q[1] is None or (q[0], q[2]) not in gen}; y = {q for q in y if q[1] is None or (q[0], q[2]) not in gen}
         else: x, y = a[k], b[k]
         if x != y: out[k] = (sorted(x - y, key=repr), sorted(y - x, key=repr))
     if 'str' in out:                                    # tails of another string (an address into the middle of a string: split copies, end pointers) and empty strings go to C
@@ -1072,6 +1472,7 @@ def compare_units(O, oi, R, ri, linepos, depth=2, reg=None):
     inlined copy' and are demoted to grade C (inl)."""
     Fo = unit_facts(O, oi, O); Fr = unit_facts(R, ri, O); notes = []; Eo = Facts(); Er = Facts()
     d = _diff(_split(Fo, Fr, linepos), _split(Fr, Fo, linepos))
+    nopath = Fo.nparts != Fr.nparts                     # split differently (.part pieces): the conditions of the two sides are not comparable
     for _ in range(depth):
         if 'call' not in d: break
         ao, ar = d['call']; Fo2, Fr2 = Fo.copy(), Fr.copy(); did = []
@@ -1088,10 +1489,11 @@ def compare_units(O, oi, R, ri, linepos, depth=2, reg=None):
                 F.merge(U, n); E.merge(U, n); did.append('expanded the body of %s on the %s side' % (side, _base(nm)))
         if not did: break
         d = _diff(_split(Fo2, Fr2, linepos), _split(Fr2, Fo2, linepos)); Fo, Fr = Fo2, Fr2; notes += did
+    if notes or nopath: d.pop('path', None); d.pop('pathv', None); d.pop('follow', None)             # likewise after expanding an inlined body (conditions inside the body are relative to its own entry)
     if notes:                                           # one-sided item that came from the expanded body -> inl
         so = _split(Eo, Fr, linepos); sr = _split(Er, Fo, linepos); inl_o = []; inl_r = []
         for k in list(d):
-            if k in ('cnt', 'ord', 'inl', 'smid'): continue
+            if k in ('cnt', 'ord', 'inl', 'smid', 'follow', 'path', 'pathv'): continue
             a, b = d[k]
             ea = [x for x in a if x in so[k]]; eb = [x for x in b if x in sr[k]]
             if not ea and not eb: continue
@@ -1124,8 +1526,14 @@ def _fmt_item(k, x):
     if k == 'inl': return x[:70]
     if k == 'rb': return bytes(x).hex()
     if k == 'arg': return '%s(arg%d=%s)' % (x[0], x[1], _fmt_desc(x[2]))
+    if k == 'follow': return '%s after %s' % (_fmt_key(x[1]), _fmt_key(x[0]))
+    if k in ('path', 'pathv'):
+        if x[2][0] == 'switch': return '%s by switch' % x[0]
+        return '%s when %s%s' % (_fmt_key(x[:2]), x[2][0],
+                                   '' if x[2][1] is None and not x[2][0][:1] in '=!<>u' else (' ?' if x[2][1] is None else (' %d' % x[2][1] if abs(x[2][1]) < 4096 else ' 0x%x' % (x[2][1] & M32))))
     if k == 'store': return '%s←%s' % ('+0x%x' % x[0][1] if x[0][0] == '+' else _fmt_desc(x[0]), _fmt_desc(x[2]))
     return str(x)
+def _fmt_key(k): return k[0] + ('' if k[1] is None else '(%s)' % ','.join('arg%d=%s' % (i, _fmt_desc(d)) for i, d in k[1]))
 def _fmt_desc(d):
     if d[0] == 'c': return '%d' % d[1]
     if d[0] == 's': return repr(bytes(d[1]).decode('utf-8', 'replace'))[:40]
@@ -1141,6 +1549,14 @@ def lint_obj(orig, obj, names=None, all_funcs=False, linepos=None, peers=None):
     """Original ELF against a rebuilt .o (or linked file): semantic differences per function.
     -> [dict(name, oname, grade (fcmp grade), top (A/B/C/None), diff={category: (original only, rebuilt only)}, notes)]  (default: only functions whose bytes differ)"""
     O = fcmp.load(orig); R = fcmp.load(obj); res = fcmp.compare_obj(orig, obj); out = []
+    nr = set(_NORET.get(id(O), ()))                      # calls that do not return, as the original and the rebuilt objects show them (scanned once per file)
+    for p_ in [orig] + sorted(set(peers or []) | {obj}):
+        k_ = (O.path, p_)
+        if k_ not in _NRSCAN:
+            if len(_NRSCAN) > 400: _NRSCAN.clear()
+            _NRSCAN[k_] = frozenset(noret_scan(O if p_ == orig else (R if p_ == obj else fcmp.load(p_)), L=O))
+        nr |= _NRSCAN[k_]
+    _NORET[id(O)] = frozenset(nr)
     rows = [x for x in res['funcs'] if x['grade'] in ('match', 'align', 'diff') and not x.get('foreign')]
     oidx = {}
     for x in rows:
@@ -1202,7 +1618,7 @@ def fmt_row(r, v=False, mingrade='C'):
 
 def dump(O, si, L=None):
     F = unit_facts(O, si, L if L is not None else O); out = []
-    for k in ('val', 'flt', 'off', 'arg', 'ret', 'store'):
+    for k in ('val', 'flt', 'off', 'arg', 'ret', 'store', 'guard', 'after'):
         out.append('  %-6s %s' % (k, sorted(getattr(F, k), key=repr)))
     out.append('  call   %s' % dict(F.call)); return '\n'.join(out)
 
@@ -1225,10 +1641,12 @@ def target_objs(name, build=None, log=print):
     """Target (status name) -> (path of the original, [.o], status target). build=None: rebuild only when the copy is stale, True: always, False: never."""
     from . import status
     t = status.BYNAME[name]
+    status.use_copy(t, exclusive=True)                    # commands started together: one checks and rebuilds, the others wait and find the copy fresh
     if build or (build is None and _stale(t)):
         if log: log('  %s: building the copy (%s) ...' % (name, 'requested' if build else 'sources changed'))
         r = status.build(t)
         if log: log('  %s: built in %.0f s, rc %d' % (name, r['sec'], r['rc']))
+    status.use_copy(t)                                    # kept (shared) while this process reads the .o files
     return status.EB + '/' + t['prod'][0][0], status.objs_of(t), t
 
 def lint_target(name, funcs=None, all_funcs=False, build=None, log=print):

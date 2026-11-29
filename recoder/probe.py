@@ -290,7 +290,7 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
         nat.sort(key=lambda x: (not x['ok'], x['judge'] in ('worse', 'illusory'), x['diff'], -x['cu']))
         d_ = '%s/probe/%s/%s' % (core.C.stage_dir, t, re.sub(r'\W+', '_', res['name'])[:60])
         for n, x in enumerate(nat[:top]):
-            F = x.pop('_F'); p = '%s/nat%d' % (d_, n); shutil.rmtree(p, ignore_errors=True); os.makedirs(p)
+            F = x.pop('_F'); p = '%s/nat%d' % (d_, n); shutil.rmtree(p, ignore_errors=True); os.makedirs(p, exist_ok=True)
             for f, s in search.diff_files(files, F).items(): open(p + '/' + f, 'w').write(s)
             x['patch'] = p
             x['cmd'] = ('recoder apply %s %s %s' % (t, res['name'], _q(x['name']))) if x['kind'] == 'pattern' else ('recoder apply-patch %s %s %s --note %s' % (t, p, res['name'], _q('probe:' + x['name'])))

@@ -2,8 +2,9 @@
 tests (tests/test_generic.py: probe and crossport porting rules, marker rejection, toolchain plug-ins, evidence / JSON, contract
 document, environment detection - they run without fixtures) (4) wiring of the apply path and the provenance rules
 (5) public tests: tests/test_fixtures.py (the packaged .o fixtures: comparer grades, lint findings, patterns, strict rules - no compiler
-needed), tests/test_example.py (the example project end to end on a scratch copy) and tests/test_mcp.py (the MCP server over stdio);
-the tests that compile need the Docker image of the example and are skipped without it
+needed), tests/test_example.py (the example project end to end on a scratch copy), tests/test_mcp.py (the MCP server over stdio) and
+tests/test_parallel.py (commands running side by side on one project); the tests that compile need the Docker image of the example and
+are skipped without it
 (6) project tests: the test_*.py modules in [tests] dir of the configuration are loaded in turn and run(verbose, out) -> (passed, failed)
 called (fixtures live with the project).
 Without a project configuration the selftest runs on a scratch copy of the example project (steps 1-5).
@@ -136,7 +137,7 @@ def use_example(out):
 
 def main(verbose=False, out=print, toolchain=True):
     from . import config
-    from .tests import demo, test_fixtures, test_example, test_mcp
+    from .tests import demo, test_fixtures, test_example, test_mcp, test_parallel
     bad = []; scratch = None
     if config.get(required=False) is None: scratch = use_example(out)
     try:
@@ -150,6 +151,7 @@ def main(verbose=False, out=print, toolchain=True):
         bad += run_module(test_fixtures, verbose, out)                              # public tests: fixtures, the example project end to end, the MCP server
         bad += run_module(test_example, verbose, out, toolchain=toolchain)
         bad += run_module(test_mcp, verbose, out, toolchain=toolchain)
+        bad += run_module(test_parallel, verbose, out, toolchain=toolchain)
         mods = project_modules() if (config.get(required=False) is not None and scratch is None) else []
         if not mods: out('  --   no project tests ([tests] dir of the configuration)')
         for p in mods:

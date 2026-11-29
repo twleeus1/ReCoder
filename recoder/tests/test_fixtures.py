@@ -15,7 +15,7 @@ from .. import fcmp, lint, srctext, guards, scrub
 from .. import patterns as PT
 from . import demo
 
-TITLE = 'public fixture tests (comparer grades · lint findings · pattern variants · env detect · strict rules · fixture hygiene)'
+TITLE = 'public fixture tests (comparer grades · lint findings · lint path facts · pattern variants · env detect · strict rules · fixture hygiene)'
 ELF = demo.fix('demo.elf')
 
 def _grades(o):
@@ -148,8 +148,32 @@ def f10_fixture_hygiene():
         h = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
         assert h(ELF) == h(demo.EXAMPLE + '/orig/demo.elf') and h(demo.fix('codec.c.src')) == h(demo.EXAMPLE + '/src/demo/src/codec.c.src'), 'fixtures and example differ: run examples/demo/regen.sh'
 
+PATHS = os.path.join(os.path.dirname(demo.FIX), 'paths')
+
+def f11_path_facts():
+    """lint path facts (fixtures/paths, built from paths.c): two objects that call the same functions with the same arguments and use the same
+    constants, but in the original an empty event skips the reset (`continue`) while the restoration always runs it. The difference is found as
+    grade B `call always followed by` - for a real call and for an inlined memset (block fill) - with the deciding comparison as grade C; a
+    function whose blocks are merely laid out differently has no finding, and neither has an object compared with itself."""
+    rows = {x['name']: x for x in lint.lint_obj(PATHS + '/paths_orig.o', PATHS + '/paths_wip.o', all_funcs=True)}
+    assert {n: r['grade'] for n, r in rows.items()} == {'pump': 'diff', 'pump_inline': 'diff', 'drain': 'diff'}, {n: r['grade'] for n, r in rows.items()}
+    for name, item in (('pump', 'reset after note'), ('pump_inline', '(fill) after note')):
+        d = rows[name]['diff']
+        assert set(d) == {'follow', 'path'} and rows[name]['top'] == 'B', (name, sorted(d))                    # no call, count, argument or constant differs
+        assert lint.keyset(d) == {('follow', 'r', item)} and d['follow'][0] == [], (name, lint.keyset(d))      # only the restoration always resets after the note
+        t = '\n'.join(lint.fmt_row(rows[name])); assert 'B call always followed by | rebuilt only: ' + item in t and 'C call condition original only: ' in t, t
+        who = item.split(' ')[0]
+        assert (who, None, ('!=', 0)) in d['path'][0] and (who, None, ('>=', 1)) in d['path'][1], (name, d['path'])   # original: decided by `code != 0`; restoration: only by `n > 0` of the read
+    assert rows['drain']['diff'] == {} and rows['drain']['osize'] == rows['drain']['rsize']
+    assert all(not r['diff'] for r in lint.lint_obj(PATHS + '/paths_orig.o', PATHS + '/paths_orig.o', all_funcs=True))
+    assert all(not r['diff'] for r in lint.lint_obj(PATHS + '/paths_wip.o', PATHS + '/paths_wip.o', all_funcs=True))
+    for f in sorted(os.listdir(PATHS)):                                                                         # hygiene as for the other fixtures: no machine path, no personal data
+        b = open(PATHS + '/' + f, 'rb').read(); t = scrub.binary_text(b, PATHS + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
 TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
-         f9_strict_rules, f10_fixture_hygiene]
+         f9_strict_rules, f10_fixture_hygiene, f11_path_facts]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.have_fixtures():

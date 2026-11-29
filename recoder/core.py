@@ -1,6 +1,6 @@
 """Shared: link to the project configuration, the DB, target adapters (single-CU compile), scoring, locating functions.
 All project values (paths, toolchains, targets, diagnostic markers, crossport groups) come from recoder.toml (config.py); the toolchain interface is in toolchain/."""
-import os, re, sys, json, sqlite3, hashlib, shutil, subprocess, time, fnmatch
+import os, re, sys, json, sqlite3, hashlib, shutil, subprocess, time, fnmatch, threading, contextlib
 from . import config, toolchain
 from .srctext import cxx_parts, base_name, _strip, find_func
 from .tools import linepad as _linepad, linetable as _lt, numsyms as _numsyms, funcorder as _funcorder
@@ -85,10 +85,12 @@ def base_dir(t):
     for f, _ in src_files(t): h.update(f.encode()); h.update(open(srcroot(t) + '/' + f, 'rb').read())
     w = '%s/work/%s/base_%s' % (SP, t, h.hexdigest()[:10])
     if os.path.exists(w + '/.ok'): return w
-    shutil.rmtree(w, ignore_errors=True)
-    e = make_workdir(t, srcroot(t), w)
-    if e: raise SystemExit('base ' + e)
-    open(w + '/.ok', 'w').close()
+    with lock('%s/locks/base-%s.lock' % (SP, t)):          # several commands started at once after a source change: one makes the copy, the others wait for it
+        if os.path.exists(w + '/.ok'): return w
+        shutil.rmtree(w, ignore_errors=True)
+        e = make_workdir(t, srcroot(t), w)
+        if e: raise SystemExit('base ' + e)
+        open(w + '/.ok', 'w').close()
     return w
 
 def compile_cu(t, w, cu, extra=''):
@@ -204,14 +206,70 @@ def cu_of_src(t, f):
         if p == n or p.endswith('/' + n): return cu
     return None
 
+# ---------------------------------------------------------------- locks between processes
+try: import fcntl
+except ImportError: fcntl = None            # no flock on this platform: the locks do nothing, so do not run commands in parallel there
+
+class Lock:
+    """Advisory lock between recoder processes: flock on a lock file. It guards a work directory that is rebuilt in place and shared by
+    every command (baseline copy, status build copy, verify copy, snapshot compile) and the apply path of a target.
+    `with lock(path):` holds it exclusively and may be nested in one process. acquire(shared=True) turns it into a shared lock (flock
+    converts by letting go first, so a process never deadlocks on its own lock); with keep set, leaving `with` does not let go.
+    The lock goes away with the process (or with the last worker process forked while it was held)."""
+    def __init__(self, path): self.path = path; self.fd = None; self.depth = 0; self.keep = False
+    def acquire(self, shared=False):
+        if fcntl is None: return self
+        if self.fd is None:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True); self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
+        fcntl.flock(self.fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX); return self
+    def release(self):
+        self.keep = False
+        if self.fd is not None: os.close(self.fd); self.fd = None
+    def __del__(self):
+        try: self.release()
+        except Exception: pass
+    def __enter__(self):
+        if self.depth == 0: self.acquire()
+        self.depth += 1; return self
+    def __exit__(self, *exc):
+        self.depth -= 1
+        if self.depth == 0 and not self.keep: self.release()
+
+_LOCKS = {}; _LOCKS_GUARD = threading.Lock()
+def lock(path):
+    """The Lock object of this process for a lock file (one per path, so nesting works)."""
+    with _LOCKS_GUARD:
+        if path not in _LOCKS: _LOCKS[path] = Lock(path)
+        return _LOCKS[path]
+
+@contextlib.contextmanager
+def shared(paths):
+    """Hold shared locks on other lock files while a block runs - for a build that reads files inside the copy of another unit (aux of the
+    configuration): that copy is not rebuilt meanwhile. The handles are this block's own, so they wait for an exclusive holder even inside this process."""
+    held = [Lock(p).acquire(shared=True) for p in sorted(set(paths))]
+    try: yield
+    finally:
+        for L in held: L.release()
+
+def target_lock(t):
+    """Lock of the apply path of target t (apply / apply-patch write the sources, back up and rebuild in place: one at a time per target)."""
+    return lock('%s/locks/apply-%s.lock' % (SP, t))
+
 # ---------------------------------------------------------------- DB
 SCHEMA = open(HERE + '/db/schema.sql', encoding='utf-8').read()
-_DB = None
+DB_TIMEOUT = 120                      # seconds a statement waits for the lock of another process before it fails
+_DB = None; _DB_PID = None; _DB_FORKED = []
 def db():
-    global _DB
-    if _DB is None:
+    """The connection of this process to the state DB. Commands may run in parallel on one DB: a write waits for the lock (busy
+    timeout), write transactions start with BEGIN IMMEDIATE (the lock is taken where waiting is possible - a deferred transaction that
+    has read first fails at once instead of waiting) and are kept short (compute first, then write and commit).
+    A worker process made by fork opens its own connection: the one inherited from the parent is neither used nor closed."""
+    global _DB, _DB_PID
+    if _DB is None or _DB_PID != os.getpid():
+        if _DB is not None: _DB_FORKED.append(_DB)
         os.makedirs(os.path.dirname(DB) or '.', exist_ok=True)
-        _DB = sqlite3.connect(DB, timeout=60); _DB.executescript(SCHEMA)
+        _DB = sqlite3.connect(DB, timeout=DB_TIMEOUT, isolation_level='IMMEDIATE'); _DB_PID = os.getpid()
+        _DB.executescript(SCHEMA)
         for tab, col in (('attempts', 'newmatch'), ('attempts', 'touched'), ('attempts', 'lint'),      # compatibility with old DBs: add missing columns
                          ('functions', 'prov'), ('functions', 'provnote')):
             try: _DB.execute('alter table %s add column %s text' % (tab, col)); _DB.commit()

@@ -11,9 +11,24 @@ recoder crossport                                  # 모든 대상을 원천으�
 recoder crossport app_v1 --func net_send
 recoder crossport app_v2 --to app_v1,app_v3 --from backups
 recoder crossport <원천> --apply                   # 개선(better)을 apply-patch 경로로 반영
+recoder crossport <원천> --func f --any-state      # 원천에서 아직 일치하지 않는 함수의 변경도 시험(동작 교정 이식)
 ```
 변경의 출처: `backups` = 원천의 백업 사슬(apply·apply-patch 가 남긴 백업)에서 함수 글이 바뀐 구간 + attempts 의 반영 기록, `current` = 원천에서 지금 일치인 함수 글과 대상의 불일치 함수 글의 차이. 기본은 둘 다.
-옮기는 방법: 변경을 줄 묶음으로 나눠 **앞뒤 줄까지 같은 자리에만** 넣는다(함수 머리는 안 건드림). `keep` = 대상의 줄 수·`@N` 줄 고정 유지, `lines` = 원천의 줄 나눔.
+옮기는 방법: 변경을 줄 묶음으로 나눠 **앞뒤 줄까지 같은 자리에만** 넣는다(함수 머리는 안 건드림). `keep` = 대상의 줄 수·`@N` 줄 고정 유지, `lines` = 원천의 줄 나눔, `pin` = 원천의 줄과 `@N` 을 가져오되 `@N` 을 두 판의 줄 번호 차이만큼 옮김.
+헬퍼: 함수가 부르는 static·inline 헬퍼(자기 행이 없는 것)의 변경도 함께 옮겨 호출자로 채점한다 — 손으로 헬퍼를 통째로 옮기기 전에 먼저 돌려 본다. 후보 이름 `함수/h1.keep+헬퍼/all6.pin` 은 묶음(bundle).
+
+## 출력 읽기
+```
+result: better=105 na=64 same=62 worse=63
+  not applicable 64 (not compiled): missing-identifier 27 (rx_main 25, …), drops-local 18 (name 18), missing-member 12 (opened 3, …)
+  compile errors 3: type 2, syntax 1
+  app_v2   net_open   ← app_v1   [current net_open/h1.keep+set_params/all6.pin] match  CU 69→70 diff 49→0 num -1 line +0 better
+  app_v3   net_open   ← app_v1   no improvement (na=6 same=7 worse=19); missing-member 4 (opened 1, …)
+```
+* `na` 는 컴파일하지 않고 거른 후보다: 대상 판에 그 이름(함수·전역·매크로·구조체 멤버)이 없거나, 지역 변수 선언이 따라오지 않거나, 중괄호·`@N` 이 맞지 않는다. **사유의 이름이 그 판에 정말 없는지**(다른 이름으로 있는지)를 보고, 있으면 그 이름으로 바꿔 손으로 옮긴다.
+* `no improvement` 줄은 그 판에 옮길 것이 없다는 뜻이 아니라 **글 그대로는 안 된다**는 뜻이다 — 사유가 `missing-*` 뿐이면 판 고유 차이, `worse` 만 있으면 그 판은 다른 꼴이 맞는 것.
+* `line +1` 로 나온 match 는 코드는 맞고 줄 표 한 곳이 다른 것 — 반영한 뒤 그 판의 원본 줄 표에 맞춰 줄 나눔만 손본다.
+* `--no-check`(전부 컴파일), `--no-helpers`, `--depth 0`(조합 끔)은 결과가 이상할 때 비교용.
 
 ## 결과 다루기
 * 보고는 개선만, 반영은 하지 않는다. 각 항목에 사본 파일과 `recoder apply-patch <대상> <폴더> <함수> --note crossport:<원천>` 명령이 붙는다. [apply-only]

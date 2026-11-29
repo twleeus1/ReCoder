@@ -29,4 +29,4 @@ recoder = "recoder.cli:main"
 packages = ["recoder", "recoder.toolchain", "recoder.tools", "recoder.tests", "recoder.mcp"]
 
 [tool.setuptools.package-data]
-recoder = ["db/*.sql", "knowledge/*.toml", "tests/fixtures/demo/*"]
+recoder = ["db/*.sql", "knowledge/*.toml", "tests/fixtures/demo/*", "tests/fixtures/paths/*"]

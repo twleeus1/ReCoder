@@ -83,10 +83,13 @@ def evaluate(job):
                      funcs={k: v for k, v in s['funcs'].items()})
             if 'weak' in s: r['weak'] = s['weak']
     if not os.environ.get('RECODER_KEEP'): shutil.rmtree(w, ignore_errors=True)
-    con = core.db()
+    con = core.db()                      # the connection of this worker process (core.db opens one per process)
     for _ in range(5):
         try: con.execute('insert or replace into cache values(?,?)', (h, json.dumps(r))); con.commit(); break
-        except Exception: time.sleep(0.5)
+        except Exception:
+            try: con.rollback()
+            except Exception: pass
+            time.sleep(0.5)
     return h, r
 
 def pool(jobs, J):
@@ -373,14 +376,17 @@ def verify_copy(t, F=None, lint=False):
     """Copy the target directory to a work directory (replacing src when asked) and run the full build."""
     from . import status
     V = SP + '/verify'; status.link_project_dirs(V)
-    root = '%s/%s/%s' % (V, core.C.sources_rel, t); shutil.rmtree(root, ignore_errors=True)
-    if TARGETS[t].get('bakskip'): shutil.copytree(core.tdir(t), root, symlinks=True, ignore=shutil.ignore_patterns(*TARGETS[t]['bakskip']))
-    else: subprocess.run(['cp', '-a', core.tdir(t), root], check=True)
-    for x in core.C.verify_clean: shutil.rmtree(root + '/' + x, ignore_errors=True)
-    if F:
-        for f, s in F.items(): open(core.srcroot(t, root) + '/' + f, 'w').write(s)
-    status.copy_aux(V, TARGETS[t].get('aux', ()))
-    return fullbuild(t, root, lint=lint)
+    root = '%s/%s/%s' % (V, core.C.sources_rel, t)
+    others = status.aux_owners(TARGETS[t].get('aux', ()), {TARGETS[x].get('dir', x): x for x in TARGETS}, TARGETS[t].get('dir', t), SP + '/locks/verify-%s.lock')
+    with core.lock('%s/locks/verify-%s.lock' % (SP, t)), core.shared(others):           # the verify copy of a target is one directory: one build at a time (and the copies its aux files sit in stay)
+        shutil.rmtree(root, ignore_errors=True)
+        if TARGETS[t].get('bakskip'): shutil.copytree(core.tdir(t), root, symlinks=True, ignore=shutil.ignore_patterns(*TARGETS[t]['bakskip']))
+        else: subprocess.run(['cp', '-a', core.tdir(t), root], check=True)
+        for x in core.C.verify_clean: shutil.rmtree(root + '/' + x, ignore_errors=True)
+        if F:
+            for f, s in F.items(): open(core.srcroot(t, root) + '/' + f, 'w').write(s)
+        status.copy_aux(V, TARGETS[t].get('aux', ()))
+        return fullbuild(t, root, lint=lint)
 
 def lint_gate(b, v):
     """Compare the semantic state of the full builds before (b) and after (v) -> (functions that moved away [(function, new items)], number that came closer, JSON for attempts).

@@ -39,7 +39,13 @@ def copy_aux(base, aux):
     for rel in aux:
         dst = '%s/%s/%s' % (base, C.sources_rel, rel)
         if not os.path.exists(dst):
-            os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.copyfile(C.sources + '/' + rel, dst)
+            os.makedirs(os.path.dirname(dst), exist_ok=True); tmp = '%s.tmp%d' % (dst, os.getpid())
+            shutil.copyfile(C.sources + '/' + rel, tmp); os.replace(tmp, dst)       # whole or not there: another build may be about to read it
+
+def aux_owners(aux, names, own, fmt):
+    """Lock files of the copies that hold the aux files of a build: aux paths are relative to the sources, so their first part is the
+    directory of another unit / target (names = {directory: name}); fmt % name is its lock file. The own directory is left out."""
+    return [fmt % names[d] for d in {rel.split('/')[0] for rel in aux} if d in names and d != own]
 
 def prepare(t):
     """<sources>/<dir> -> copy at <status work directory>/<sources>/<dir> (build directories excluded)."""
@@ -51,14 +57,30 @@ def prepare(t):
     copy_aux(ST, t.get('aux', ()))
     return root
 
+def copy_lock(t):
+    """Lock of the build copy of unit t: the copy is deleted and rebuilt in place, so one process at a time rebuilds it (exclusive)
+    and a process that reads its .o files keeps others from rebuilding meanwhile (shared, see use_copy)."""
+    return core.lock('%s/locks/%s.lock' % (ST, t['name']))
+
+_IN_USE = [None]
+def use_copy(t, exclusive=False):
+    """Take the lock of the build copy of unit t and keep it while this process works with the copy - until it asks for another unit or
+    ends. exclusive: to check whether the copy is stale and rebuild it; shared: to read the products. A process holds the copy of one
+    unit at a time (the previous one is let go first), so two processes never wait for each other."""
+    L = copy_lock(t)
+    if _IN_USE[0] is not None and _IN_USE[0] is not L: _IN_USE[0].release()
+    _IN_USE[0] = L; L.acquire(shared=not exclusive); L.keep = True
+    return L
+
 def build(t, log=None):
-    """Run build.sh in the copy -> dict(rc, sec, out (tail of the output), root)."""
-    root = prepare(t); t0 = time.time()
-    env = core.build_env(); env.update({k: v.format(root=root) for k, v in t['env'].items()})
-    cmd = [c.format(root=root) for c in t['cmd']]
-    r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
-    txt = r.stdout + ('\n--- stderr\n' + r.stderr if r.stderr.strip() else '')
-    os.makedirs(ST + '/logs', exist_ok=True); open('%s/logs/%s.log' % (ST, t['name']), 'w').write(txt)
+    """Run build.sh in the copy -> dict(rc, sec, out (tail of the output), root). The copy is locked while it is rebuilt."""
+    with copy_lock(t), core.shared(aux_owners(t.get('aux', ()), {u['dir']: u['name'] for u in TARGETS}, t['dir'], ST + '/locks/%s.lock')):
+        root = prepare(t); t0 = time.time()
+        env = core.build_env(); env.update({k: v.format(root=root) for k, v in t['env'].items()})
+        cmd = [c.format(root=root) for c in t['cmd']]
+        r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
+        txt = r.stdout + ('\n--- stderr\n' + r.stderr if r.stderr.strip() else '')
+        os.makedirs(ST + '/logs', exist_ok=True); open('%s/logs/%s.log' % (ST, t['name']), 'w').write(txt)
     return dict(rc=r.returncode, sec=time.time() - t0, out=txt, root=root)
 
 def sha(p):
@@ -153,9 +175,10 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
         def one(t):
             r = build(t); print('  built %-18s %.0f s' % (t['name'], r['sec']), flush=True); return t['name'], r
         with ThreadPoolExecutor(J) as ex: B = dict(ex.map(one, ts))
-    rows = []; warns = []
+    rows = []; warns = []; recs = []
     for key, label, t, origf, prodrel, done in entries():
         if t not in ts: continue
+        use_copy(t)                                       # nobody rebuilds this copy while it is compared
         root = root_of(t); prod = root + '/' + prodrel; orig = EB + '/' + origf
         cur = dict(built=int(os.path.exists(prod)), sha_ok=0, total={}, cu={}, rsize=None)
         note = ''
@@ -171,12 +194,13 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
         if done and cur['built'] and not cur['sha_ok']: w.append('SHA differs although the target is marked done')
         if not cur['built'] and not w: w.append('build failed')
         if record:
-            con.execute('insert into status(key,label,at,built,sha_ok,osize,rsize,sha,total,cu,sec,note) values(?,?,?,?,?,?,?,?,?,?,?,?)',
-                        (key, label, now(), cur['built'], cur['sha_ok'], os.path.getsize(orig), cur['rsize'], sha(prod) if cur['built'] else None,
+            recs.append((key, label, now(), cur['built'], cur['sha_ok'], os.path.getsize(orig), cur['rsize'], sha(prod) if cur['built'] else None,
                          json.dumps(cur['total']), json.dumps(cur['cu'], ensure_ascii=False), B.get(t['name'], {}).get('sec'), note))
         rows.append((key, label, done, cur, prev, note))
         for x in w: warns.append((label, x))
-    if record: con.commit()
+    if _IN_USE[0] is not None: _IN_USE[0].release(); _IN_USE[0] = None
+    if recs:                                              # written at the end in one short transaction: the comparison above takes minutes and must not hold the write lock of the DB
+        con.executemany('insert into status(key,label,at,built,sha_ok,osize,rsize,sha,total,cu,sec,note) values(?,?,?,?,?,?,?,?,?,?,?,?)', recs); con.commit()
     return rows, warns
 
 def table(rows, verbose=False):

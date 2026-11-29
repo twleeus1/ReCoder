@@ -3,25 +3,96 @@
 Where changes come from (--from):
   backups  spans of the backup chain of the source target (<backups>/<target>_<time> -> next backup -> now) in which the text of a
            function changed = a change applied by apply / apply-patch. They are named by pairing with the applied/manual records of
-           attempts by time. Only functions that match (match/align) in the source target now are used.
+           attempts by time. Only functions that match (match/align) in the source target now are used (`--any-state`: also
+           functions that do not match yet - for carrying a behaviour fix that the original backs to the other variants).
   current  the difference between the text of a function that matches in the source target and the text of the same-named function
            that does not match in another target (variants built from the same shared sources, possibly with another GCC version).
+Helpers: a function the wanted function calls that has no row of its own in the functions table (a static / inline helper the compiler
+merged into its callers) reaches the object code only through its callers. Its changes are carried as changes of the caller and scored
+on the caller (`--no-helpers` switches this off).
 How a change is carried over: it is split into hunks, and a hunk is inserted only where the lines before and after it are the same in
 the destination function (white space ignored, @N lines and blank lines skipped).
   keep  = keep the line count of the destination (@N pins and the line table stay - added lines are appended to the previous line),
-  lines = the line breaks of the source.
+  lines = the line breaks of the source, without its @N pins,
+  pin   = the lines of the source with its @N pins, each moved by the distance between the two variants at that place (the line number of
+          the unchanged line in front of the hunk in the destination minus that in the source).
+Applicability: before anything is compiled a candidate is checked against the sources of the destination - a name the destination does
+not have (function, global, macro, struct member), a local whose declaration is in a hunk that is not carried, a dropped declaration
+that is still used, unbalanced braces. Such a candidate is counted as `na` (not applicable) with the reason instead of a compile error.
+Combination: the best candidates of the wanted function and of its helpers are joined (bundle), then hunks are added one at a time
+while the result gets better (`--depth` steps).
 Scoring is search.evaluate (compile only that CU in a copy) + search.judge. Only improvements are reported, nothing is applied - a
 command is printed. `--apply` goes through the regular apply-patch path (full build in a copy, lint semantic check, marker check, backup, re-verification)."""
-import os, re, sys, json, difflib, shutil
-from . import core, search
-from .core import db, now
+import os, re, difflib, collections
+from . import core, search, srctext
+from .core import db
 
 OKST = ('match', 'align', 'guess', search.LEGACY_GUESS)
+OKSQL = 'state in (%s)' % ','.join('?' * len(OKST))      # the placeholders follow OKST (a state added there must not break the queries)
 SIM = 0.5            # `current` mode: the function texts of the two variants must be at least this similar to count as the same function
+FORMS = ('keep', 'lines', 'pin')          # when two forms give the same text the earlier name is used
+HELPER_DEPTH = 3     # helpers of helpers: how far the calls of the wanted function are followed
+HELPER_MAX = 6       # helpers looked at per function
 
 def code(L):
     """Lines -> [(original index, line with white space normalised)] - @N lines and blank lines skipped."""
     return [(i, re.sub(r'\s+', ' ', l.strip())) for i, l in enumerate(L) if l.strip() and not l.startswith('@')]
+
+def linenos(L):
+    """Line number each line of a .src text gets in the generated source (None for the '@N' pin lines themselves)."""
+    out = []; n = 0
+    for l in L:
+        if l.startswith('@'):
+            try: n = int(l[1:].split()[0]) - 1
+            except (ValueError, IndexError): pass
+            out.append(None)
+        else: n += 1; out.append(n)
+    return out
+
+# ---------------------------------------------------------------- what a target declares (for helpers and the applicability check)
+_INFO = {}
+def info(t, files=None):
+    """What the sources of target t declare and use -> dict(ids = every identifier written, top = names declared at file scope,
+    members = struct fields declared, muse = names written after . or ->, funcs = {name: file} of the function definitions, lines = {file: [line]},
+    types = {struct tag / typedef name: fields}, vars = {global: type name}, alias = {typedef name: type name})."""
+    if files is None and t in _INFO: return _INFO[t]
+    F = files if files is not None else search.read_src(t)
+    d = dict(ids=set(), top=set(), members=set(), muse=set(), funcs={}, lines={}, types={}, vars={}, alias={})
+    for f in sorted(F, key=lambda f: (f.replace('.src', '').endswith('.h'), f)):
+        L = d['lines'][f] = F[f].split('\n'); p, m = srctext.uses(L); sc = srctext.scope(L)
+        d['ids'] |= p | m; d['muse'] |= m; d['top'] |= sc['top']; d['members'] |= sc['members']
+        for n, v in sc['types'].items(): d['types'][n] = (d['types'][n] | v | {srctext.OPEN}) if (n in d['types'] and d['types'][n] != v) else v      # two bodies under one name: not relied on
+        for k in ('vars', 'alias'):
+            for n, v in sc[k].items(): d[k].setdefault(n, v)
+        for h0, hk, k, name in srctext.func_spans(L): d['funcs'].setdefault(name, f)
+    if files is None: _INFO[t] = d
+    return d
+
+def _own_rows(con, t):
+    """Base names of the functions of t that have a body of their own in the rebuild (a row of the functions table)."""
+    return {r[0] for r in con.execute("select base from functions where target=? and state not in ('missing','foreign','extra')", (t,))}
+
+def _locate(inf, name):
+    """(file, all lines, start, end) of the definition of a function in the sources described by info() (headers last), or None."""
+    f0 = inf['funcs'].get(name)
+    for f in ([f0] if f0 else []) + [f for f in inf['lines'] if f != f0]:
+        L = inf['lines'][f]; r = core.find_func(L, name)
+        if r: return f, L, r[0], r[1]
+        if f0 is None and len(inf['lines']) > 40: break          # not a known definition: do not walk a large tree for it
+    return None
+
+def helpers_of(name, inf, own, depth=HELPER_DEPTH):
+    """Helpers of function `name` in the sources described by info(): functions it calls (directly or through other helpers) that are
+    defined in the sources and are not in `own` (no row of their own). -> [helper name] in the order found."""
+    out = []; todo = [(name, 0)]; seen = {name}
+    while todo and len(out) < HELPER_MAX:
+        n, d = todo.pop(0); p = _locate(inf, n)
+        if not p: continue
+        for c in sorted(srctext.calls(p[1][p[2]:p[3] + 1])):
+            if c in seen or c not in inf['funcs'] or c in own: continue
+            seen.add(c); out.append(c)
+            if d + 1 < depth: todo.append((c, d + 1))
+    return out[:HELPER_MAX]
 
 # ---------------------------------------------------------------- collecting changes
 def _funcs_at(lines, changed, names):
@@ -41,14 +112,25 @@ def _funcs_at(lines, changed, names):
             while h >= 0 and not (lines[h][:1].isalpha() or lines[h][:1] == '_'): h -= 1
     return {k: v for k, v in out.items() if any(v[0] <= c <= v[1] for c in changed)}
 
-def backup_changes(S, only=None):
-    """Function-level changes from the backup chain of source S -> [dict(src, name, file, before, after, when, label, live)] (only functions that match in S now)."""
+def _source_funcs(con, S, any_state=False):
+    """{base name: symbol} of the functions of S whose text may be used as a source: those that match now (any_state: every function of S that has a body in the rebuild)."""
+    if any_state: return {r[0]: r[1] for r in con.execute("select base, func from functions where target=? and state not in ('missing','foreign','extra')", (S,))}
+    return {r[0]: r[1] for r in con.execute("select base, func from functions where target=? and " + OKSQL, (S,) + OKST)}
+
+def backup_changes(S, only=None, any_state=False, helpers=False):
+    """Function-level changes from the backup chain of source S -> [dict(src, name, file, before, after, when, label, live)] (only functions that match in S now, unless any_state).
+    With helpers a change of a helper is listed once per caller: name = the caller, hname = the helper whose text changed."""
     from . import audit
     con = db(); snaps = audit.snapshots(S); out = []
-    ok = {r[0] for r in con.execute("select base from functions where target=? and state in (?,?,?)", (S,) + OKST)}
+    ok = set(_source_funcs(con, S, any_state))
     if only: ok &= set(only)
     if len(snaps) < 2 or not ok: return out
-    cur = search.read_src(S)
+    cur = search.read_src(S); callers = {}
+    if helpers:
+        inf = info(S, cur); own = _own_rows(con, S)
+        for fn in sorted(ok):
+            for h in helpers_of(fn, inf, own): callers.setdefault(h, []).append(fn)
+    names = ok | set(callers)
     for i in range(len(snaps) - 1):
         (wa, da), (wb, db_) = snaps[i], snaps[i + 1]
         try: fa = dict(core.src_files(S, da)); fb = dict(core.src_files(S, db_))
@@ -57,33 +139,46 @@ def backup_changes(S, only=None):
         for f in sorted(set(fa) & set(fb)):
             A = open(da + '/' + f, errors='replace').read(); B = open(db_ + '/' + f, errors='replace').read()
             if A == B: continue
-            LA = A.split('\n'); LB = B.split('\n'); changed = []
+            LA = A.split('\n'); LB = B.split('\n'); changed = []; nob = None
             for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, LA, LB, autojunk=False).get_opcodes():
                 if tag != 'equal': changed += list(range(j1, max(j2, j1 + 1)))
-            for name, (a, b) in _funcs_at(LB, changed, ok).items():
+            for name, (a, b) in _funcs_at(LB, changed, names).items():
                 ra = core.find_func(LA, name)
                 if not ra or LA[ra[0]:ra[1] + 1] == LB[a:b + 1]: continue
-                after = LB[a:b + 1]
-                lab = next((x[2] for x in att if core.src_name(S, x[1]) == name), None) or (att[0][2] if len(att) == 1 else 'manual edit')
+                after = LB[a:b + 1]; nob = nob or linenos(LB)
                 rc = core.find_func(cur.get(f, '').split('\n'), name) if f in cur else None
                 live = bool(rc) and [x[1] for x in code(cur[f].split('\n')[rc[0]:rc[1] + 1])] == [x[1] for x in code(after)]
-                out.append(dict(src=S, name=name, file=f, before=LA[ra[0]:ra[1] + 1], after=after, when=wb, via='backup', label=lab[:70], live=live))
+                for fn in ([name] if name in ok else []) + callers.get(name, []):
+                    lab = next((x[2] for x in att if core.src_name(S, x[1]) == fn), None) or (att[0][2] if len(att) == 1 else 'manual edit')
+                    c = dict(src=S, name=fn, file=f, before=LA[ra[0]:ra[1] + 1], after=after, after_no=nob[a:b + 1], when=wb, via='backup', label=lab[:70], live=live)
+                    if fn != name: c['hname'] = name
+                    out.append(c)
     return out
 
-def current_changes(S, T, only=None):
-    """Functions of the same name that match in S and differ in T -> [dict(src, name, before=text in T, after=text in S, via='current')]."""
+def current_changes(S, T, only=None, any_state=False, helpers=False):
+    """Functions of the same name that match in S (any_state: any function of S) and differ in T -> [dict(src, name, before=text in T, after=text in S, via='current')].
+    With helpers also the helpers of such a function whose text differs between S and T (name = the function, hname = the helper)."""
     con = db()
-    ok = {r[0]: r[1] for r in con.execute("select base, func from functions where target=? and state in (?,?,?)", (S,) + OKST)}
+    ok = _source_funcs(con, S, any_state)
     bad = [r for r in con.execute("select base, func from functions where target=? and state='diff'", (T,)) if r[0] in ok and (not only or r[0] in only)]
     if not bad: return []
     fs = search.read_src(S); ft = search.read_src(T); out = []
+    lab = 'text that matches now' if not any_state else 'text now'
+    if helpers: si = info(S, fs); ti = info(T, ft); own = _own_rows(con, S) | _own_rows(con, T)
     for basen, fnT in bad:
         cs = search.make_ctx(S, ok[basen], fs); ct = search.make_ctx(T, fnT, ft)
         if not cs or not ct: continue
-        a_ = [x[1] for x in code(cs.L)]; b_ = [x[1] for x in code(ct.L)]
-        if a_ == b_: continue                                # the text is already the same (the difference comes from the compiler or the surrounding code)
-        if difflib.SequenceMatcher(None, b_, a_, autojunk=False).ratio() < SIM: continue      # a different function that merely shares the name (e.g. the main of each program)
-        out.append(dict(src=S, name=core.src_name(S, ok[basen]), file=cs.fname, before=ct.L, after=cs.L, when='now', via='current', label='text that matches now', live=True))
+        a_ = [x[1] for x in code(cs.L)]; b_ = [x[1] for x in code(ct.L)]; name = core.src_name(S, ok[basen])
+        if a_ != b_ and difflib.SequenceMatcher(None, b_, a_, autojunk=False).ratio() < SIM: continue      # a different function that merely shares the name (e.g. the main of each program)
+        if a_ != b_:                                         # (when the text is already the same the difference comes from the compiler, the surrounding code - or a helper)
+            out.append(dict(src=S, name=name, file=cs.fname, before=ct.L, after=cs.L, after_no=linenos(cs.all)[cs.a:cs.b + 1], when='now', via='current', label=lab, live=True))
+        if not helpers: continue
+        for h in helpers_of(name, si, own):
+            ps = _locate(si, h); pt = _locate(ti, h)
+            if not ps or not pt: continue
+            A = ps[1][ps[2]:ps[3] + 1]; B = pt[1][pt[2]:pt[3] + 1]
+            if [x[1] for x in code(A)] == [x[1] for x in code(B)]: continue
+            out.append(dict(src=S, name=name, hname=h, file=ps[0], before=B, after=A, after_no=linenos(ps[1])[ps[2]:ps[3] + 1], when='now', via='current', label=lab + ' (helper)', live=True))
     return out
 
 # ---------------------------------------------------------------- carrying over
@@ -113,9 +208,25 @@ def _joinable(lines):
         if l.lstrip().startswith('#') or '//' in s: return False
     return True
 
-def _apply(T, nt, hunks, after, na, form):
+def _shift(lines, d):
+    """Move the '@N' pins of lines by d."""
+    out = []
+    for l in lines:
+        m = re.match(r'@(\d+)(.*)$', l) if l.startswith('@') else None
+        out.append('@%d%s' % (int(m.group(1)) + d, m.group(2)) if m else l)
+    return out
+
+def _delta(nt, na, p, n, j1, j2, tno, ano):
+    """Distance between the line numbers of the destination and the source at a hunk: taken at the unchanged line in front of it (behind it at the start of a function)."""
+    if not tno or not ano: return 0
+    if p > 0 and j1 > 0: a, b = tno[nt[p - 1][0]], ano[na[j1 - 1][0]]
+    elif p + n < len(nt) and j2 < len(na): a, b = tno[nt[p + n][0]], ano[na[j2][0]]
+    else: return 0
+    return a - b if (a is not None and b is not None) else 0
+
+def _apply(T, nt, hunks, after, na, form, tno=None, ano=None):
     """Apply hunks[(i1,i2,j1,j2,p)] to the destination lines T from the bottom up -> new lines or None."""
-    N = list(T)
+    N = list(T); pinned = lambda ls: any(x.startswith('@') for x in ls)
     for i1, i2, j1, j2, p in sorted(hunks, key=lambda h: -h[4]):
         new = [after[na[j][0]] for j in range(j1, j2)]; n = i2 - i1
         old_idx = [nt[p + k][0] for k in range(n)]
@@ -130,6 +241,16 @@ def _apply(T, nt, hunks, after, na, form):
                     if k < len(new) and k < n - 1: N[r] = new[k]
                     elif k == n - 1: N[r] = (new[k] + ''.join(' ' + x.strip() for x in new[k + 1:])) if k < len(new) else ''
                     else: N[r] = ''
+        elif form == 'pin':
+            # everything between the unchanged neighbours is replaced: the source lines with their pins and blank lines, the pins moved by the
+            # local distance. When the destination pins the unchanged line that follows, that pin stays; otherwise the source's blank lines and pin
+            # in front of it are taken as well (the line keeps its distance from the carried lines).
+            r1 = nt[p - 1][0] + 1 if p > 0 else 0; r2 = nt[p + n][0] if p + n < len(nt) else len(N)
+            s1 = na[j1 - 1][0] + 1 if j1 > 0 else 0; s2 = na[j2][0] if j2 < len(na) else len(after)
+            body = after[s1:na[j2 - 1][0] + 1] if j2 > j1 else []; stail = after[na[j2 - 1][0] + 1:s2] if j2 > j1 else after[s1:s2]
+            dtail = N[old_idx[-1] + 1:r2] if n else N[r1:r2]
+            d = _delta(nt, na, p, n, j1, j2, tno, ano)
+            N[r1:r2] = _shift(body, d) + (dtail if pinned(dtail) else _shift(stail, d))
         else:
             if n == 0:
                 r = nt[p][0] if p < len(nt) else len(N)
@@ -140,33 +261,146 @@ def _apply(T, nt, hunks, after, na, form):
                 N[r1:r2 + 1] = new
     return N
 
-def port(T, before, after, maxc=16):
-    """Candidates [(tag, new lines, hunk preview)] of carrying the (before -> after) change over to the destination function lines T. [] when impossible."""
-    nb = code(before); na = code(after); nt = code(T)
-    Bn = [x[1] for x in nb]; An = [x[1] for x in na]; Tn = [x[1] for x in nt]
-    if Tn == An or Bn == An: return []
-    placed = []
-    hb = next((k for k, x in enumerate(Bn) if '{' in x), 0); ha = next((k for k, x in enumerate(An) if '{' in x), 0)
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, Bn, An, autojunk=False).get_opcodes():
-        if tag == 'equal': continue
-        if i1 <= hb or j1 <= ha: continue                    # the function head (prototype, line of the opening brace) is not carried over - it may differ between variants
-        p = i1 if Tn == Bn else _place(Tn, Bn, i1, i2)       # when the destination text equals the text before the change, positions are the same
-        if p is not None: placed.append((i1, i2, j1, j2, p))
-    if not placed: return []
-    def prev(h): return ('- ' + ' / '.join(Bn[h[0]:h[1]])[:70] + '  + ' + ' / '.join(An[h[2]:h[3]])[:90]).strip()
-    sets = [('all%d' % len(placed), placed)] if len(placed) > 1 else []
-    sets += [('h%d' % k, [h]) for k, h in enumerate(placed)]
-    if 3 <= len(placed) <= 5: sets += [('h%d+h%d' % (a, b), [placed[a], placed[b]]) for a in range(len(placed)) for b in range(a + 1, len(placed))]
-    out = []; seen = set()
-    for lab, hs in sets:
-        for form in ('keep', 'lines'):
-            N = _apply(T, nt, hs, after, na, form)
-            if N is None or N == T: continue
+class Hunks:
+    """The hunks of a (before -> after) change that have a place in the destination function lines T."""
+    def __init__(self, T, before, after, tno=None, ano=None):
+        self.T = T; self.after = after; self.tno = tno; self.ano = ano
+        nb = code(before); self.na = code(after); self.nt = code(T)
+        self.Bn = [x[1] for x in nb]; self.An = [x[1] for x in self.na]; Tn = [x[1] for x in self.nt]
+        self.placed = []                                         # [[(i1, i2, j1, j2, place in T), ...]]: one entry = one hunk, or neighbouring hunks that only balance their braces together
+        if Tn == self.An or self.Bn == self.An: return
+        hb = next((k for k, x in enumerate(self.Bn) if '{' in x), 0); ha = next((k for k, x in enumerate(self.An) if '{' in x), 0)
+        br = lambda ls: sum(x.count('{') - x.count('}') for x in (srctext._strip(l) for l in ls))
+        open_ = []; bal = 0
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, self.Bn, self.An, autojunk=False).get_opcodes():
+            if tag == 'equal': continue
+            p = None
+            if not (i1 <= hb or j1 <= ha):                       # the function head (prototype, line of the opening brace) is not carried over - it may differ between variants
+                p = i1 if Tn == self.Bn else _place(Tn, self.Bn, i1, i2)       # when the destination text equals the text before the change, positions are the same
+            if p is None:                                        # a hunk without a place: what was waiting for its braces stays on its own
+                self.placed += [[h] for h in open_]; open_ = []; bal = 0; continue
+            open_.append((i1, i2, j1, j2, p)); bal += br(self.Bn[i1:i2]) - br(self.An[j1:j2])
+            if bal == 0: self.placed.append(open_); open_ = []   # `if (a) {` -> `if (a)` and the hunk that drops the closing brace go together
+        self.placed += [[h] for h in open_]
+    def build(self, ks, form):
+        """Destination lines with the hunks numbered ks carried over in the given form, or None."""
+        return _apply(self.T, self.nt, [h for k in ks for h in self.placed[k]], self.after, self.na, form, self.tno, self.ano)
+    def label(self, ks):
+        ks = sorted(ks)
+        if len(ks) == len(self.placed) and len(ks) > 1: return 'all%d' % len(ks)
+        return '+'.join('h%d' % k for k in ks)
+    def preview(self, ks):
+        def prev(h): return ('- ' + ' / '.join(self.Bn[h[0]:h[1]])[:70] + '  + ' + ' / '.join(self.An[h[2]:h[3]])[:90]).strip()
+        return ' ; '.join(prev(h) for k in sorted(ks) for h in self.placed[k])[:300]
+    def forms(self, ks):
+        """{form: lines} of one hunk set - forms that cannot be built, change nothing or repeat an earlier form are left out."""
+        out = {}
+        for form in FORMS:
+            N = self.build(ks, form)
+            if N is None or N == self.T or any(N == x for x in out.values()): continue
+            out[form] = N
+        return out
+
+def candidates(T, before, after, maxc=16, tno=None, ano=None, check=None):
+    """Candidates of carrying the (before -> after) change over to the destination function lines T
+    -> ([dict(tag, N, pv, ks (hunk numbers), form, na (why it is not applicable | None))], Hunks).
+    check(N) -> reason | None is the applicability check. Order: all hunks, then (when that is not applicable) the hunks that are
+    applicable on their own together, single hunks, pairs (3 to 5 hunks); the form closest to the source first. At most maxc."""
+    H = Hunks(T, before, after, tno, ano); n = len(H.placed); out = []; seen = set()
+    if not n: return out, H
+    chk = check or (lambda N: None)
+    def add(ks):
+        r = []; fs = H.forms(ks)
+        for form in reversed(FORMS):                                 # the form closest to the source first
+            N = fs.get(form)
+            if N is None: continue
             key = '\n'.join(N)
             if key in seen: continue
-            seen.add(key); out.append(('%s.%s' % (lab, form), N, ' ; '.join(prev(h) for h in hs)[:300]))
-            if len(out) >= maxc: return out
-    return out
+            seen.add(key); r.append(dict(tag='%s.%s' % (H.label(ks), form), N=N, pv=H.preview(ks), ks=tuple(sorted(ks)), form=form, na=chk(N)))
+            if r[-1]['na']: break                                   # not applicable: the other forms carry the same names - one record is enough
+        return r
+    sets = []
+    if n > 1:
+        a = add(range(n)); sets.append(a)
+        if a and all(c['na'] for c in a):                        # carried whole it cannot compile: the hunks that can, together
+            ok = [k for k in range(n) if any(not chk(N) for N in H.forms([k]).values())]
+            if 1 < len(ok) < n: sets.append(add(ok))
+    single = [add([k]) for k in range(n)]
+    order = [c for s in sets for c in s]
+    for rank in range(len(FORMS)):                               # single hunks: every hunk in its form closest to the source, then the other forms
+        order += [s[rank] for s in single if rank < len(s)]
+    if 3 <= n <= 5:
+        for a in range(n):
+            for b in range(a + 1, n): order += add([a, b])
+    return order[:maxc], H
+
+def port(T, before, after, maxc=16, tno=None, ano=None):
+    """Candidates [(tag, new lines, hunk preview)] of carrying the (before -> after) change over to the destination function lines T. [] when impossible."""
+    return [(c['tag'], c['N'], c['pv']) for c in candidates(T, before, after, maxc, tno, ano)[0]]
+
+# ---------------------------------------------------------------- applicability
+def precheck(T, N, src, ti, si):
+    """Why the carried-over text N of a destination function (text T before) cannot compile there, or None. src = the function text in the
+    source target; ti / si = info() of the destination / source target. -> 'kind:name':
+      unbalanced          the braces no longer balance, or the function closes early (the hunk carries half of a block)
+      missing-member      a member that the struct of the destination does not have (the type of `base` in base.member is looked up when base is
+                          a local or a global), or one the source target declares and the destination neither declares nor uses
+      missing-identifier  a function / global / macro / type declared at file scope in the source target that the destination never mentions
+      needs-local         a local is used where no declaration reaches (its declaration is in a hunk that is not carried, or in an inner block of the destination)
+      drops-local         the declaration of a local is dropped while the destination still uses it
+      redeclares-local    a local ends up declared twice in one block
+      line-pin            (checked when the file is put together) the '@N' pins of the new text cannot be honoured by the line generator of the target
+    Names that neither target declares in its own sources (library functions, system macros) are left to the compiler."""
+    cn = srctext._nocomment(N)
+    if srctext.closes_early(N) or sum(s.count('(') - s.count(')') for s in cn) != 0: return 'unbalanced:braces'
+    old = {x[1] for x in code(T)}; added = [N[i] for i, x in code(N) if x not in old]
+    pa, ma = srctext.uses(added); pt, mt = srctext.uses(T)
+    sn = srctext.local_scan(N); so = srctext.local_scan(T); ld = sn['decls']; ls = srctext.local_names(src) if src else set()
+    for l in srctext._nocomment(added):                                  # base.member / base[i]->member where the struct of base is declared in the destination
+        for m in re.finditer(r'(?<![\w.>])([A-Za-z_]\w*)\s*(?:\[[^\[\]]*\]\s*)*(?:\.|->)\s*([A-Za-z_]\w*)', l):
+            t = ld.get(m.group(1)) if m.group(1) in ld else ti['vars'].get(m.group(1))
+            for _ in range(4): t = ti['alias'].get(t, t)
+            if t in ti['types'] and ti['types'][t] and srctext.OPEN not in ti['types'][t] and m.group(2) not in ti['types'][t]: return 'missing-member:' + m.group(2)
+    for x in sorted(ma - mt):
+        if x in si['members'] and x not in ti['members'] and x not in ti['muse']: return 'missing-member:' + x
+    for x in sorted(pa - pt):
+        if x not in ld and x not in ls and x not in ti['ids'] and x in si['top']: return 'missing-identifier:' + x
+    for x in sorted((sn['unseen'] & (set(ld) | set(so['decls']) | ls)) - so['unseen'] - ti['top']):          # a local of either variant written where no declaration reaches
+        return ('drops-local:' if (x in so['decls'] and x not in ld) else 'needs-local:') + x
+    for x in sorted(sn['dup'] - so['dup']): return 'redeclares-local:' + x
+    return None
+
+def err_reason(e):
+    """Compile / generation error text -> 'kind:name' (for the summary by reason)."""
+    e = e or ''
+    if e.startswith('gen:'): return 'line-pin:' + (re.search(r'@\d+', e).group(0) if re.search(r'@\d+', e) else 'linepad')
+    m = re.search(r"error: [‘'`]?([A-Za-z_]\w*)[’'`]? undeclared|implicit declaration of function [‘'`]?([A-Za-z_]\w*)|[‘'`]([A-Za-z_]\w*)[’'`] was not declared", e)
+    if m: return 'undeclared:' + next(x for x in m.groups() if x)
+    m = re.search(r"has no member named [‘'`]?([A-Za-z_]\w*)", e)
+    if m: return 'no-member:' + m.group(1)
+    m = re.search(r"(?:redeclaration|redefinition) of [‘'`]?(?:\w+ )*([A-Za-z_]\w*)", e)
+    if m: return 'redeclared:' + m.group(1)
+    if re.search(r"error: expected |at end of input|stray |without a previous|duplicate (case|label|member)", e): return 'syntax:'
+    if re.search(r'incompatible|conflicting (types|declaration)|too (few|many) arguments|invalid (operands|conversion)|cannot convert|no matching function', e): return 'type:'
+    return 'other:'
+
+def _reasons(cnt, top=4):
+    """Counter of 'kind:name' -> 'kind N (name n, ...)' texts, most frequent first."""
+    kinds = collections.OrderedDict()
+    for k, v in cnt.most_common():
+        kind, _, name = k.partition(':'); kinds.setdefault(kind, collections.Counter())[name] += v
+    return ', '.join('%s %d%s' % (kind, sum(c.values()), (' (%s)' % ', '.join('%s %d' % (n, v) for n, v in c.most_common(top) if n)) if any(c) else '')
+                     for kind, c in sorted(kinds.items(), key=lambda kv: -sum(kv[1].values())))
+
+def pins_fail(t, mods):
+    """'line-pin:@N' when the line generator of target t cannot honour the '@N' pins of a changed .src text (a pin already passed, a stretch that does not fit), else None."""
+    from .tools import linepad
+    for f, text in mods.items():
+        if not f.endswith('.src') or '\n@' not in text: continue
+        try: linepad.METHODS[core.TARGETS[t]['linepad'](core.gen_name(t, f))](text, f)
+        except (linepad.LinepadError, ValueError, AssertionError, KeyError) as e:
+            m = re.search(r'@?(\d+)', str(e)); return 'line-pin:@' + (m.group(1) if m else '?')
+    return None
 
 # ---------------------------------------------------------------- run
 def family_of(S, all_=False):
@@ -177,63 +411,163 @@ def family_of(S, all_=False):
         if S in ts: out += [t for t in ts if t != S and t not in out and t in core.TARGETS]
     return out
 
-def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=16, out=print, save=True, limit=None):
-    """-> dict(found=[...improvements], tried, pairs, changes). Nothing is applied."""
+def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24, out=print, save=True, limit=None, any_state=False, helpers=True, check=True, depth=3):
+    """-> dict(found=[...improvements], tried, pairs, changes, stats, na, reasons, unported). Nothing is applied."""
     con = db(); sources = sources or list(core.TARGETS); only = set(funcs) if funcs else None
-    plan = {}                                         # (T, fnT) -> [(src dict, [candidates...])]
-    nchg = 0; npair = 0
+    plan = {}                                         # (T, fnT) -> [item]; item = one change at its place in the destination: dict(c, en (edited function), fname, a, b, L, cands, H)
+    nchg = 0; npair = 0; nhelp = 0; FT = {}; TI = {}
     for S in sources:
         if S not in core.TARGETS: out('  ! not a search target: %s' % S); continue
         tg = [t for t in family_of(S, all_) if not to or t in to]
         if not tg: continue
-        chg = backup_changes(S, only) if frm in ('backups', 'both') else []
-        nchg += len(chg)
+        chg = backup_changes(S, only, any_state, helpers) if frm in ('backups', 'both') else []
+        nchg += len(chg); si = info(S) if check else None
         for T in tg:
-            ft = search.read_src(T)
+            ft = FT[T] = FT.get(T) or search.read_src(T); ti = TI[T] = TI.get(T) or info(T, ft)
             rows = {r[0]: r[1] for r in con.execute("select base, func from functions where target=? and state='diff'", (T,))}
-            lst = [c for c in chg if c['name'] in rows] + (current_changes(S, T, only) if frm in ('current', 'both') else [])
+            own = _own_rows(con, T)
+            lst = [c for c in chg if c['name'] in rows] + (current_changes(S, T, only, any_state, helpers) if frm in ('current', 'both') else [])
             for c in lst:
                 fnT = rows.get(c['name'])
                 if not fnT: continue
-                ctx = search.make_ctx(T, fnT, ft)
-                if not ctx: continue
-                cands = port(ctx.L, c['before'], c['after'], maxc)
-                if cands: plan.setdefault((T, fnT), []).append((c, cands)); npair += 1
+                en = c.get('hname') or core.src_name(T, fnT)
+                if c.get('hname') and en in own: continue        # the helper has a body of its own here: it is ported as itself
+                pos = _locate(ti, en)
+                if not pos: continue
+                fname, all_lines, a, b = pos; L = all_lines[a:b + 1]
+                chk = (lambda N, L=L, c=c, ti=ti, si=si: precheck(L, N, c['after'], ti, si)) if check else None
+                cands, H = candidates(L, c['before'], c['after'], maxc, linenos(all_lines)[a:b + 1], c.get('after_no'), chk)
+                if cands:
+                    form0 = FORMS[max(FORMS.index(x['form']) for x in cands)]          # the form closest to the source that this change has
+                    dead = {x['ks'][0] for x in cands if len(x['ks']) == 1 and (x['na'] or '').split(':')[0] in ('missing-identifier', 'missing-member')}       # hunks no combination makes applicable
+                    plan.setdefault((T, fnT), []).append(dict(c=c, en=en, fname=fname, a=a, b=b, L=L, cands=cands, H=H, chk=chk, form0=form0, dead=dead)); npair += 1; nhelp += bool(c.get('hname'))
     if limit: plan = dict(list(plan.items())[:limit])
-    jobs = []; meta = []; ctxs = {}; seen = set(); B = {}
-    for (T, fnT), items in plan.items():
-        base = core.base_dir(T); ft = search.read_src(T, base + '/src'); ctx = search.make_ctx(T, fnT, ft)
+    ctxs = {}
+    for (T, fnT) in plan:
         cu = con.execute('select cu from functions where target=? and func=?', (T, fnT)).fetchone()[0]
-        ctxs[(T, fnT)] = (base, ft, ctx, cu)
-        for c, cands in items:
-            for lab, N, pv in cands:
-                F = dict(ft); F[ctx.fname] = '\n'.join(ctx.all[:ctx.a] + N + ctx.all[ctx.b + 1:])
-                mods = search.diff_files(ft, F)
-                if not mods: continue
-                h = search.jhash(T, cu, mods, fnT)
-                if (T, fnT, h) in seen: continue
-                seen.add((T, fnT, h)); jobs.append((T, cu, mods, (fnT,), '', base)); meta.append((T, fnT, c, lab, pv, F))
-    bkeys = sorted({(T, ctxs[(T, f)][3]) for T, f in ctxs})
-    out('crossport: %d sources, %d backup changes, %d portable (destination function, change) pairs, %d candidates scored (%d parallel jobs)' % (len(sources), nchg, npair, len(jobs), J))
+        ctxs[(T, fnT)] = (core.base_dir(T), FT[T], cu)
+    def text_of(T, fnT, state):
+        """{file: text} of the destination with the edits of a state {edited function: (item, new lines)} written in (bottom up per file)."""
+        F = dict(ctxs[(T, fnT)][1]); byf = {}
+        for en, (it, N) in state.items(): byf.setdefault(it['fname'], []).append((it['a'], it['b'], N))
+        for f, eds in byf.items():
+            Ls = F[f].split('\n')
+            for a, b, N in sorted(eds, key=lambda e: -e[0]): Ls[a:b + 1] = N
+            F[f] = '\n'.join(Ls)
+        return F
+    def name_of(T, fnT, parts):
+        """Label of a candidate: [(item, hunk numbers, form)] -> 'h1.keep' for the function itself, 'helper/all9.pin' for a helper, joined with +."""
+        own = core.src_name(T, fnT)
+        return '+'.join(('%s.%s' % (it['H'].label(ks), form)) if (it['en'] == own and len(parts) == 1) else '%s/%s.%s' % (it['en'], it['H'].label(ks), form) for it, ks, form in parts)
+
+    seen = set(); E = []; stats = collections.Counter(); nar = collections.Counter(); err = collections.Counter(); whyno = {}; tally = {}
+    def submit(T, fnT, parts, kind, pv=None):
+        """Queue one candidate (parts = [(item, hunk numbers, form)]) -> its record dict, or None when it is the same text as an earlier one."""
+        base, ft, cu = ctxs[(T, fnT)]; state = {}; why = None
+        for it, ks, form in parts:
+            N = it['H'].build(ks, form)
+            if N is None or N == it['L']: return None
+            state[it['en']] = (it, N); why = why or (it['chk'](N) if it['chk'] else None)
+        F = text_of(T, fnT, state); mods = search.diff_files(ft, F)
+        if not mods: return None
+        why = why or pins_fail(T, mods)
+        h = search.jhash(T, cu, mods, fnT)
+        if (T, fnT, h) in seen: return None
+        seen.add((T, fnT, h)); c0 = parts[0][0]['c']
+        e = dict(T=T, fnT=fnT, parts=parts, lab=name_of(T, fnT, parts), kind=kind, F=F, mods=mods, h=h, na=why, c=c0,
+                 pv=pv or ' ; '.join(it['H'].preview(ks) for it, ks, form in parts)[:300], via='+'.join(dict.fromkeys(it['c']['via'] for it, ks, form in parts)))
+        E.append(e); return e
+    def score(batch):
+        """Compile and judge the queued candidates of a batch (the ones that are not applicable are only counted)."""
+        todo = [e for e in batch if e and not e['na']]
+        res = search.pool([(e['T'], ctxs[(e['T'], e['fnT'])][2], e['mods'], (e['fnT'],), '', ctxs[(e['T'], e['fnT'])][0]) for e in todo], J)
+        for e, (h, r) in zip(todo, res): e['r'] = r
+        for e in batch:
+            if not e: continue
+            T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; pat = 'crossport:%s:%s:%s' % (e['c']['src'], e['via'], e['lab'])
+            if e['na']:
+                e['cls'] = 'na'; stats['na'] += 1; nar[e['na']] += 1; whyno.setdefault((T, fnT), collections.Counter())[e['na']] += 1; tally.setdefault((T, fnT), collections.Counter())['na'] += 1
+                continue                                     # never compiled: not an attempt (the attempts table counts tries)
+            if 'error' in b: e['cls'] = None; continue
+            r = e['r']; cls, dr, nm, tc_ = search.judge(T, ft, e['F'], b, r, fnT)
+            e.update(cls=cls, dr=dr, nm=nm, key=search.key(r, fnT)[0] if 'error' not in r else None); stats[cls] += 1; tally.setdefault((T, fnT), collections.Counter())[cls] += 1
+            if cls == 'error': k = err_reason(r['error']); err[k] += 1; whyno.setdefault((T, fnT), collections.Counter())[k] += 1
+            if save and not con.execute('select 1 from attempts where target=? and func=? and pattern=? and src_hash=?', (T, fnT, pat, e['h'])).fetchone():
+                search.record(T, fnT, pat, e['h'], b, r, cls, dr, nm, tc_)
+        if save: con.commit()
+
+    first = []
+    for (T, fnT), items in plan.items():
+        for it in items:
+            for c in it['cands']: first.append(submit(T, fnT, [(it, c['ks'], c['form'])], 'hunk', c['pv']))
+    njob = sum(1 for e in first if e and not e['na'])
+    out('crossport: %d sources, %d backup changes, %d portable (destination function, change) pairs (%d of helpers), %d candidates: %d scored (%d parallel jobs), %d not applicable' % (
+        len(sources), nchg, npair, nhelp, sum(1 for e in first if e), njob, J, sum(1 for e in first if e and e['na'])))
     # baseline: per (target, CU) all wanted functions of that CU
-    bj = [(T, cu, {}, tuple(sorted(f for (T2, f), v in ctxs.items() if T2 == T and v[3] == cu)), '', core.base_dir(T)) for T, cu in bkeys]
+    bkeys = sorted({(T, v[2]) for (T, f), v in ctxs.items()}); B = {}
+    bj = [(T, cu, {}, tuple(sorted(f for (T2, f), v in ctxs.items() if T2 == T and v[2] == cu)), '', core.base_dir(T)) for T, cu in bkeys]
     for (T, cu), (h, r) in zip(bkeys, search.pool(bj, J)): B[(T, cu)] = r
-    found = []; stats = {}
-    for (T, fnT, c, lab, pv, F), (h, r) in zip(meta, search.pool(jobs, J)):
-        base, ft, ctx, cu = ctxs[(T, fnT)]; b = B[(T, cu)]
-        if 'error' in b: continue
-        cls, dr, nm, tc_ = search.judge(T, ft, F, b, r, fnT)
-        stats[cls] = stats.get(cls, 0) + 1
-        pat = 'crossport:%s:%s:%s' % (c['src'], c['via'], lab)
-        if save and not con.execute('select 1 from attempts where target=? and func=? and pattern=? and src_hash=?', (T, fnT, pat, h)).fetchone():
-            search.record(T, fnT, pat, h, b, r, cls, dr, nm, tc_)
-        if cls not in ('better', 'risky', 'mixed'): continue
-        st = r.get('funcs', {}).get(fnT)
-        found.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), cu=cu, src=c['src'], via=c['via'], when=c['when'], label=c['label'], hunk=lab, preview=pv,
-                          judge=cls, ok=bool(st and core.is_ok(st[2])), cu_before=b['match'], cu_after=r['match'], diff_before=search.key(b, fnT)[1], diff_after=dr,
-                          num_d=r['numgap'] - b['numgap'], line_d=r['line'] - b['line'], newmatch=[core.src_name(T, k) for k in nm], _mods=search.diff_files(ft, F), hash=h))
-    if save: con.commit()
-    found.sort(key=lambda x: (x['judge'] != 'better', not x['ok'], x['target'], x['name'], x['diff_after']))
+    score(first)
+    # combination: the best candidates of the function and of its helpers together, then one more hunk at a time while it gets better
+    good = lambda e: e and e.get('cls') in ('better', 'mixed', 'risky')
+    def best_of(es):
+        es = [e for e in es if good(e)]
+        return max(es, key=lambda e: (e['key'], -sum(len(ks) for it, ks, form in e['parts']))) if es else None
+    done = lambda e: bool(e['r'].get('funcs', {}).get(e['fnT']) and core.is_ok(e['r']['funcs'][e['fnT']][2]) and e['fnT'] not in e['r'].get('linebad', ()))
+    ncomb = 0
+    if depth:
+        batch = []
+        for k, items in plan.items():
+            per = {}                                             # edited function -> its best candidate alone
+            for e in E:
+                if (e['T'], e['fnT']) == k and good(e) and len(e['parts']) == 1:
+                    en = e['parts'][0][0]['en']
+                    if en not in per or e['key'] > per[en]['key']: per[en] = e
+            if len(per) > 1: batch.append(submit(k[0], k[1], [per[en]['parts'][0] for en in sorted(per)], 'bundle'))
+        ncomb += sum(1 for e in batch if e); score(batch)
+        active = set(plan)
+        for step in range(depth):
+            grow = {}; start = {}
+            for k in sorted(active):
+                c0 = best_of(e for e in E if (e['T'], e['fnT']) == k)
+                if not c0 or done(c0): continue                   # nothing to grow from, or code and line table already agree
+                have = {it['en']: (it, set(ks), form) for it, ks, form in c0['parts']}; es = []
+                for it in plan[k]:
+                    if it['en'] in have and have[it['en']][0] is not it: continue           # another change of a function that is already edited
+                    for h in range(len(it['H'].placed)):
+                        if h in it['dead'] or (it['en'] in have and h in have[it['en']][1]): continue
+                        parts = [(i2, tuple(sorted(ks | {h})) if i2 is it else tuple(sorted(ks)), f2) for i2, ks, f2 in have.values()]
+                        if it['en'] not in have: parts.append((it, (h,), it['form0']))
+                        es.append(submit(k[0], k[1], sorted(parts, key=lambda p: p[0]['en']), 'grow'))
+                        if es[-1]: es[-1]['atom'] = (it, h)
+                        if sum(1 for e in es if e) >= maxc: break
+                grow[k] = [e for e in es if e]; start[k] = c0
+            batch = [e for es in grow.values() for e in es]
+            if not batch: break
+            ncomb += len(batch); score(batch)
+            batch = []
+            for k, es in grow.items():                              # hunks that change nothing on their own (line breaks, declarations): all of them together
+                same = [e['atom'] for e in es if e.get('key') == start[k]['key']]
+                if len(same) < 2: continue
+                have = {it['en']: (it, set(ks), form) for it, ks, form in start[k]['parts']}
+                for it, h in same:
+                    if it['en'] not in have: have[it['en']] = (it, set(), it['form0'])
+                    if have[it['en']][0] is it: have[it['en']][1].add(h)
+                e = submit(k[0], k[1], sorted(((i2, tuple(sorted(ks)), f2) for i2, ks, f2 in have.values()), key=lambda p: p[0]['en']), 'grow')
+                if e: batch.append(e); es.append(e)
+            ncomb += len(batch); score(batch)
+            active = {k for k, es in grow.items() if best_of(es) and best_of(es)['key'] > start[k]['key']}
+    if ncomb: out('combination: %d more candidates (bundles of the function with its helpers, hunks added while the result improves)' % ncomb)
+
+    found = []
+    for e in E:
+        if not good(e): continue
+        T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; r = e['r']; c = e['c']; st = r.get('funcs', {}).get(fnT)
+        found.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), cu=cu, src=c['src'], via=e['via'], when=c['when'], label=c['label'], hunk=e['lab'], preview=e['pv'],
+                          judge=e['cls'], ok=bool(st and core.is_ok(st[2])), cu_before=b['match'], cu_after=r['match'], diff_before=search.key(b, fnT)[1], diff_after=e['dr'],
+                          num_d=r['numgap'] - b['numgap'], line_d=r['line'] - b['line'], newmatch=[core.src_name(T, k) for k in e['nm']], helpers=sorted({it['en'] for it, ks, form in e['parts'] if it['c'].get('hname')}),
+                          _mods=e['mods'], _key=e['key'], hash=e['h']))
+    found.sort(key=lambda x: (x['judge'] != 'better', not x['ok'], x['target'], x['name'], tuple(-v for v in x['_key'])))
     # for the same (target, function) the best one gets the command, the others are counted as 'more'
     best = {}
     for x in found:
@@ -242,16 +576,27 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=16
         else: best[k]['others'] += 1
     res = []
     for (T, fnT), x in best.items():
-        d = '%s/crossport/%s/%s_%s' % (core.C.stage_dir, T, re.sub(r'\W+', '_', x['name'])[:50], x['hash'][:8]); shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
-        for f, s in x.pop('_mods').items(): open(d + '/' + f, 'w').write(s)
+        d = '%s/crossport/%s/%s_%s' % (core.C.stage_dir, T, re.sub(r'\W+', '_', x['name'])[:50], x['hash'][:8]); os.makedirs(d, exist_ok=True)       # the name carries the hash of the content: a second run writes the same files
+        for f, s in x['_mods'].items(): open(d + '/' + f, 'w').write(s)
         x['patch'] = d; x['cmd'] = 'recoder apply-patch %s %s %s --note crossport:%s' % (T, d, x['name'], x['src'])
         res.append(x)
-    for x in found: x.pop('_mods', None)
+    for x in found: x.pop('_mods', None); x.pop('_key', None)
     out('result: %s' % (' '.join('%s=%d' % kv for kv in sorted(stats.items())) or 'no candidates'))
+    if nar: out('  not applicable %d (not compiled): %s' % (sum(nar.values()), _reasons(nar)))
+    if err: out('  compile errors %d: %s' % (sum(err.values()), _reasons(err)))
     for x in res:
         out('  %-16s %-30s ← %-16s [%s %s] %s  CU %d→%d diff %d→%d num %+d line %+d %s%s' % (
             x['target'], x['name'][:30], x['src'], x['via'], x['hunk'], 'match' if x['ok'] else 'better', x['cu_before'], x['cu_after'], x['diff_before'], x['diff_after'],
             x['num_d'], x['line_d'], x['judge'], ' (+%d more candidates)' % x['others'] if x['others'] else ''))
         out('      change: %s' % x['preview'][:200]); out('      from: %s %s' % (x['when'], x['label'])); out('      %s' % x['cmd'])
-    if not res: out('  no match or improvement')
-    return dict(found=res, tried=len(jobs), pairs=npair, changes=nchg, stats=stats, sources=sources)
+    unported = []
+    for (T, fnT), items in plan.items():
+        if (T, fnT) in best: continue
+        w = whyno.get((T, fnT), collections.Counter()); src = sorted({it['c']['src'] for it in items})
+        tl = tally.get((T, fnT), {})
+        unported.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), src=src, tried=dict(tl), reasons=dict(w)))
+        out('  %-16s %-30s ← %-16s no improvement (%s)%s' % (T, core.src_name(T, fnT)[:30], ','.join(src), ' '.join('%s=%d' % kv for kv in sorted(tl.items())) or 'nothing tried',
+                                                             ('; ' + _reasons(w)) if w else ''))
+    if not res and not unported: out('  no match or improvement')
+    return dict(found=res, tried=sum(1 for e in E if 'r' in e), pairs=npair, changes=nchg, stats=dict(stats), sources=sources,
+                na=sum(nar.values()), reasons=dict(na=dict(nar), error=dict(err)), unported=unported)

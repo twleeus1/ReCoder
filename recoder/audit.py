@@ -30,11 +30,17 @@ def workdir(t, srcdir):
     """Work directory made from srcdir (same layout as core.base_dir, reused per hash)."""
     w = '%s/%s/s_%s' % (WORK, t, src_hash(t, srcdir))
     if os.path.exists(w + '/.ok'): return w
-    shutil.rmtree(w, ignore_errors=True)
-    e = core.make_workdir(t, srcdir, w)
-    if e: raise RuntimeError('%s %s' % (srcdir, e))
-    open(w + '/.ok', 'w').close()
+    with _lock(t):
+        if os.path.exists(w + '/.ok'): return w
+        shutil.rmtree(w, ignore_errors=True)
+        e = core.make_workdir(t, srcdir, w)
+        if e: raise RuntimeError('%s %s' % (srcdir, e))
+        open(w + '/.ok', 'w').close()
     return w
+
+def _lock(t):
+    """Lock of the snapshot work directories of a target (made and compiled in place: one process at a time)."""
+    return core.lock('%s/locks/%s.lock' % (WORK, t))
 
 def compile_snapshot(t, srcdir, cus=None, J=6):
     """Compile the CUs of srcdir -> {cu: path of the .o | None}. Reused when already there."""
@@ -46,7 +52,8 @@ def compile_snapshot(t, srcdir, cus=None, J=6):
         if r: open(o + '.ok', 'w').close()
         else: open(w + '/out/' + cu + '.err', 'w').write(e or '')
         return cu, r
-    with ThreadPoolExecutor(J) as ex: out = dict(ex.map(one, cus))
+    with _lock(t):
+        with ThreadPoolExecutor(J) as ex: out = dict(ex.map(one, cus))
     return out
 
 # ---------------------------------------------------------------- per-function state (grade + lint items)

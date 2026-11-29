@@ -1,14 +1,14 @@
 """Package tests - they run without fixtures: probe (finding branches, inserting markers, natural forms, prediction combination, dump
-reading), rejection of diagnostic markers on apply, crossport porting rules, finding class member functions, toolchain plug-ins (a real
+reading), rejection of diagnostic markers on apply, crossport porting rules (pins, applicability, helpers), locks between processes, finding class member functions, toolchain plug-ins (a real
 compile with local, command assembly for docker / wine), linepad methods, the configuration loader, the forbidden-word check with its
 allow list, environment detection helpers, evidence / limitations / JSON, the contract document.
 Sources and the main DB are not changed (temporary files go to tests_tmp of the configuration). run(verbose, out) -> (passed, failed)."""
 import os, re, sys, json, shutil, tempfile, inspect
-from .. import core, toolchain, probe, crossport, guards, report, contracts, config, scrub, srctext, cli
+from .. import core, toolchain, probe, crossport, guards, report, contracts, config, scrub, srctext, cli, search
 from .. import patterns as PT
 from ..tools import linepad
 
-TITLE = 'package tests (probe · crossport · diagnostic markers · toolchain plug-ins · linepad · configuration · scrub · env · evidence / contracts)'
+TITLE = 'package tests (probe · crossport · locks · diagnostic markers · toolchain plug-ins · linepad · configuration · scrub · env · evidence / contracts)'
 C = core.C
 
 SAMPLE = '''int f(int a, char *p)
@@ -136,6 +136,264 @@ def h3_families():
     for t in list(core.TARGETS)[:1]: assert set(crossport.family_of(t, True)) == set(core.TARGETS) - {t}
     src = inspect.getsource(crossport.run)
     assert 'apply-patch' in src and 'srcroot' not in src and "open(core.tdir" not in src
+
+def h4_source_queries():
+    """The queries that pick the source functions run on the project DB with every state of OKST (the placeholders follow the tuple), and
+    --any-state widens the choice: it is a superset of the matching functions and leaves out functions without a body in the rebuild."""
+    con = core.db()
+    assert crossport.OKSQL.count('?') == len(crossport.OKST) and search.LEGACY_GUESS in crossport.OKST
+    for t in list(core.TARGETS)[:3]:
+        ok = crossport._source_funcs(con, t); every = crossport._source_funcs(con, t, True)
+        assert set(ok) <= set(every), t
+        assert set(every) == {r[0] for r in con.execute("select base from functions where target=? and state not in ('missing','foreign','extra')", (t,))}, t
+        assert crossport.backup_changes(t, only=['no_such_function_']) == [] and crossport.backup_changes(t, only=['no_such_function_'], any_state=True) == []
+    src = inspect.getsource(crossport); assert 'in (?,?,?)' not in src                    # no hand-counted placeholder list
+    p = cli.build_parser().parse_args(['crossport', 'x', '--any-state']); assert p.any_state and 'any_state=' in inspect.getsource(cli.p_crossport)
+
+# two variants of one shared source: v1 = the source of a port (the newer text), v2 = the destination (older text, other line numbers)
+V1 = {'dev.h': 'typedef struct {\n\tint fd;\n\tint opened;\n\tlong stamp;\n} port_t;\nint port_open(unsigned int n, const char *speed);\n',
+      'dev.c.src': """#include "dev.h"
+@100
+static port_t ports[4];
+@110
+static int set_speed(int fd, const char *speed)
+{
+	long v;
+@114
+	if ((v = atol(speed) / 100) == 0 && speed[0] != '0')
+		v = -1;
+@117
+	switch (v) {
+	case 96: v = 13; break;
+	default: v = 4098; break;
+	}
+@122
+	if (fd < 0) return -1; apply_speed(fd, v);
+
+	return 0;
+}
+
+@140
+static void *reader_main(void *arg)
+{
+	return arg;
+}
+
+@150
+int port_open(unsigned int n, const char *speed)
+{
+@152
+	int fd;
+	int tries = 0;
+	int mode = 2;
+@155
+	if (!is_open(n) && n < 4) {
+		fd = open_dev(n, mode);
+	} else
+		return -1;
+@160
+	set_speed(fd, speed);
+	ports[n].fd = fd;
+	ports[n].opened = 1;
+	ports[n].stamp = 0;
+@164
+	spawn_reader(reader_main, &ports[n]);
+	wait_ready(n);
+	return fd + tries;
+}
+"""}
+V2 = {'dev.h': 'typedef struct {\n\tint fd;\n\tlong stamp;\n} port_t;\nint port_open(unsigned int n, const char *speed);\n',
+      'dev.c.src': """#include "dev.h"
+@300
+static port_t ports[4];
+@310
+static int set_speed(int fd, const char *speed)
+{
+	unsigned v;
+@314
+	switch (atol(speed) / 100) {
+	case 0:
+		v = 4098;
+		break;
+	case 96: v = 13; break;
+	default: v = 4098; break;
+	}
+@322
+	if (fd < 0) return -1;
+	apply_speed(fd, v);
+	return 0;
+}
+
+@340
+static void *rx_main(void *arg)
+{
+	return arg;
+}
+
+@350
+int port_open(unsigned int n, const char *speed)
+{
+@352
+	int fd;
+	char name[16];
+	int mode = 2;
+@355
+	if (n < 4 && !is_open(n)) {
+		fd = open_dev(n, mode);
+	} else
+		return -1;
+@360
+	set_speed(fd, speed);
+	ports[n].fd = fd;
+	ports[n].stamp = 0;
+@364
+	spawn_reader(rx_main, &ports[n]);
+	wait_ready(n);
+	set_name(name, n);
+	return fd;
+}
+"""}
+def _fn(F, name, f='dev.c.src'):
+    L = F[f].split('\n'); r = core.find_func(L, name); return L, r[0], r[1]
+
+def h6_port_pins():
+    """Form pin: the lines of the source come with their '@N' pins moved by the distance between the two variants at that place, blank
+    lines included; the pin of the unchanged line behind the hunk stays the destination's. Hunks that only balance their braces together are one hunk."""
+    LS, a, b = _fn(V1, 'set_speed'); LT, c, d = _fn(V2, 'set_speed')
+    cands, H = crossport.candidates(LT[c:d + 1], LT[c:d + 1], LS[a:b + 1], 32, crossport.linenos(LT)[c:d + 1], crossport.linenos(LS)[a:b + 1])
+    D = {x['tag']: x['N'] for x in cands}; N = D['all2.pin']
+    assert [l for l in N if l.startswith('@')] == ['@314', '@317', '@322'], N                      # 114 / 117 / 122 of the source + 200
+    assert N[N.index('@322') + 1].endswith('apply_speed(fd, v);') and N[N.index('@322') + 2] == '' and N[N.index('@322') + 3] == '\treturn 0;', N    # the blank line keeps `return 0;` on its line
+    assert [x[1] for x in crossport.code(N)] == [x[1] for x in crossport.code(LS[a:b + 1])]
+    assert [l for l in D['all2.lines'] if l.startswith('@')] == ['@322'] and len(D['all2.keep']) == d - c + 1 and '@314' in D['all2.keep']      # lines: without the pins of the source (and of the replaced lines); keep: the lines and pins of the destination
+    assert crossport.linenos(['a', '@10', 'b', 'c', '@x', 'd']) == [1, None, 10, 11, None, 12]
+    T = ['int f(int a)', '{', '\tif (a) {', '\t\tg();', '\t} else {', '\t\th();', '\t}', '\treturn 0;', '}']
+    A = ['int f(int a)', '{', '\tif (a)', '\t\tg();', '\tif (!a)', '\t\th();', '\tk();', '\treturn 0;', '}']
+    H = crossport.Hunks(T, T, A); assert [len(g) for g in H.placed] == [3] and H.label([0]) == 'h0', H.placed       # `if (a) {` -> `if (a)` cannot be carried without the hunks that drop the other braces
+    assert not srctext.closes_early(H.build([0], 'lines')) and srctext.closes_early(['int f(void)', '{', '\tg();', '}', '\telse h();', '}'])
+
+def h7_port_precheck():
+    """The applicability check names what the destination lacks instead of compiling: a function of the other variant, a struct member, a
+    local whose declaration is not carried or is dropped, a second declaration, a pin that cannot be honoured; names of neither variant are left to the compiler."""
+    si = crossport.info('v1', V1); ti = crossport.info('v2', V2)
+    assert 'reader_main' in si['top'] and 'reader_main' not in ti['ids'] and ti['vars']['ports'] == 'port_t' and ti['types']['port_t'] == {'fd', 'stamp'}
+    LS, a, b = _fn(V1, 'port_open'); LT, c, d = _fn(V2, 'port_open'); S = LS[a:b + 1]; T = LT[c:d + 1]
+    chk = lambda N: crossport.precheck(T, N, S, ti, si)
+    cands, H = crossport.candidates(T, T, S, 32, crossport.linenos(LT)[c:d + 1], crossport.linenos(LS)[a:b + 1], chk)
+    by = {}
+    for x in cands: by.setdefault(x['tag'].split('.')[0], x['na'])
+    assert {k: by[k] for k in ('all5', 'h0', 'h1', 'h2', 'h3', 'h4')} == dict(all5='missing-member:opened', h0='drops-local:name', h1=None, h2='missing-member:opened', h3='missing-identifier:reader_main', h4='needs-local:tries'), by
+    ok = {x['tag'].split('.')[0] for x in cands if not x['na']}; assert ok == {'h1', 'h0+h4'}, ok           # the condition order alone; the declaration swap together with the hunk that uses it
+    assert sum(1 for x in cands if x['na']) == len({x['tag'].split('.')[0] for x in cands if x['na']})          # one record per hunk set that is not applicable
+    assert chk(T[:3] + ['\tint fd;'] + T[3:]) == 'redeclares-local:fd' and chk(T[:-2] + ['\tlog_it(fd);'] + T[-2:]) is None           # log_it is declared by neither variant: left to the compiler
+    assert chk(T[:-2] + ['\tports[n].stamp = 0;'] + T[-2:]) is None and chk(T[:-2] + ['\tports[n].fd = ports[n].late;'] + T[-2:]) == 'missing-member:late'
+    op = srctext.scope('struct big {\n#include "part.h"\n\tint a;\n};\nstruct big g;'.split('\n')); assert srctext.OPEN in op['types']['big'] and op['vars']['g'] == 'big'     # fields behind #include: not relied on
+    sc = srctext.scope('typedef struct node { int v; union { int i; float f; }; struct node *next; } node_t;\nenum mode { M_A, M_B = 4 };\n#define LIMIT 9\nextern node_t *head, pool[8];\nstatic int cmp(const node_t *a) { return a->v; }\nvoid (*hook)(int);'.split('\n'))
+    assert sc['types']['node_t'] == {'v', 'i', 'f', 'next'} and {'node', 'node_t', 'mode', 'M_A', 'M_B', 'LIMIT', 'head', 'pool', 'cmp', 'hook'} <= sc['top'] and sc['vars']['head'] == 'node_t', sc
+    ls = srctext.local_scan(['int f(int a, const char *s)', '{', '\tunsigned long n = 0, *p;', '\tif (a) { int inner = 1; n += inner; }', '\tn += inner;', '\treturn n + g(s);', '}'])
+    assert set(ls['decls']) == {'a', 's', 'n', 'p', 'inner'} and 'inner' in ls['unseen'] and 'n' not in ls['unseen'] and 'g' in ls['unseen'] and not ls['dup'], ls
+    for e, want in (("x.c:3:5: error: 'dev' undeclared (first use in this function)", 'undeclared:dev'), ("error: 'port_t' has no member named 'opened'", 'no-member:opened'),
+                    ("gen: @537 unreachable (already 540 lines)", 'line-pin:@537'), ("error: expected ';' before '}' token", 'syntax:'), ("error: too few arguments to function 'f'", 'type:')):
+        assert crossport.err_reason(e) == want, (e, crossport.err_reason(e))
+    assert crossport._reasons(__import__('collections').Counter({'missing-member:a': 2, 'missing-member:b': 1, 'unbalanced:braces': 1})).startswith('missing-member 3 (a 2, b 1)')
+    t = next(iter(core.TARGETS)); T0 = core.TARGETS[t]; f = 'x.c.src'
+    if T0['linepad'](core.gen_name(t, f)) == 'pad':
+        assert crossport.pins_fail(t, {f: 'a\n@5\nb\n@5\nc\n'}) == 'line-pin:@5' and crossport.pins_fail(t, {f: 'a\n@5\nb\n@9\nc\n'}) is None
+
+def h8_port_helpers():
+    """A helper (a called function without a row of its own: merged into its caller by the compiler) is found through the calls of the
+    function, and its change is carried as a change of the caller; a called function that has its own row is not a helper."""
+    si = crossport.info('v1', V1); ti = crossport.info('v2', V2)
+    assert crossport.helpers_of('port_open', si, own={'port_open', 'reader_main'}) == ['set_speed'] and crossport.helpers_of('port_open', si, own={'set_speed', 'reader_main'}) == []
+    assert crossport._locate(ti, 'set_speed')[0] == 'dev.c.src' and crossport._locate(ti, 'no_such_function') is None
+    src = inspect.getsource(crossport.run); assert "'bundle'" in src and "'grow'" in src and 'precheck(' in src and 'pins_fail(' in src
+    p = cli.build_parser().parse_args(['crossport', 'x', '--no-helpers', '--no-check', '--depth', '0']); assert p.no_helpers and p.no_check and p.depth == 0
+    for k in ('helpers=', 'check=', 'depth='): assert k in inspect.getsource(cli.p_crossport), k
+
+# ---------------------------------------------------------------- running commands in parallel
+def k1_locks():
+    """Locks between processes: a lock file is held by one holder at a time (exclusive) or by several readers (shared), nesting in one
+    process works, and a kept lock survives `with`. The DB connection is per process, waits for locks and starts write transactions at once."""
+    import threading, time
+    d = _tmp('lock_'); path = d + '/a.lock'
+    try:
+        inside = [0]; worst = [0]; n = [0]
+        def work():
+            L = core.Lock(path)                              # one object per holder, as separate processes have
+            for _ in range(20):
+                with L:
+                    inside[0] += 1; worst[0] = max(worst[0], inside[0]); n[0] += 1; time.sleep(0.0005); inside[0] -= 1
+        ts = [threading.Thread(target=work) for _ in range(8)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        assert worst[0] == 1 and n[0] == 160, (worst, n)
+        a = core.Lock(path).acquire(shared=True); b = core.Lock(path).acquire(shared=True)          # two readers at once
+        got = []
+        c = core.Lock(path); w = threading.Thread(target=lambda: (c.acquire(), got.append(time.time()))[1]); w.start(); time.sleep(0.15)
+        assert not got; t0 = time.time(); a.release(); b.release(); w.join(5); assert got and got[0] >= t0, got       # the writer waited for both
+        c.release()
+        L = core.lock(path); assert core.lock(path) is L and L is not core.lock(d + '/b.lock')
+        with L:
+            with L: assert L.depth == 2
+            assert L.fd is not None
+        assert L.fd is None and L.depth == 0
+        L.acquire(shared=True); L.keep = True
+        with L: pass
+        assert L.fd is not None; L.release(); assert L.fd is None and not L.keep
+        got = []; x = core.Lock(path)
+        with core.shared([path, path]):                      # a build that reads files of a neighbouring copy keeps that copy from being rebuilt
+            w = threading.Thread(target=lambda: (x.acquire(), got.append(1))[1]); w.start(); time.sleep(0.15); assert not got
+        w.join(5); assert got; x.release()
+    finally: shutil.rmtree(d, ignore_errors=True)
+    con = core.db(); assert con.isolation_level == 'IMMEDIATE' and core.DB_TIMEOUT >= 60
+    pid = core._DB_PID; core._DB_PID = -1                     # as in a forked worker: the inherited connection is set aside, a new one opened
+    try: c2 = core.db(); assert c2 is not con and con in core._DB_FORKED and core._DB_PID == os.getpid() and c2.execute('select count(*) from patterns').fetchone()
+    finally: core._DB_PID = os.getpid() if core._DB is not con else pid
+    for fn, what in ((core.base_dir, 'lock('), (search.verify_copy, 'core.lock('), (search.evaluate, 'core.db()')): assert what in inspect.getsource(fn), fn.__name__
+    from .. import status, lint, audit
+    assert status.aux_owners(['b/x.sh', 'b/y.sh', 'c/z', 'a/own.sh'], {'a': 'A', 'b': 'B'}, 'a', '/l/%s.lock') == ['/l/B.lock'] and 'core.shared(' in inspect.getsource(status.build)
+    assert 'copy_lock(t)' in inspect.getsource(status.build) and 'use_copy(' in inspect.getsource(lint.target_objs) and 'executemany' in inspect.getsource(status.run_all)
+    assert '_lock(t)' in inspect.getsource(audit.workdir) and all('_one_at_a_time' in inspect.getsource(f) for f in (cli.p_apply, cli.p_apply_patch))
+
+def h5_patch_names():
+    """apply-patch finds the files of a unified diff by name whatever prefix their paths carry (git a/ b/, src/, the target directory, an absolute
+    path, mixed in one patch); a path that is no source file is reported, hunk lines that look like headers are left alone."""
+    names = ['util.c.src', 'io.item.src', 'lib/util.c.src']
+    H = lambda a, b: ['--- ' + a, '+++ ' + b, '@@ -1,2 +1,2 @@', ' keep', '-old', '+new']
+    P = H('a/src/util.c.src', 'b/src/util.c.src') + ['diff --git a/src/io.item.src b/src/io.item.src', 'index 111..222 100644'] + H('app/src/io.item.src\t2024-01-01', 'app/src/io.item.src\t2024-01-02') \
+        + H('/abs/path/app/src/lib/util.c.src', '/abs/path/app/src/lib/util.c.src') + H('util.c.src', 'util.c.src')
+    txt, bad = cli._patch_names('\n'.join(P), names)
+    assert bad == [] and [l for l in txt.split('\n') if l.startswith(('--- ', '+++ '))] == ['--- util.c.src', '+++ util.c.src', '--- io.item.src', '+++ io.item.src',
+                                                                                         '--- lib/util.c.src', '+++ lib/util.c.src', '--- util.c.src', '+++ util.c.src'], txt
+    assert 'diff --git' not in txt and 'index 111' not in txt and txt.count('@@ -1,2 +1,2 @@') == 4 and txt.count('-old') == 4
+    txt, bad = cli._patch_names('\n'.join(H('a/src/other.c.src', 'b/src/other.c.src') + H('/dev/null', 'b/src/new.c.src')), names)
+    assert bad == ['b/src/other.c.src a/src/other.c.src', 'b/src/new.c.src'], bad
+    body = ['--- util.c.src', '+++ util.c.src', '@@ -1,3 +1,3 @@', ' a', '--- gone', '+++ come', ' @@ not a header', ' z']          # removed / added lines that begin with "-- " / "++ "
+    txt, bad = cli._patch_names('\n'.join(body), names); assert bad == [] and txt.split('\n') == body, txt
+
+def l1_guard_relations():
+    """lint path facts, the parts that need no binary: comparisons are normalised (`> K` is `>= K+1`, unsigned `>= 1` is `!= 0`, exchanged operands,
+    a compare without a constant keeps only its class), a register constant counts as a compare constant only when no immediate could hold it,
+    call keys that may name other sites on the two sides are found, and the calls that do not return are known."""
+    from .. import lint
+    R = lint.guard_rel
+    assert R('cmp', 5, False, 'GT') == ('>=', 6) and R('cmp', 5, False, 'LE') == ('<', 6) and R('cmp', 5, False, 'HI') == ('u>=', 6) and R('cmp', 5, False, 'LS') == ('u<', 6)
+    assert R('cmp', 0, False, 'HI') == ('!=', 0) and R('cmp', 0, False, 'LS') == ('==', 0) and R('cmp', 1, False, 'HS') == ('!=', 0) and R('cmp', 1, False, 'LO') == ('==', 0)
+    assert R('cmp', 0, False, 'MI') == ('<', 0) and R('cmp', 0, False, 'PL') == ('>=', 0) and R('cmp', -1, False, 'EQ') == ('==', -1) and R('cmp', 0xffffffff, False, 'NE') == ('!=', -1)
+    assert R('cmp', 5, True, 'LT') == R('cmp', 5, False, 'GT') and R('cmp', 5, True, 'HS') == R('cmp', 5, False, 'LS')                    # 5 < x  is  x > 5
+    assert R('cmp', None, False, 'LT') == R('cmp', None, False, 'GT') == ('<', None) and R('cmp', None, False, 'GE') == R('cmp', None, False, 'LE') == ('>=', None)
+    assert R('cmp', None, False, 'EQ') == ('==', None) != R('cmp', None, False, 'NE') and R('cmp', 3, False, 'VS') is None
+    assert R('tst', 4, False, 'NE') == ('&!=0', 4) and R('tst', 4, False, 'EQ') == ('&==0', 4) and R('tst', 4, False, 'MI') is None and R('teq', 7, False, 'EQ') == ('==', 7)
+    assert R('switch', None, False, 'EQ') == ('switch', None) and R('f:lsls', 31, False, 'MI') == ('lsls mi', None)
+    assert all(lint._immediate(v) for v in (0, 1, 255, 0x3fc, 0xff000000, -1, -256, 0x00ab00ab, 0xcdcdcdcd, 0x1fe00)) and not any(lint._immediate(v) for v in (0x12345, 1001, 0x2e3b))
+    K = lambda cb, **a: (cb, tuple(sorted(((int(k[1:]), ('c', v)) for k, v in a.items()), key=repr)))
+    both = {K('log', a0=4, a5=1), K('log', a0=4, a5=2), K('put', a1=1)}
+    assert lint._overlap(both, set(both)) == set()                                                                  # the same keys on both sides: nothing is tainted
+    assert lint._overlap(both | {K('log', a0=4)}, both) == {K('log', a0=4, a5=1), K('log', a0=4, a5=2)}             # a site without the telling argument, on one side only
+    assert lint._overlap(both | {('put', ())}, both) == {K('put', a1=1)} and lint._overlap(both | {K('log', a0=3, a5=1)}, both) == set()
+    assert lint._keydesc(('amb', 0x12345, ('s', b'text'))) == ('s', b'text') and lint._keydesc(('amb', 0x12345, ('g', 'tab', 8))) == ('c', 0x12345) and lint._keydesc(('c', 3)) == ('c', 3)
+    assert {'abort', '__stack_chk_fail', '_Unwind_Resume', '__cxa_throw'} <= lint.NORETURN and lint.GRADE['follow'] == 'B' and lint.GRADE['path'] == lint.GRADE['pathv'] == 'C'
+    assert lint._sccs([0, 1, 2, 3], [[1], [2], [1, 3], []]) and sorted(map(sorted, lint._sccs([0, 1, 2, 3], [[1], [2], [1, 3], []]))) == [[0], [1, 2], [3]]
 
 # ---------------------------------------------------------------- names, plug-ins, tools
 def i3_cxx_names():
@@ -373,7 +631,7 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, h1_port_exact, h2_port_other_version, h3_families,
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, k1_locks, h5_patch_names, l1_guard_relations,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):

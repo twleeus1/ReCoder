@@ -88,6 +88,28 @@ def cli(proj, *args, timeout=900):
         if l.startswith('{'): return json.loads(l)
     raise AssertionError('recoder %s: no JSON document (exit %s): %s' % (' '.join(args), r.returncode, (r.stderr or r.stdout)[-600:]))
 
+def spawn(proj, *args):
+    """Start `recoder <args> --json` on the scratch project without waiting (for commands that run side by side) -> the process; finish() collects it."""
+    return subprocess.Popen([sys.executable, '-m', 'recoder'] + list(args) + ['--json'], cwd=proj or tmp_root(), env=child_env(proj), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors='replace', stdin=subprocess.DEVNULL)
+
+def finish(p, timeout=900):
+    """Wait for a spawn()ed command -> (exit code, its JSON document | None, standard error + any non-JSON output)."""
+    try: o, e = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill(); o, e = p.communicate(); e += '\n(timeout)'
+    doc = None
+    for l in reversed(o.splitlines()):
+        if l.startswith('{'):
+            try: doc = json.loads(l); break
+            except ValueError: pass
+    return p.returncode, doc, e + ('' if doc is not None else o)
+
+def side_by_side(proj, cmds, timeout=900):
+    """Run several commands at once on the scratch project -> [(args, exit code, JSON document | None, error text)] in the order given."""
+    ps = [(c, spawn(proj, *c)) for c in cmds]
+    return [(c,) + finish(p, timeout) for c, p in ps]
+
 def src_state(proj):
     """{file name: text} of the editable sources of the scratch project."""
     d = proj + '/src/demo/src'; return {f: open(d + '/' + f).read() for f in sorted(os.listdir(d))}

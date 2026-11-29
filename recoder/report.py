@@ -80,11 +80,11 @@ def lim_fcmp(rep, unver=None):
     rep.lim('approx', 'grade align (only alignment nops / literal-pool padding differ) counts as a match. Line tables and symbol numbers are looked at outside the comparer (tools.linetable / numsyms, function order)')
 
 def lim_lint(rep):
-    rep.lim('approx', 'lint value tracking is approximate (per-block fixed point): B and C items also change with optimisation differences, and comparison direction, the structure of arithmetic, type widths and orders other than store order are not seen')
+    rep.lim('approx', 'lint value tracking is approximate (per-block fixed point): B and C items also change with optimisation differences, and the structure of arithmetic, type widths and orders other than store order are not seen; the path facts (call always followed by / call condition) see calls and block fills only and react to merged or split branches')
 
 def ev_lint(rep):
     from . import lint
-    rep.ev('semantic', 'lint v%d: instructions are decoded with capstone and register values tracked; the facts at the places where values are used (strings, calls, constants, globals, log lines) are compared with the original as sets' % lint.VERSION)
+    rep.ev('semantic', 'lint v%d: instructions are decoded with capstone and register values tracked; the facts at the places where values are used (strings, calls, constants, globals, log lines) and the path facts between calls are compared with the original as sets' % lint.VERSION)
 
 def target_feats(rep, t):
     """Limitations that come from the scoring coverage of the target adapter."""
@@ -162,10 +162,12 @@ def attach(rep, a, ret=None):
         if t: target_feats(rep, t)
     elif cmd == 'crossport':
         ev_fcmp(rep); lim_fcmp(rep)
-        rep.ev('source', 'changes of the source target (function text before / after along the backup chain with the apply records of attempts, or the text that matches now) are split into hunks and carried to the same lines of the same-named function')
+        rep.ev('source', 'changes of the source target (function text before / after along the backup chain with the apply records of attempts, or the text that matches now) are split into hunks and carried to the same lines of the same-named function; changes of helpers (called functions without a row of their own) are carried with their caller, and \'@N\' pins move by the line distance between the two variants')
+        rep.ev('source', 'applicability check before compiling: %d candidate(s) counted as na (a name, struct member or local declaration the destination does not have; unbalanced braces; a pin that cannot be honoured)' % (ret.get('na') or 0), reasons=(ret.get('reasons') or {}).get('na'))
         rep.ev('diag', 'only that CU is compiled from the carried-over copy and compared with the baseline; improvements (better) only are reported. Applying goes through apply-patch (full build in a copy, lint semantic check, marker check)')
         rep.lim('approx', 'text-level porting: a hunk lands only where the neighbouring lines are the same (white space ignored). Whether the meaning is the same is not judged at report time - the lint check of --apply / apply-patch does that')
-        rep.lim('coverage', 'only functions of the same (base) name are paired. Differences that come from the compiler version while the function text is already equal are not portable')
+        rep.lim('approx', 'the applicability check reads declarations by their shape, without preprocessing: it calls a candidate na only for names the source target declares in its own sources, so a candidate it lets through can still fail to compile (counted as error, by reason), and --no-check compiles everything')
+        rep.lim('coverage', 'only functions of the same (base) name are paired, with the helpers found through their calls (three levels). Differences that come from the compiler version while the function text is already equal are not portable')
     elif cmd in ('export', 'import'):
         rep.ev('record', 'per-target rows of the DB tables (functions, attempts, status, patterns, probes, provmeta) + SHA-256 of the source files + tool and toolchain versions', file=ret.get('file'), sha256=ret.get('sha256'))
         rep.lim('coverage', 'the compile cache (cache table), build products and backup directories are not included. An imported state belongs to the sources of the snapshot (a warning is given when the source hashes differ)')

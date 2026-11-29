@@ -1,5 +1,5 @@
 """recoder - verification and search tooling for byte-matching rebuilds (pattern DB + automatic variant search + comparer and semantic check). Command list: `recoder -h`; contracts: docs/commands.md."""
-import os, sys, argparse, json, shutil
+import os, re, sys, argparse, json, shutil
 from . import config
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -137,6 +137,16 @@ def p_verify(a):
     from . import search
     r = search.verify_copy(a.target); print(json.dumps(r, ensure_ascii=False)); return dict(r)
 
+def _one_at_a_time(f):
+    """A command that writes the sources of a.target (apply, apply-patch): several started at once on one target run one after the other,
+    each on the sources the previous one left (lock of the target's apply path); other targets are not held up."""
+    import functools
+    @functools.wraps(f)
+    def g(a):
+        with core.target_lock(a.target): return f(a)
+    return g
+
+@_one_at_a_time
 def p_apply(a):
     """Check against the current state with a full build in a copy -> when better or equal: back up, write src -> re-verify with the real build.sh (reverted when matches drop)."""
     import shutil, subprocess; from . import search
@@ -199,8 +209,36 @@ def _lint_ok(t, fn, what, b, v, lw, lb, lj, force):
     print('not applied: the semantics move away from the original - the difference `recoder lint %s %s` would show after applying. Use --force when the original backs it' % (t, core.base_name(lw[0][0])))
     return False
 
+def _patch_names(txt, names):
+    """Rewrite the file headers of a unified diff to the bare names of the source files, whatever prefix the paths carry (`a/src/x.c.src`,
+    `src/x.c.src`, `<target>/src/x.c.src`, an absolute path): each file is found by the longest name that ends its path, so one patch may mix
+    prefixes and no strip level has to be guessed. -> (rewritten text, [paths that are no source file of the target])"""
+    L = txt.split('\n'); out = []; bad = []; i = 0; old = new = 0          # old / new: lines of the current hunk still to come (inside a hunk nothing is a header)
+    def name(h):
+        q = h[4:].split('\t')[0].strip()
+        if q == '/dev/null': return None
+        c = [n for n in names if q == n or q.endswith('/' + n)]
+        return max(c, key=len) if c else ''
+    while i < len(L):
+        l = L[i]
+        if old > 0 or new > 0:
+            if l[:1] in ' -': old -= 1
+            if l[:1] in ' +': new -= 1
+            if l == '': old -= 1; new -= 1                                   # an empty context line whose single space was stripped
+            out.append(l); i += 1; continue
+        m = re.match(r'@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@', l)
+        if m: old = int(m.group(1) or 1); new = int(m.group(2) or 1); out.append(l); i += 1; continue
+        if l.startswith('--- ') and i + 2 < len(L) and L[i + 1].startswith('+++ ') and L[i + 2].startswith('@@'):
+            n = name(L[i + 1]) or name(l)
+            if not n: bad.append((L[i + 1][4:].split('\t')[0].strip() + ' ' + l[4:].split('\t')[0].strip()).replace('/dev/null', '').strip() or '/dev/null'); out += [l, L[i + 1]]
+            else: out += ['--- ' + n, '+++ ' + n]
+            i += 2; continue
+        if l.startswith(('diff ', 'Index: ', 'index ', '=====', 'new file mode', 'deleted file mode', 'old mode', 'new mode', 'similarity index', 'rename ')): i += 1; continue      # git / svn lines between files
+        out.append(l); i += 1
+    return '\n'.join(out), bad
+
 def _manual_files(t, spec):
-    """A patch file (unified diff, relative to src) or an edited .src file / directory -> {src file name: new text}."""
+    """A patch file (unified diff of files in src; any path prefix) or an edited .src file / directory -> {src file name: new text}."""
     import subprocess, tempfile; from . import search
     F0 = search.read_src(t)
     if os.path.isdir(spec):
@@ -208,14 +246,19 @@ def _manual_files(t, spec):
     txt = open(spec).read()
     if os.path.basename(spec) in F0 and not txt.startswith(('--- ', 'diff ', 'Index:')):
         return {os.path.basename(spec): txt} if txt != F0[os.path.basename(spec)] else {}
-    w = search.SP + '/applypatch_tmp'; shutil.rmtree(w, ignore_errors=True); os.makedirs(w)
-    for f, s_ in F0.items(): open(w + '/' + f, 'w').write(s_)
-    r = subprocess.run(['patch', '-p0', '-d', w, '-i', os.path.realpath(spec)], capture_output=True, text=True)
-    if r.returncode:
-        r = subprocess.run(['patch', '-p1', '-d', w, '-i', os.path.realpath(spec)], capture_output=True, text=True)
-    if r.returncode: print('patch failed', r.stdout[-300:], r.stderr[-300:]); return None
-    return {f: open(w + '/' + f).read() for f in F0 if open(w + '/' + f).read() != F0[f]}
+    ptxt, bad = _patch_names(txt, list(F0))
+    if bad: print('patch failed: not a source file of %s: %s  (the files of a patch are found by name in %s; adding or removing files is not supported)' % (t, ', '.join(bad[:8]), core.srcroot(t))); return None
+    os.makedirs(search.SP, exist_ok=True); w = tempfile.mkdtemp(prefix='applypatch_', dir=search.SP)       # a directory of its own: several apply-patch runs may be under way
+    try:
+        for f, s_ in F0.items():
+            os.makedirs(os.path.dirname(w + '/' + f), exist_ok=True); open(w + '/' + f, 'w').write(s_)
+        open(w + '/.patch', 'w').write(ptxt)
+        r = subprocess.run(['patch', '-p0', '--batch', '--forward', '--no-backup-if-mismatch', '-d', w, '-i', w + '/.patch'], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode: print('patch failed', r.stdout[-600:], r.stderr[-300:]); return None
+        return {f: open(w + '/' + f).read() for f in F0 if open(w + '/' + f).read() != F0[f]}
+    finally: shutil.rmtree(w, ignore_errors=True)
 
+@_one_at_a_time
 def p_apply_patch(a):
     """Apply a manual edit: check with a full build in a copy -> back up -> write src -> re-verify with the real build.sh (reverted when matches drop) -> attempts 'manual'.
     --strict (used by the MCP tool submit_patch): no --force, and the edit is also rejected when the semantic state is unavailable, when the gain is
@@ -429,7 +472,8 @@ def p_probe(a):
 def p_crossport(a):
     """Try a change that produced a match in one target on the same-named function of other targets (crossport.py). Applied only with --apply (the apply-patch path)."""
     import argparse; from . import crossport
-    res = crossport.run(a.sources or None, to=a.to.split(',') if a.to else None, funcs=a.func.split(',') if a.func else None, frm=a.frm, all_=a.all, J=a.j, maxc=a.max, limit=a.limit)
+    res = crossport.run(a.sources or None, to=a.to.split(',') if a.to else None, funcs=a.func.split(',') if a.func else None, frm=a.frm, all_=a.all, J=a.j, maxc=a.max, limit=a.limit, any_state=getattr(a, 'any_state', False),
+                        helpers=not getattr(a, 'no_helpers', False), check=not getattr(a, 'no_check', False), depth=getattr(a, 'depth', 3))
     res['applied'] = []
     if a.apply:
         for x in res['found']:
@@ -576,8 +620,12 @@ def build_parser():
     x.add_argument('--keep', action='store_true', help='keep the dump work directory')
     x = sp.add_parser('crossport', help='try a change that produced a match in one target on the same-named function of other targets (reports improvements only)'); x.add_argument('sources', nargs='*', help='source targets (all when omitted)')
     x.add_argument('--to', help='targets to try (comma separated, default = the same family)'); x.add_argument('--func', help='only these function names (comma separated)'); x.add_argument('--from', dest='frm', choices=['backups', 'current', 'both'], default='both', help='where changes come from: backup chain / text that matches now / both')
-    x.add_argument('--all', action='store_true', help='also between targets outside a family'); x.add_argument('-j', type=int, default=12); x.add_argument('--max', type=int, default=16, help='maximum number of candidates per (function, change)')
+    x.add_argument('--all', action='store_true', help='also between targets outside a family'); x.add_argument('-j', type=int, default=12); x.add_argument('--max', type=int, default=24, help='maximum number of candidates per (function, change)')
     x.add_argument('--limit', type=int, help='maximum number of destination functions to try'); x.add_argument('--apply', action='store_true', help='apply improvements (better) through the apply-patch path (lint and marker checks included)')
+    x.add_argument('--any-state', action='store_true', help='also take changes of source functions that do not match yet (default: only functions that match in the source target)')
+    x.add_argument('--no-helpers', action='store_true', help='do not carry the changes of helpers (called functions without a row of their own, merged into the function by the compiler)')
+    x.add_argument('--no-check', action='store_true', help='compile every candidate (default: a candidate that uses names the destination does not have is counted as na, not compiled)')
+    x.add_argument('--depth', type=int, default=3, help='combination steps: join the best candidates of the function and its helpers, then add one hunk per step while it improves (0 = single candidates only)')
     x = sp.add_parser('export', help='export a snapshot of per-target state, attempt history and patterns'); x.add_argument('targets', nargs='*'); x.add_argument('-o', help='file (.json or .json.gz)'); x.add_argument('--no-attempts', action='store_true')
     x = sp.add_parser('import', help='import a snapshot (merge)'); x.add_argument('file'); x.add_argument('targets', nargs='*'); x.add_argument('--replace', action='store_true', help='delete the existing rows of those targets first'); x.add_argument('--dry-run', action='store_true')
     x = sp.add_parser('contracts', help='generate the command list and I/O contract document (docs/commands.md)'); x.add_argument('--write', action='store_true', help='update the document'); x.add_argument('--check', action='store_true', help='is the document up to date')
