@@ -300,6 +300,45 @@ def h7_port_precheck():
     if T0['linepad'](core.gen_name(t, f)) == 'pad':
         assert crossport.pins_fail(t, {f: 'a\n@5\nb\n@5\nc\n'}) == 'line-pin:@5' and crossport.pins_fail(t, {f: 'a\n@5\nb\n@9\nc\n'}) is None
 
+def h9_states_of_current_sources():
+    """Which functions match is asked of the current sources: the functions table holds the verdicts of the last scan, so a function that
+    came to match through a later apply still reads 'diff' there - and with it the changes of its helpers (functions without a row of
+    their own, judged by their callers) were left out. The verdict of the compile decides; the table only where the compile says nothing."""
+    import sqlite3
+    con = sqlite3.connect(':memory:'); con.execute('create table functions(target, cu, func, base, state)')
+    con.executemany('insert into functions values(?,?,?,?,?)', [('v1', 'dev', 'port_open', 'port_open', 'diff'), ('v1', 'dev', 'reader_main', 'reader_main', 'match'),
+                    ('v1', 'dev', 'flush_all', 'flush_all', 'match'), ('v1', 'dev', 'scale.constprop.3', 'scale', 'diff'), ('v1', 'dev', 'gone', 'gone', 'missing'), ('v1', 'dev', 'idle', 'idle', 'diff')])
+    now = {'port_open': 'MATCH', 'reader_main': 'MATCH', 'flush_all': 'DIFF', 'scale.constprop': 'ALIGN'}        # (idle: its CU did not compile - the table decides)
+    tab = crossport._source_funcs(con, 'v1'); cur = crossport._source_funcs(con, 'v1', False, now)
+    assert set(tab) == {'reader_main', 'flush_all'} and cur == {'port_open': 'port_open', 'reader_main': 'reader_main', 'scale': 'scale.constprop.3'}, (tab, cur)
+    assert set(crossport._source_funcs(con, 'v1', True, now)) == {'port_open', 'reader_main', 'flush_all', 'scale', 'idle'}          # --any-state: every function with a body
+    assert set(crossport._diff_funcs(con, 'v1')) == {'port_open', 'scale', 'idle'} and set(crossport._diff_funcs(con, 'v1', now)) == {'flush_all', 'idle'}
+    assert crossport._source_funcs(con, 'v1', False, {}) == tab and crossport._diff_funcs(con, 'v1', {}) == crossport._diff_funcs(con, 'v1')    # no verdict at all (the target cannot be built here): the table as it is
+    si = crossport.info('v1', V1); own = {'port_open', 'reader_main'}
+    assert crossport._callers(tab, si, own) == {} and crossport._callers(cur, si, own) == {'set_speed': ['port_open']}      # the helper is a source through the caller that matches now
+    old = search.baseline
+    try:
+        search.baseline = lambda t, cus=None, J=8, store=True: {'a': dict(funcs={'f': (8, 8, 'DIFF'), 'g.part.2': (4, 4, 'ALIGN')}), 'b': dict(funcs={'f': (8, 8, 'MATCH'), 'h': (4, 4, 'FOREIGN')})}
+        assert crossport.states_now('v1') == {'f': 'MATCH', 'g.part': 'ALIGN', 'h': 'FOREIGN'}                   # of a name in several CUs the best verdict; clone numbers removed
+        def boom(*a, **k): raise SystemExit('base: no toolchain')
+        search.baseline = boom; assert crossport.states_now('v1') == {}
+    finally: search.baseline = old
+    src = inspect.getsource(crossport.run)
+    assert 'states_now(' in src and '_source_funcs(con, S, any_state, None if any_state else now_of(S))' in src and '_diff_funcs(con, T, now_of(T))' in src and 'store=False' in inspect.getsource(crossport.states_now)
+
+def h10_semantic_verdict_wired():
+    """crossport compares a candidate judged better / mixed with the baseline by lint (lint.state through the compile job, lint.moved_away)
+    and reports it as risky with the items; such a candidate is neither combined further nor applied. The rules themselves are tested on fixtures (public fixture tests)."""
+    from .. import lint
+    src = inspect.getsource(crossport.run)
+    assert "lint.moved_away(b, a)" in src and "e['cls'] = 'risky'" in src and "'lint')" in src and "not e.get('sem')" in src and 'semantic=e.get' in src
+    ev = inspect.getsource(search.evaluate); assert "job[6] == 'lint'" in ev and 'lint.state(core.orig(t), o)' in ev and "'|fcmp%d|lint%d'" in ev      # a cache key of its own: results without the state stay valid
+    assert "x['judge'] != 'better'" in inspect.getsource(cli.p_crossport)                                         # --apply takes better only
+    b = {'f': [[], ['stop(arg0=0)']], 'g': [[['cnt', 'o', 'log']], []]}
+    assert lint.moved_away(b, {'f': [[], []], 'g': [[['cnt', 'o', 'log']], []]}) == [('f', [('arg', 'o', 'stop(arg0=0)')])]
+    assert lint.moved_away(b, {'g': [[['cnt', 'o', 'log'], ['str', 'o', "'x'"]], []]}) == [('g', [('str', 'o', "'x'")])] and lint.moved_away(b, {}) == []
+    assert 'semantic' in contracts.CONTRACTS['crossport'][2]
+
 def h8_port_helpers():
     """A helper (a called function without a row of its own: merged into its caller by the compiler) is found through the calls of the
     function, and its change is carried as a change of the caller; a called function that has its own row is not a helper."""
@@ -631,7 +670,7 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, k1_locks, h5_patch_names, l1_guard_relations,
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, k1_locks, h5_patch_names, l1_guard_relations,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):

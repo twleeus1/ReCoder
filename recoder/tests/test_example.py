@@ -5,7 +5,7 @@ without it they are skipped. The example directory itself is never written to. r
 import os, hashlib
 from . import demo
 
-TITLE = 'example project end to end (env verify · status · run · apply · apply-patch · revert · byte-identical finish)'
+TITLE = 'example project end to end (env verify · status · semantic state of a candidate · run · apply · apply-patch · revert · byte-identical finish)'
 P = {}                       # the scratch project shared by the steps (they run in order)
 SINGLE = 'single_return@goto'; SPLIT = 'cond_split@and:if_(idx_>=_0_&&_idx_<_n)_return_'
 
@@ -33,6 +33,31 @@ def x3_scan_todo_lint():
     assert st['find_slot'] == 'diff' and st['gain_of'] == 'align' and st['reset_all'] == 'missing' and st['scale.constprop.0'] == 'renum', st
     d = demo.cli(_p(), 'lint', 'demo'); f = {x['func']: x['top'] for x in d['result']['findings']}
     assert f == dict(find_slot=None, pick_entry='C', kind_label='A', rate_limit='B', store_rec='A') and d['result']['targets']['demo']['A'] == 2, f
+
+SEM = """import json
+from recoder import core, search, lint
+b = core.base_dir('demo'); F = search.read_src('demo'); src = F['codec.c.src']
+job = lambda mods, *sem: search.evaluate(('demo', 'codec', mods, (), '', b) + sem)
+h0, base = job({}, 'lint'); h1, plain = job({})
+cut = dict(job({'codec.c.src': src.replace('\\t\\tnote("clipped", v);\\n', '\\n')}, 'lint')[1])
+fix = dict(job({'codec.c.src': src.replace('"overrun"', '"overflow"')}, 'lint')[1])
+print(json.dumps(dict(base=base.get('lint'), err=base.get('lint_error'), plain='lint' in plain, keys=h0 != h1, match=[base['match'], cut.get('match'), fix.get('match')],
+                      cut=lint.moved_away(base['lint'], cut['lint']), fix=lint.moved_away(base['lint'], fix['lint']), again=job({}, 'lint')[1].get('cached', False))))
+"""
+
+def x3b_candidate_semantic_state():
+    """The compile job with the semantic state (the check crossport runs on candidates that improve): the baseline lists the lint items of
+    the functions that do not match; an edit that deletes a note() call the original makes is named as moving away from the original,
+    an edit that corrects a string is not; the state is cached under a key of its own."""
+    import sys, json, subprocess
+    r = subprocess.run([sys.executable, '-c', SEM], cwd=_p(), env=demo.child_env(_p()), capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stderr[-600:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert d['err'] is None and not d['plain'] and d['keys'] and d['again'], d
+    assert set(d['base']) == {'find_slot', 'pick_entry', 'kind_label', 'rate_limit', 'store_rec'} and ['str', 'o', "'overflow'"] in d['base']['kind_label'][0] and d['base']['find_slot'][0] == [], d['base']
+    assert [fn for fn, ks in d['cut']] == ['rate_limit'] and ['str', 'o', "'clipped'"] in d['cut'][0][1], d['cut']        # the original makes that call
+    assert d['fix'] == [] and d['match'][2] == d['match'][0] + 1 and d['match'][1] == d['match'][0], (d['fix'], d['match'])       # kind_label matches after the string fix
+    assert demo.src_state(_p()) == P['base']
 
 def x4_forced_regression_is_reverted():
     """A forced edit that lowers the match count is written, rebuilt in place, found worse and reverted from the backup: sources are byte-identical afterwards."""
@@ -82,7 +107,7 @@ def x8_identical_finish():
     d = demo.cli(p, 'cmp', 'demo', 'find_slot', 'reset_all'); assert d['result']['count']['match'] == 2 and {x['cu'] for x in d['result']['funcs']} == {'codec'}, d['result']
     d = demo.cli(p, 'log', 'demo', '(manual)'); assert d['exit'] == 0
 
-TESTS = [x1_env_verify, x2_status_baseline, x3_scan_todo_lint, x4_forced_regression_is_reverted, x5_run_finds_variants, x6_apply_variants, x7_patches_to_identical, x8_identical_finish]
+TESTS = [x1_env_verify, x2_status_baseline, x3_scan_todo_lint, x3b_candidate_semantic_state, x4_forced_regression_is_reverted, x5_run_finds_variants, x6_apply_variants, x7_patches_to_identical, x8_identical_finish]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.example_dir():

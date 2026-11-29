@@ -36,3 +36,7 @@ No third-party text is included.
 `examples/demo/` (written for this project, MIT) with GCC 4.9.3 and linked with `-nostdlib`: they contain no start-up
 objects, C-library or compiler-runtime code - only the code of those sources, the compiler's identification strings
 and debug information. `examples/demo/regen.sh` rebuilds them.
+
+The object files in `recoder/tests/fixtures/paths/`, `recoder/tests/fixtures/regs/` and `recoder/tests/fixtures/cand/` (and the
+linked `regs.elf`) are compiled or assembled from the single source file kept next to them (`paths.c`, `regs.S`, `cand.c` -
+written for this project, MIT) with the same compiler, without any library; `regen.sh` in each folder rebuilds them.

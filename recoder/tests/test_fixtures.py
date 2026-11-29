@@ -15,7 +15,7 @@ from .. import fcmp, lint, srctext, guards, scrub
 from .. import patterns as PT
 from . import demo
 
-TITLE = 'public fixture tests (comparer grades · lint findings · lint path facts · pattern variants · env detect · strict rules · fixture hygiene)'
+TITLE = 'public fixture tests (comparer grades · lint findings · lint path facts · lint value tracking · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene)'
 ELF = demo.fix('demo.elf')
 
 def _grades(o):
@@ -172,8 +172,57 @@ def f11_path_facts():
         for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
         if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
 
+REGS = os.path.join(os.path.dirname(demo.FIX), 'regs')
+
+def f12_value_tracking():
+    """lint value tracking (fixtures/regs, assembled from regs.S; the original is a linked executable): the two sides do the same with other
+    registers, so nothing may be reported - a constant compared from lr or used as index from lr is a constant like in any other register;
+    a block that no branch leads to does not take over a register that also carries other things (no invented table+16), but does take
+    over one that holds an address and nothing else (table+8 against table+12 is found); an anchor plus an offset that happens to lie in
+    the address range of the code is one address (big+65636), not an anchor and an integer."""
+    rows = {x['name']: x for x in lint.lint_obj(REGS + '/regs.elf', REGS + '/regs_wip.o', all_funcs=True)}
+    assert {n: r['grade'] for n, r in rows.items()} == dict(lr_compare='diff', lr_index='diff', orphan_temp='diff', orphan_anchor='diff', far_element='diff'), {n: r['grade'] for n, r in rows.items()}
+    for n in ('lr_compare', 'lr_index', 'orphan_temp', 'far_element'): assert rows[n]['diff'] == {} and rows[n]['top'] is None, (n, rows[n]['diff'])
+    assert rows['orphan_anchor']['diff'] == {'goff': ([('table', 8)], [('table', 12)])} and rows['orphan_anchor']['top'] == 'B', rows['orphan_anchor']['diff']
+    O = fcmp.load(REGS + '/regs.elf'); R = fcmp.load(REGS + '/regs_wip.o')
+    fo = lambda n: lint.raw_facts(O, O.funcs[n][0], O); fr = lambda n: lint.raw_facts(R, [i for m, i in R.func_syms() if m == n][0], O)
+    for f in (fo, fr):                                                                                          # the facts are there on both sides (not dropped on both)
+        assert ('c', 261) in f('lr_compare').val and ('c', 33125) in f('lr_index').val, (sorted(f('lr_compare').val, key=repr), sorted(f('lr_index').val, key=repr))
+        assert ('g', 'big', 65636) in f('far_element').val and not any(d[0] == 'c' and d[1] == 0x10044 for d in f('far_element').val), sorted(f('far_element').val, key=repr)
+        assert ('release', 0, ('+', 16)) in f('orphan_temp').arg and not any(d[0] == 'g' and d[2] == 16 for d in f('orphan_temp').val), sorted(f('orphan_temp').arg, key=repr)
+    assert O.e['e_type'] == 'ET_EXEC' and O.kind(None, 0x10044) == 'text' and O.kind(None, O.byname['big'][0]) == 'bss'
+    for f in sorted(os.listdir(REGS)):                                                                          # hygiene as for the other fixtures
+        b = open(REGS + '/' + f, 'rb').read(); t = scrub.binary_text(b, REGS + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
+CAND = os.path.join(os.path.dirname(demo.FIX), 'cand')
+
+def f13_candidate_moves_away():
+    """The semantic check of a candidate edit (fixtures/cand, built from cand.c; lint.state before / after, lint.moved_away): a candidate
+    that drops a call the original makes, one that passes a pointer where the original passes 0, and one that turns a local buffer into a
+    static object of another size are named with the items they add - whatever they do to the number of differing bytes; a candidate that
+    only brings the code closer has none. The baseline restoration itself differs from the original in every function without any item."""
+    st = lambda n: lint.state(CAND + '/cand_orig.o', CAND + '/cand_%s.o' % n)
+    base = st('base'); assert set(base) == {'feed', 'worker', 'label'} and all(not v[0] for v in base.values()), base
+    assert 'leave(arg0=0)' in base['worker'][1] and 'fill(arg1=16)' in base['label'][1] and not any(x.startswith('__stack_chk_fail') for v in base.values() for x in v[1]), base
+    w = dict(lint.moved_away(base, st('cut')))
+    assert set(w) == {'feed'} and {('call', 'o', 'trace'), ('str', 'o', "'seq %lld accepted\\n'")} <= set(w['feed']), w
+    w = dict(lint.moved_away(base, st('ptr'))); assert w == {'worker': [('arg', 'o', 'leave(arg0=0)')]}, w             # no lint A / B item differs: only the shared constant argument is gone
+    assert st('ptr')['worker'][0] == [] and lint.keyset({}) == set()
+    w = dict(lint.moved_away(base, st('static')))
+    assert set(w) == {'label'} and {('glob', 'r', 'buf.#'), ('arg', 'r', 'fill(arg1=256)'), ('arg', 'o', 'fill(arg1=16)')} <= set(w['label']), w
+    good = st('good'); assert 'feed' not in good and 'label' in good and lint.moved_away(base, good) == [], (good, lint.moved_away(base, good))     # feed matches now, label still differs: nothing new
+    assert lint.moved_away(base, base) == [] and lint.moved_away({}, base) == []                                    # nothing changed; a function that matched before and has no item now
+    assert lint.moved_away({}, st('cut')) and lint.moved_away(st('cut'), base) == []                                # items of a function that matched before count; items that go away do not
+    rows = {r['name']: r for r in lint.lint_obj(CAND + '/cand_orig.o', CAND + '/cand_base.o')}; assert all('same' not in r for r in rows.values())      # the shared arguments are listed on request only
+    for f in sorted(os.listdir(CAND)):                                                                          # hygiene as for the other fixtures
+        b = open(CAND + '/' + f, 'rb').read(); t = scrub.binary_text(b, CAND + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
 TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
-         f9_strict_rules, f10_fixture_hygiene, f11_path_facts]
+         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.have_fixtures():

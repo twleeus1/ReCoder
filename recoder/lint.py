@@ -24,6 +24,8 @@ Grades  A certain (strings, call targets, floats, global names, log lines)  B li
 A function's own .part pieces are merged into the body; when a call target exists on one side only, is a user function, and traces of its
 body are found on the other side, the body is expanded (an inlining difference) and the comparison repeated.
 A value of the original (linked file) that may be an integer or an address is decided by looking at the rebuilt side (certain through relocations).
+Where two such values are added (an anchor plus an offset that happens to lie in the address range of the code) the one in whose section the sum lies is the address.
+A block whose predecessors are unknown (a landing pad of the unwinder) takes over r4-r11 only where the register holds one value in the whole function.
 
 Usage: python -m recoder.lint <original ELF> <rebuilt .o|linked file> [function...] [-a (matching functions too)] [-v] [-d (print fact sets)]      module: lint_obj(), findings()"""
 import os, re, sys, struct, collections
@@ -32,9 +34,11 @@ from .fcmp import u16, u32, sx, M32, norm
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from capstone import arm_const as AC
 
-VERSION = 3            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
+VERSION = 4            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
                        # 3: path facts (call always followed by, call condition); stack arguments are the contiguous slots the function does not read back;
                        #    Thumb-2 word switch tables (adr + ldr.w pc) and the length of tbb / tbh tables
+                       # 4: lr as a value register in compares / index operands; a block with unknown predecessors inherits a register only when
+                       #    nothing else is ever put into it; anchor + offset of a linked executable when the offset falls into the image
 CAP = 6                      # size limit of a value set (beyond it: 'unknown')
 FILL = 12                    # a block that stores the same small constant to this many bytes or more is an inlined memset / aggregate initialisation (a pseudo call for the path facts)
 FILLNAME = '(fill)'
@@ -416,7 +420,7 @@ class Fn:
                 out.append(r)
         return frozenset(out)
     def add2(self, x, y):
-        if x[0] == 'c' and y[0] == 'c' and self.ambv(x[1]) and self.ambv(y[1]): return None
+        if x[0] == 'c' and y[0] == 'c' and self.ambv(x[1]) and self.ambv(y[1]): return self.addamb(x[1], y[1])
         for a, b in ((x, y), (y, x)):
             ka, kb = a[0], b[0]
             if kb == 'c' and ka in _ADDABLE:
@@ -430,6 +434,14 @@ class Fn:
                 if kb == 'gotoff': return ('a', b[1], b[2])
                 if kb == 'gotslot': return ('slot', b[1])
         return None
+    def addamb(self, x, y):
+        """Sum of two constants of a linked executable that both lie inside the image (either may be an address). Registers are added only
+        when the compiler could not fold the sum, so one is an address and the other an offset into its object: the sum stays in the
+        section of the address. When it lies in the section of exactly one of the two, that one is the address (an anchor in .bss plus
+        an offset that happens to fall into the code range); otherwise unknown."""
+        O = self.o; s = (x + y) & M32; i = O.secidx(s)
+        if i is None or (O.secidx(x) == i) == (O.secidx(y) == i): return None
+        return ('A', s)
     def load(self, a, width):
         """Value read from a known address (GOT slot, literal inside the function)."""
         k = a[0]
@@ -540,7 +552,7 @@ class Fn:
             keep = {}
             for r in range(4, 12):                      # exactly one known value (the rest unknown) and it holds in at least half of the blocks
                 vs = collections.Counter(o.r[r] for o in reach if o.r[r] and all(a[0] in ('a', 'A', 'X', 'got', 'c') for a in o.r[r]))
-                if len(vs) == 1 and next(iter(vs.values())) >= 2: keep[r] = next(iter(vs))
+                if len(vs) == 1 and next(iter(vs.values())) >= 2 and self._fixed(r, next(iter(vs)), L, ends, OUT, TK): keep[r] = next(iter(vs))
             sps = collections.Counter(o.r[13] for o in reach); ksp = None; kslot = {}
             if sps:                                     # likewise the stack pointer when it is the same in most blocks, and frame slots that hold a constant address (GOT base) in that frame
                 v, n = sps.most_common(1)[0]
@@ -563,6 +575,19 @@ class Fn:
             self.block(L[i], ends[i], (IN[i] or unknown(i)).copy(), F)
         self._paths(F, L, ends, succ, pred, at)
         return F
+
+    def _fixed(self, r, v, L, ends, OUT, TK):
+        """Does register r hold v wherever the function sets it: every block that writes r (restoring it from the stack at the end of
+        the function aside) leaves with v. A register that also carries other things in between (a temporary, another address) says
+        nothing about its value in a block whose predecessors are unknown."""
+        ins = self.ins
+        for i, s in enumerate(L):
+            if OUT[i] is None: continue
+            for I in ins[s:ends[i]]:
+                if r in I.rw and not (I.k == 'pop' or (I.k == 'ldm' and I.ops and I.ops[0][1] == 13) or (I.flow is not None and I.flow[0] == 'ret')):
+                    if OUT[i].r[r] != v or (TK[i] is not None and TK[i].r[r] != v): return False
+                    break
+        return True
 
     # ---- path facts: the comparison that decides whether a call happens
     def _flagkey(self, I, st):
@@ -803,7 +828,7 @@ class Fn:
                     if index < 4: st.f &= ~(1 << index)
                     if index != base and any(self.gotrel(x, y) for x in bv for y in iv): st.r[index] = opq((I.o, 'ix', index))     # an index constant used as a GOT offset is dropped (not an integer)
             if av is None:
-                if iv is not None and index < 13:
+                if iv is not None and index != 13:                 # (lr holds values as well)
                     self.consume(iv, F)
                     if index < 4: st.f &= ~(1 << index)
         else: av = addc(bv, disp)
@@ -1097,7 +1122,7 @@ class Fn:
             self.wr(st, I, ops[0][1], V(('pc', t))); return     # a place inside the function, the same value kind in a linked file and in a .o (a switch table base stays live into the case blocks)
         if k == 'cmp':
             for op in ops:
-                if op[0] == 'r' and 0 <= op[1] < 13:
+                if op[0] == 'r' and op[1] >= 0 and op[1] not in (13, 15):   # lr included: a spare register once it is saved (`ldr lr, =K ; cmp r0, lr`)
                     if F is not None:
                         for a in R[op[1]]:
                             d = self.desc(a) if a[0] in ('c', 'o') else None
@@ -1504,6 +1529,14 @@ def compare_units(O, oi, R, ri, linepos, depth=2, reg=None):
         if inl_o or inl_r: d['inl'] = (inl_o, inl_r)
     return d, notes
 
+def same_args(O, oi, R, ri, linepos):
+    """Constant call arguments that the original function (oi) and the rebuilt one (ri) both pass: {(callee, position, value)} - small
+    constants included, which are no finding when they differ (they move between registers and merged tails too easily). They serve
+    the comparison of two rebuilds: an edit after which one of them is gone moved a call away from the original (0 -> a pointer)."""
+    Fo = unit_facts(O, oi, O); Fr = unit_facts(R, ri, O)
+    pick = lambda s: {q for q in s if q[2][0] == 'c' and linepos.get(q[0]) != q[1] and q[0] != '__stack_chk_fail'}      # (a call the compiler adds; it takes no argument)
+    return pick(_settle(Fo.arg, Fr.arg)) & pick(_settle(Fr.arg, Fo.arg))
+
 def line_positions(O, sis):
     """Argument position of __LINE__ in log functions: per call target, the position 'where many different integers arrive' (statistics of the original)."""
     st = {}
@@ -1545,9 +1578,10 @@ def top_grade(d):
     g = [GRADE[k] for k in d]
     return min(g) if g else None
 
-def lint_obj(orig, obj, names=None, all_funcs=False, linepos=None, peers=None):
+def lint_obj(orig, obj, names=None, all_funcs=False, linepos=None, peers=None, same=False):
     """Original ELF against a rebuilt .o (or linked file): semantic differences per function.
-    -> [dict(name, oname, grade (fcmp grade), top (A/B/C/None), diff={category: (original only, rebuilt only)}, notes)]  (default: only functions whose bytes differ)"""
+    -> [dict(name, oname, grade (fcmp grade), top (A/B/C/None), diff={category: (original only, rebuilt only)}, notes)]  (default: only functions whose bytes differ)
+    With same=True each row also lists the constant call arguments both sides pass (same_args, as text)."""
     O = fcmp.load(orig); R = fcmp.load(obj); res = fcmp.compare_obj(orig, obj); out = []
     nr = set(_NORET.get(id(O), ()))                      # calls that do not return, as the original and the rebuilt objects show them (scanned once per file)
     for p_ in [orig] + sorted(set(peers or []) | {obj}):
@@ -1575,6 +1609,7 @@ def lint_obj(orig, obj, names=None, all_funcs=False, linepos=None, peers=None):
         out.append(dict(name=x['name'], oname=x['oname'], grade='renum' if x['renum'] else x['grade'], top=top_grade(d), diff=d, notes=notes,
                         partdiff=x['grade'] != 'diff' and cbase(x['name']) in badpart,
                         osize=x['osize'], rsize=x['rsize'], at=x.get('at'), why=x.get('why')))
+        if same: out[-1]['same'] = sorted('%s(arg%d=%d)' % (c, i, v[1]) for c, i, v in same_args(O, oidx[x['name']], R, x['si'], linepos))
     return out
 
 def _base(sym):
@@ -1598,6 +1633,26 @@ def findings(orig, obj, all_funcs=False, linepos=None, peers=None):
     for r in lint_obj(orig, obj, all_funcs=all_funcs, linepos=linepos, peers=peers):
         ks = sorted(keyset(r['diff']))
         if ks: out[fcmp.nclone(r['name'])] = [list(k) for k in ks]
+    return out
+
+def state(orig, obj):
+    """Semantic state of one rebuilt .o for comparing a candidate edit with the baseline -> {function (clone number removed):
+    [lint A/B items [[category, side, item], ...], constant call arguments shared with the original [text, ...]]} of the functions that
+    do not match (a function that is not listed matches). Plain lists: the result of a compile job is stored as JSON."""
+    return {fcmp.nclone(r['name']): [sorted(list(k) for k in keyset(r['diff'])), r.get('same', [])] for r in lint_obj(orig, obj, same=True)}
+
+def moved_away(before, after):
+    """Did a candidate (after) move functions away from the original compared with the baseline (before)? Both are state() results.
+    -> [(function, [(category, side, item), ...])]: per function that does not match after the candidate, the lint A/B items it gained
+    and the constant call arguments it no longer shares with the original (category 'arg', side 'o': the original passes the
+    constant, the candidate does not any more). Items the baseline already has are not counted; a function that matches after the
+    candidate is fine whatever it was before."""
+    out = []
+    for fn, (keys, same) in after.items():
+        b = before.get(fn)
+        new = {tuple(k) for k in keys} - ({tuple(k) for k in b[0]} if b else set())
+        if b: new |= {('arg', 'o', x) for x in set(b[1]) - set(same)}
+        if new: out.append((fn, sorted(new)))
     return out
 
 def fmt_row(r, v=False, mingrade='C'):

@@ -54,10 +54,13 @@ def jhash(t, cu, mods, extra=''):
 
 # ---------------------------------------------------------------- evaluation (worker process)
 def evaluate(job):
-    """job = (t, cu, mods, fns, extra, base) -> result dict (cached)."""
-    t, cu, mods, fns, extra, base = job
+    """job = (t, cu, mods, fns, extra, base[, 'lint']) -> result dict (cached). With the seventh item 'lint' the result also carries the
+    semantic state of the compiled CU (res['lint'] = lint.state: lint items per function that does not match) - cached under a key of its own."""
+    t, cu, mods, fns, extra, base = job[:6]; sem = len(job) > 6 and job[6] == 'lint'
     from . import fcmp
     h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d' % fcmp.VERSION)   # a new comparer version invalidates the cache
+    if sem:
+        from . import lint; h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|lint%d' % (fcmp.VERSION, lint.VERSION))
     c = core.db().execute('select result from cache where hash=?', (h,)).fetchone()
     if c:
         r = json.loads(c[0]); r['cached'] = True; return h, r
@@ -82,6 +85,9 @@ def evaluate(job):
                      linebad=s['linebad'], fdiff=s['fdiff'], exact=s['exact'], align=s['align'], notes=s['notes'],
                      funcs={k: v for k, v in s['funcs'].items()})
             if 'weak' in s: r['weak'] = s['weak']
+            if sem:
+                try: r['lint'] = lint.state(core.orig(t), o)
+                except Exception as ex: r['lint_error'] = repr(ex)[:200]
     if not os.environ.get('RECODER_KEEP'): shutil.rmtree(w, ignore_errors=True)
     con = core.db()                      # the connection of this worker process (core.db opens one per process)
     for _ in range(5):
@@ -238,13 +244,13 @@ def judge(t, files, F, b, r, fn):
     if c in ('better', 'mixed') and call_added(files, F): c = 'risky'
     return c, dr, nm, tc
 
-def record(t, fn, pat, h, b, r, res, dr, nm=(), tc=()):
+def record(t, fn, pat, h, b, r, res, dr, nm=(), tc=(), lint=None):
     db_ = key(b, fn)[1]
-    db().execute('insert into attempts(target,func,pattern,src_hash,cu_before,cu_after,fdiff_before,fdiff_after,numgap_d,line_d,result,at,newmatch,touched) '
-                 'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    db().execute('insert into attempts(target,func,pattern,src_hash,cu_before,cu_after,fdiff_before,fdiff_after,numgap_d,line_d,result,at,newmatch,touched,lint) '
+                 'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                  (t, fn, pat, h, b['match'], r.get('match'), db_, dr, (r['numgap'] - b['numgap']) if 'numgap' in r else None,
                   (r['line'] - b['line']) if 'line' in r else None, res if 'error' not in r else 'error:' + r['error'][:120], now(),
-                  ','.join(nm), ','.join(tc)))
+                  ','.join(nm), ','.join(tc), lint))
 
 def run(t, fns=None, J=12, beam=3, pats=None, quiet=False, combos=True):
     t0 = time.time(); base = core.base_dir(t); files = read_src(t, base + '/src')
