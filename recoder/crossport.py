@@ -7,6 +7,10 @@ Where changes come from (--from):
            functions that do not match yet - for carrying a behaviour fix that the original backs to the other variants).
            "Now" is asked of the current sources (states_now: each CU compiled once, cached), not of the functions table, which
            holds the verdicts of the last `scan` - a function that came to match through a later apply still reads 'diff' there.
+           The same goes for the names: the clone number of a symbol (f.constprop.50) counts the clones made before it and moves
+           when another function changes, so a function is named, compiled and judged by its symbol of the current compile
+           (relink pairs the symbols of the table with it); the attempts stay recorded under the symbol of the table, the key of
+           the function in the DB until the next scan.
   current  the difference between the text of a function that matches in the source target and the text of the same-named function
            that does not match in another target (variants built from the same shared sources, possibly with another GCC version).
 Helpers: a function the wanted function calls that has no row of its own in the functions table (a static / inline helper the compiler
@@ -119,36 +123,57 @@ def _funcs_at(lines, changed, names):
     return {k: v for k, v in out.items() if any(v[0] <= c <= v[1] for c in changed)}
 
 _RANK = {'MATCH': 5, 'ALIGN': 4, 'RENUM': 3, 'DIFF': 2, 'FOREIGN': 1}
+class Now(dict):
+    """Result of states_now: {function symbol (clone numbers removed): verdict}, and in .cus the symbols as they are compiled now ({CU: {symbol: verdict}})."""
+    cus = None
+
 def states_now(t, J=8):
     """{function symbol (clone numbers removed): 'MATCH' | 'ALIGN' | 'RENUM' | 'DIFF' | 'FOREIGN'} of target t as its sources compile now
     (search.baseline without storing: one compile per CU, cached while the sources stay the same; of a name defined in several CUs the
     best verdict). The functions table holds the verdicts of the last `scan`. A CU that does not compile is left out - and so is
     everything when the target cannot be built here: the functions concerned keep the state of the table."""
+    out = Now(); out.cus = {}
     try: r = search.baseline(t, J=J, store=False)
-    except (Exception, SystemExit): return {}
-    out = {}
+    except (Exception, SystemExit): return out
     for cu in r:
+        out.cus[cu] = {k: v[2] for k, v in r[cu]['funcs'].items()}
         for k, v in r[cu]['funcs'].items():
             n = search.norm(k)
             if _RANK.get(v[2], 0) > _RANK.get(out.get(n), 0): out[n] = v[2]
     return out
 
-def _rows(con, t):
-    """(base name, symbol, state) of the functions of t that have a body of their own in the rebuild."""
-    return con.execute("select base, func, state from functions where target=? and state not in ('missing','foreign','extra')", (t,)).fetchall()
+relink = search.relink; verdict_in = search.verdict_in
+
+def _view(con, t, now=None):
+    """The functions of t that have a body of their own in the rebuild: [(base name, symbol, verdict | None, state of the table, CU,
+    symbol of the table)]. With now = states_now(t) the symbol is the one of the current compile (relink within the CU of the row) and
+    the verdict the one of that symbol (of a symbol several CUs define, the best); a function the compile does not know keeps the symbol
+    of the table and has no verdict (None: the state of the table decides)."""
+    rows = con.execute("select base, func, state, cu from functions where target=? and state not in ('missing','foreign','extra')", (t,)).fetchall()
+    cus = getattr(now, 'cus', None) or {}; link = {}; best = {}
+    for cu in sorted({r[3] for r in rows if r[3] in cus}):
+        for a, b in relink([r[1] for r in rows if r[3] == cu], cus[cu]).items(): link[(cu, a)] = b
+    for fs in cus.values():
+        for k, v in fs.items():
+            if _RANK.get(v, 0) > _RANK.get(best.get(k), 0): best[k] = v
+    out = []
+    for b, f, st, cu in rows:
+        f2 = link.get((cu, f))
+        out.append((b, f2 or f, best[f2] if f2 is not None else (now.get(search.norm(f)) if now else None), st, cu, f))
+    return out
 
 def _source_funcs(con, S, any_state=False, now=None):
     """{base name: symbol} of the functions of S whose text may be used as a source: those that match (any_state: every function of S that
     has a body in the rebuild). With now = states_now(S) the verdict of the current sources decides, the state of the functions table
     (the last scan) only for functions the compile does not know."""
-    if any_state: return {b: f for b, f, st in _rows(con, S)}
+    if any_state: return {b: f for b, f, v, st, cu, f0 in _view(con, S, now)}
     if now is None: return {r[0]: r[1] for r in con.execute("select base, func from functions where target=? and " + OKSQL, (S,) + OKST)}
-    return {b: f for b, f, st in _rows(con, S) if (core.is_ok(now[search.norm(f)]) if search.norm(f) in now else st in OKST)}
+    return {b: f for b, f, v, st, cu, f0 in _view(con, S, now) if (core.is_ok(v) if v is not None else st in OKST)}
 
 def _diff_funcs(con, T, now=None):
     """{base name: symbol} of the functions of T that do not match (the ones to improve) - like _source_funcs by the current sources when now is given."""
     if now is None: return {r[0]: r[1] for r in con.execute("select base, func from functions where target=? and state='diff'", (T,))}
-    return {b: f for b, f, st in _rows(con, T) if (now[search.norm(f)] == 'DIFF' if search.norm(f) in now else st == 'diff')}
+    return {b: f for b, f, v, st, cu, f0 in _view(con, T, now) if (v == 'DIFF' if v is not None else st == 'diff')}
 
 def _callers(ok, inf, own):
     """{helper: [callers]}: the helpers (called functions without a row of their own) of the functions in ok. A helper has no verdict of
@@ -458,16 +483,24 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     from . import audit, lint
     con = db(); sources = sources or list(core.TARGETS); only = set(funcs) if funcs else None
     plan = {}                                         # (T, fnT) -> [item]; item = one change at its place in the destination: dict(c, en (edited function), fname, a, b, L, cands, H)
-    nchg = 0; npair = 0; nhelp = 0; FT = {}; TI = {}; NOW = {}
+    nchg = 0; npair = 0; nhelp = 0; FT = {}; TI = {}; NOW = {}; TAB = {}
     def now_of(t):
         """Verdicts of the current sources of t (None with fresh=False: the functions table is used as it is)."""
         if not fresh: return None
         if t not in NOW:
-            n = NOW[t] = states_now(t, J)
-            old = [(f, st) for b, f, st in _rows(con, t) if search.norm(f) in n and (st in OKST) != core.is_ok(n[search.norm(f)])]
+            n = NOW[t] = states_now(t, J); vw = _view(con, t, n)
+            old = [(f, st) for b, f, v, st, cu, f0 in vw if v is not None and (st in OKST) != core.is_ok(v)]
             if old: out('  %s: %d function(s) changed between match and no match since the last scan (%d match now) - the current sources decide; `recoder scan %s` refreshes the table' % (
                 t, len(old), sum(1 for f, st in old if st not in OKST), t))
+            ren = [(f0, f) for b, f, v, st, cu, f0 in vw if f != f0]
+            sfx = lambda x: x[x.index('.'):] if '.' in x else ''
+            if ren: out('  %s: %d function(s) carry another clone number than at the last scan (%s%s) - named as compiled now' % (
+                t, len(ren), ', '.join('%s%s → %s' % (core.src_name(t, a), sfx(a), sfx(b)) for a, b in ren[:3]), ' …' if len(ren) > 3 else ''))
         return NOW[t]
+    def table_of(t):
+        """{symbol as used here: (symbol of the functions table, CU)} of target t - the table symbol is the key of the function in the DB (attempts)."""
+        if t not in TAB: TAB[t] = {f: (f0, cu) for b, f, v, st, cu, f0 in _view(con, t, now_of(t))}
+        return TAB[t]
     for S in sources:
         if S not in core.TARGETS: out('  ! not a search target: %s' % S); continue
         tg = [t for t in family_of(S, all_) if not to or t in to]
@@ -498,9 +531,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
                     plan.setdefault((T, fnT), []).append(dict(c=c, en=en, fname=fname, a=a, b=b, L=L, cands=cands, H=H, chk=chk, form0=form0, dead=dead)); npair += 1; nhelp += bool(c.get('hname'))
     if limit: plan = dict(list(plan.items())[:limit])
     ctxs = {}
-    for (T, fnT) in plan:
-        cu = con.execute('select cu from functions where target=? and func=?', (T, fnT)).fetchone()[0]
-        ctxs[(T, fnT)] = (core.base_dir(T), FT[T], cu)
+    for (T, fnT) in plan: ctxs[(T, fnT)] = (core.base_dir(T), FT[T], table_of(T)[fnT][1])
     def text_of(T, fnT, state):
         """{file: text} of the destination with the edits of a state {edited function: (item, new lines)} written in (bottom up per file)."""
         F = dict(ctxs[(T, fnT)][1]); byf = {}
@@ -568,8 +599,9 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
             T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; r = e['r']; cls = e['cls']; pat = 'crossport:%s:%s:%s' % (e['c']['src'], e['via'], e['lab'])
             stats[cls] += 1; tally.setdefault((T, fnT), collections.Counter())[cls] += 1
             if cls == 'error': k = err_reason(r['error']); err[k] += 1; whyno.setdefault((T, fnT), collections.Counter())[k] += 1
-            if save and not con.execute('select 1 from attempts where target=? and func=? and pattern=? and src_hash=?', (T, fnT, pat, e['h'])).fetchone():
-                search.record(T, fnT, pat, e['h'], b, r, cls, e['dr'], e['nm'], e['tc'], json.dumps(dict(worse=e['sem']), ensure_ascii=False) if e.get('sem') else None)
+            key = table_of(T)[fnT][0]                        # recorded under the symbol of the functions table (what `fn` and the other commands look up)
+            if save and not con.execute('select 1 from attempts where target=? and func=? and pattern=? and src_hash=?', (T, key, pat, e['h'])).fetchone():
+                search.record(T, key, pat, e['h'], b, r, cls, e['dr'], e['nm'], e['tc'], json.dumps(dict(worse=e['sem']), ensure_ascii=False) if e.get('sem') else None)
         if save: con.commit()
 
     first = []
@@ -589,7 +621,9 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     def best_of(es):
         es = [e for e in es if good(e) and not e.get('sem')]         # (what moves away from the original is reported, not built upon)
         return max(es, key=lambda e: (e['key'], -sum(len(ks) for it, ks, form in e['parts']))) if es else None
-    done = lambda e: bool(e['r'].get('funcs', {}).get(e['fnT']) and core.is_ok(e['r']['funcs'][e['fnT']][2]) and e['fnT'] not in e['r'].get('linebad', ()))
+    def done(e):
+        k, v = verdict_in(e['r'], e['fnT'], B[(e['T'], ctxs[(e['T'], e['fnT'])][2])])
+        return bool(k is not None and core.is_ok(v) and k not in e['r'].get('linebad', ()))
     ncomb = 0
     if depth:
         batch = []
@@ -638,9 +672,9 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     found = []
     for e in E:
         if not good(e): continue
-        T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; r = e['r']; c = e['c']; st = r.get('funcs', {}).get(fnT)
+        T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; r = e['r']; c = e['c']; st = verdict_in(r, fnT, b)[1]
         found.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), cu=cu, src=c['src'], via=e['via'], when=c['when'], label=c['label'], hunk=e['lab'], preview=e['pv'],
-                          judge=e['cls'], ok=bool(st and core.is_ok(st[2])), cu_before=b['match'], cu_after=r['match'], diff_before=search.key(b, fnT)[1], diff_after=e['dr'],
+                          judge=e['cls'], ok=core.is_ok(st), cu_before=b['match'], cu_after=r['match'], diff_before=search.key(b, fnT)[1], diff_after=e['dr'],
                           num_d=r['numgap'] - b['numgap'], line_d=r['line'] - b['line'], newmatch=[core.src_name(T, k) for k in e['nm']], helpers=sorted({it['en'] for it, ks, form in e['parts'] if it['c'].get('hname')}),
                           semantic=e.get('sem') or [], _mods=e['mods'], _key=e['key'], hash=e['h']))
     found.sort(key=lambda x: (x['judge'] != 'better', bool(x['semantic']), not x['ok'], x['target'], x['name'], tuple(-v for v in x['_key'])))

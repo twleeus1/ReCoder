@@ -123,6 +123,36 @@ def orig_cu_funcs(t):
 
 def norm(n): return re.sub(r'\.(constprop|part|isra)\.\d+', r'.\1', n)
 
+def _cnum(sym):
+    """Clone numbers of a symbol: 'f.isra.3.constprop.12' -> (3, 12)."""
+    return tuple(int(x) for x in re.findall(r'\.(?:constprop|part|isra)\.(\d+)', sym))
+
+def relink(old, new):
+    """{symbol of `old`: the symbol of `new` that names the same function} for two sets of function symbols of one CU (the functions
+    table of the last scan and the current compile; a baseline and a candidate). A clone number (.constprop.N, .part.N, .isra.N)
+    counts the clones the compiler made before, so it moves when another function changes. Symbols that differ in these numbers
+    only are paired in the order of their numbers (the clones of one function keep their order); when their count differs, equal
+    names first and then the single one left on each side. A symbol without a counterpart is left out."""
+    g = {}
+    for i, names in enumerate((old, new)):
+        for x in names: g.setdefault(norm(x), ([], []))[i].append(x)
+    out = {}
+    for a, b in g.values():
+        a = sorted(set(a), key=lambda x: (_cnum(x), x)); b = sorted(set(b), key=lambda x: (_cnum(x), x))
+        if len(a) == len(b): out.update(zip(a, b)); continue
+        ra = [x for x in a if x not in b]; rb = [x for x in b if x not in a]
+        out.update((x, x) for x in a if x in b)
+        if len(ra) == len(rb) == 1: out[ra[0]] = rb[0]
+    return out
+
+def verdict_in(r, fn, b=None):
+    """(symbol, verdict) of function fn in the compile result r, or (None, None). fn is a symbol of the functions table or of the
+    baseline b: the clone number in it may be another one in r (the table is as old as the last scan, and a candidate can move the
+    numbers itself), so the symbol is looked up through relink."""
+    fs = r.get('funcs') or {}; bf = (b or {}).get('funcs') or {}
+    k = relink(bf if fn in bf else [fn], fs).get(fn)
+    return (k, fs[k][2]) if k is not None else (None, None)
+
 def baseline(t, cus=None, J=8, store=True):
     base = core.base_dir(t); cus = cus or list(TARGETS[t]['cus'])
     res = pool([(t, cu, {}, (), '', base) for cu in cus], J)

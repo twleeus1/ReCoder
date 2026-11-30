@@ -181,7 +181,7 @@ def f12_value_tracking():
     over one that holds an address and nothing else (table+8 against table+12 is found); an anchor plus an offset that happens to lie in
     the address range of the code is one address (big+65636), not an anchor and an integer."""
     rows = {x['name']: x for x in lint.lint_obj(REGS + '/regs.elf', REGS + '/regs_wip.o', all_funcs=True)}
-    assert {n: r['grade'] for n, r in rows.items()} == dict(lr_compare='diff', lr_index='diff', orphan_temp='diff', orphan_anchor='diff', far_element='diff'), {n: r['grade'] for n, r in rows.items()}
+    assert {n: rows[n]['grade'] for n in ('lr_compare', 'lr_index', 'orphan_temp', 'orphan_anchor', 'far_element')} == dict(lr_compare='diff', lr_index='diff', orphan_temp='diff', orphan_anchor='diff', far_element='diff'), {n: r['grade'] for n, r in rows.items()}
     for n in ('lr_compare', 'lr_index', 'orphan_temp', 'far_element'): assert rows[n]['diff'] == {} and rows[n]['top'] is None, (n, rows[n]['diff'])
     assert rows['orphan_anchor']['diff'] == {'goff': ([('table', 8)], [('table', 12)])} and rows['orphan_anchor']['top'] == 'B', rows['orphan_anchor']['diff']
     O = fcmp.load(REGS + '/regs.elf'); R = fcmp.load(REGS + '/regs_wip.o')
@@ -195,6 +195,39 @@ def f12_value_tracking():
         b = open(REGS + '/' + f, 'rb').read(); t = scrub.binary_text(b, REGS + '/' + f) if b'\0' in b[:8192] else b.decode()
         for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
         if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
+def f14_dead_ends_and_anchors():
+    """lint value tracking, second part (the same fixture; every function differs in bytes and does the same on both sides, so nothing may
+    be reported): nothing flows from a call that does not return into the block placed after it (cold_tail - the loop keeps table in
+    r5); an anchor put into a stack slot below the local whose address is handed out is read back after the call (spill_anchor - the
+    store goes to flag = anchor + 4 on both sides, and head, the object the anchor happens to point at, is no finding); an anchor
+    as base of a vstr names the object accessed, not the one in front (base_of_store); an anchor behind the end of the image that the
+    original puts into a stack slot is no integer constant, and what is read through it is flag on both sides (past_end); a constant
+    loaded early into r3 is no fourth argument of strlen (early_load). The slot that IS the handed-out local is not trusted after
+    the call (local_ptr: only the field offsets 8 / 12, no table+8 / table+12), and a real difference behind an anchor is still
+    found (orphan_anchor)."""
+    rows = {x['name']: x for x in lint.lint_obj(REGS + '/regs.elf', REGS + '/regs_wip.o', all_funcs=True)}
+    new = ('cold_tail', 'spill_anchor', 'local_ptr', 'base_of_store', 'past_end', 'early_load')
+    assert all(rows[n]['grade'] == 'diff' for n in new), {n: rows[n]['grade'] for n in new}
+    for n in ('cold_tail', 'spill_anchor', 'base_of_store', 'past_end', 'early_load'): assert rows[n]['diff'] == {} and rows[n]['top'] is None, (n, rows[n]['diff'])
+    assert rows['local_ptr']['diff'] == {'off': ([8], [12])} and rows['local_ptr']['top'] == 'C', rows['local_ptr']['diff']
+    assert rows['orphan_anchor']['diff'] == {'goff': ([('table', 8)], [('table', 12)])}
+    O = fcmp.load(REGS + '/regs.elf'); R = fcmp.load(REGS + '/regs_wip.o')
+    fo = lambda n: lint.raw_facts(O, O.funcs[n][0], O); fr = lambda n: lint.raw_facts(R, [i for m, i in R.func_syms() if m == n][0], O)
+    for f in (fo, fr):                                                                                          # the facts are there on both sides (not dropped on both)
+        assert {('g', 'table', 8), ('g', 'table', 12)} <= f('cold_tail').val and not f('cold_tail').off, (sorted(f('cold_tail').val, key=repr), f('cold_tail').off)
+        assert f('spill_anchor').store == {(('g', 'flag', 0), 1, ('c', 1))} and ('g', 'head', 0) not in f('spill_anchor').val, (f('spill_anchor').store, sorted(f('spill_anchor').val, key=repr))
+        assert ('g', 'wide', 0) in f('base_of_store').val and not any(d[0] in ('g', 'amb') and 'head' in repr(d) for d in f('base_of_store').val), sorted(f('base_of_store').val, key=repr)
+        assert ('c', 70000) in f('early_load').val and {(c, i) for c, i, d in f('early_load').arg} == {('strlen', 0)}, sorted(f('early_load').arg, key=repr)
+        assert not any(d[0] == 'g' and d[1] == 'table' and d[2] for d in f('local_ptr').val), sorted(f('local_ptr').val, key=repr)
+    assert ('weak', ('g', 'head', 0)) in fr('spill_anchor').val                                                 # the anchor that was put away: a fact only when the other side has it too
+    far = O.byname['head'][0] + 0x200; assert not O.in_image(far) and lint._behind_data(O, far) and not lint._behind_data(O, far + lint.ANCHOR_REACH) and not lint._behind_data(O, 0x10044)
+    assert ('weak', ('c', far)) in fo('past_end').val and ('c', far) not in fo('past_end').val and ('g', 'flag', 0) in fo('past_end').val and ('g', 'flag', 0) in fr('past_end').val, sorted(fo('past_end').val, key=repr)
+    assert lint._settle({('weak', ('g', 'head', 0))}, {('g', 'flag', 0)}) == set() and lint._settle({('weak', ('g', 'head', 0))}, {('g', 'head', 0)}) == {('g', 'head', 0)}
+    F = lint.Fn(R, [i for m, i in R.func_syms() if m == 'spill_anchor'][0], O); F.run(); assert F.escaped and F.slow == -24, F.slow       # the handed-out local: 8 above sp = 24 below the stack pointer at entry
+    F = lint.Fn(R, [i for m, i in R.func_syms() if m == 'local_ptr'][0], O); F.run(); assert F.escaped and F.slow == -16, F.slow
+    assert lint.ARGWORDS['strlen'] == 1 and lint.ARGWORDS['memset'] == 3 and 'printf' not in lint.ARGWORDS and 'open' not in lint.ARGWORDS      # variable argument lists are not listed
+    assert 'abort' in lint.NORETURN and O.kind(None, O.byname['head'][0]) == 'bss' and O.byname['flag'][0] == O.byname['head'][0] + 4
 
 CAND = os.path.join(os.path.dirname(demo.FIX), 'cand')
 
@@ -222,7 +255,7 @@ def f13_candidate_moves_away():
         if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
 
 TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
-         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away]
+         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.have_fixtures():

@@ -326,6 +326,48 @@ def h9_states_of_current_sources():
     src = inspect.getsource(crossport.run)
     assert 'states_now(' in src and '_source_funcs(con, S, any_state, None if any_state else now_of(S))' in src and '_diff_funcs(con, T, now_of(T))' in src and 'store=False' in inspect.getsource(crossport.states_now)
 
+def h11_clone_numbers_follow_the_compile():
+    """A function is named, compiled and judged by its symbol of the current compile. The functions table keeps the clone number of the
+    last scan (f.constprop.50); the number counts the clones made before the function and moves when another function changes
+    (.constprop.49 now). The symbols of the table are paired with those of the compile inside their CU (search.relink); a candidate
+    that moves the numbers itself is followed the same way (search.verdict_in); attempts stay under the symbol of the table."""
+    import sqlite3
+    R = search.relink
+    assert R(['f.constprop.50', 'g', 'h.part.3'], ['f.constprop.49', 'g', 'h.part.3', 'k']) == {'f.constprop.50': 'f.constprop.49', 'g': 'g', 'h.part.3': 'h.part.3'}
+    assert R(['a.constprop.78', 'a.constprop.79'], ['a.constprop.77', 'a.constprop.78']) == {'a.constprop.78': 'a.constprop.77', 'a.constprop.79': 'a.constprop.78'}   # two clones of one function keep their order
+    assert R(['a.constprop.78', 'a.constprop.79'], ['a.constprop.78', 'a.constprop.80', 'a.constprop.81']) == {'a.constprop.78': 'a.constprop.78'}                    # a clone more: only what is certain
+    assert R(['a.constprop.5', 'a.constprop.9'], ['a.constprop.5']) == {'a.constprop.5': 'a.constprop.5'} and R(['a.constprop.9'], ['a.constprop.5', 'b']) == {'a.constprop.9': 'a.constprop.5'}
+    assert R(['a.isra.3.constprop.12', 'a.isra.3'], ['a.isra.2.constprop.9', 'a.isra.2']) == {'a.isra.3.constprop.12': 'a.isra.2.constprop.9', 'a.isra.3': 'a.isra.2'} and R(['x'], ['y']) == {}
+    assert search._cnum('f.isra.3.constprop.12') == (3, 12) and search._cnum('f') == () and R(['a.part.10', 'a.part.9'], ['a.part.2', 'a.part.11']) == {'a.part.9': 'a.part.2', 'a.part.10': 'a.part.11'}   # by number, not by text
+    con = sqlite3.connect(':memory:'); con.execute('create table functions(target, cu, func, base, state)')
+    con.executemany('insert into functions values(?,?,?,?,?)', [('v1', 'dev', 'pick.constprop.50', 'pick', 'diff'), ('v1', 'dev', 'port_open', 'port_open', 'match'), ('v1', 'dev', 'two.constprop.7', 'two', 'diff'),
+                    ('v1', 'dev', 'two.constprop.8', 'two', 'diff'), ('v1', 'dev', 'gone', 'gone', 'missing'), ('v1', 'bad', 'idle.part.4', 'idle', 'diff')])
+    now = crossport.Now({'pick.constprop': 'DIFF', 'port_open': 'DIFF', 'two.constprop': 'MATCH'})
+    now.cus = {'dev': {'pick.constprop.49': 'DIFF', 'port_open': 'DIFF', 'two.constprop.6': 'MATCH', 'two.constprop.7': 'DIFF', 'fresh': 'MATCH'}, 'io': {'pick.constprop.50': 'MATCH'}}     # (CU `bad` did not compile)
+    vw = {f0: (f, v, cu) for b, f, v, st, cu, f0 in crossport._view(con, 'v1', now)}
+    assert vw['pick.constprop.50'] == ('pick.constprop.49', 'DIFF', 'dev'), vw                                   # the symbol of the compile - within the CU of the row (CU io has a function that carries the old name)
+    assert vw['two.constprop.7'] == ('two.constprop.6', 'MATCH', 'dev') and vw['two.constprop.8'] == ('two.constprop.7', 'DIFF', 'dev'), vw     # each clone its own verdict (not the best of the two)
+    assert vw['idle.part.4'] == ('idle.part.4', None, 'bad') and 'gone' not in vw and vw['port_open'] == ('port_open', 'DIFF', 'dev'), vw    # not compiled: the row as it is, the table decides
+    assert crossport._diff_funcs(con, 'v1', now) == {'pick': 'pick.constprop.49', 'port_open': 'port_open', 'two': 'two.constprop.7', 'idle': 'idle.part.4'}
+    assert crossport._source_funcs(con, 'v1', False, now) == {'two': 'two.constprop.6'} and crossport._source_funcs(con, 'v1', True, now)['pick'] == 'pick.constprop.49'
+    assert crossport._diff_funcs(con, 'v1', {'pick.constprop': 'MATCH'}) == {'two': 'two.constprop.8', 'idle': 'idle.part.4'}      # verdicts without symbols (a plain dict): the names of the table
+    old = search.baseline
+    try:
+        search.baseline = lambda t, cus=None, J=8, store=True: {'dev': dict(funcs={'pick.constprop.49': (8, 8, 'DIFF'), 'two.constprop.6': (4, 4, 'MATCH')}), 'io': dict(funcs={'two.constprop.9': (4, 4, 'DIFF')})}
+        n = crossport.states_now('v1'); assert n == {'pick.constprop': 'DIFF', 'two.constprop': 'MATCH'} and n.cus == {'dev': {'pick.constprop.49': 'DIFF', 'two.constprop.6': 'MATCH'}, 'io': {'two.constprop.9': 'DIFF'}}, (n, n.cus)
+        def boom(*a, **k): raise SystemExit('base: no toolchain')
+        search.baseline = boom; n = crossport.states_now('v1'); assert n == {} and n.cus == {}
+    finally: search.baseline = old
+    b = dict(funcs={'two.constprop.6': (4, 4, 'DIFF'), 'two.constprop.7': (4, 4, 'DIFF'), 'pick.constprop.49': (8, 8, 'DIFF')})
+    r = dict(funcs={'two.constprop.5': (4, 4, 'MATCH'), 'two.constprop.6': (4, 4, 'DIFF'), 'pick.constprop.48': (8, 8, 'ALIGN')})       # the candidate removed a clone in front: every number one lower
+    assert search.verdict_in(r, 'two.constprop.6', b) == ('two.constprop.5', 'MATCH') and search.verdict_in(r, 'two.constprop.7', b) == ('two.constprop.6', 'DIFF')
+    assert search.verdict_in(r, 'pick.constprop.49', b) == ('pick.constprop.48', 'ALIGN') and search.verdict_in(r, 'pick.constprop.50') == ('pick.constprop.48', 'ALIGN')    # (a symbol of the table, no baseline)
+    assert search.verdict_in(dict(error='cc: x'), 'pick.constprop.49', b) == (None, None) and search.verdict_in(r, 'absent', b) == (None, None) and not core.is_ok(None)
+    assert probe._metric(dict(funcs={'pick.constprop.48': (8, 8, 'MATCH')}, fdiff={}, match=3), 'pick.constprop.50') == (True, 0, 3)          # probe: the table symbol against a compile with another number
+    src = inspect.getsource(crossport.run)
+    assert 'table_of(T)[fnT][1]' in src and 'search.record(T, key, pat' in src and 'verdict_in(r, fnT, b)' in src and "func=? and pattern=? and src_hash=?', (T, key, pat" in src
+    assert 'select cu from functions' not in src and "get('funcs', {}).get(" not in src                           # nothing in the run looks a function up by the symbol of the table any more
+
 def h10_semantic_verdict_wired():
     """crossport compares a candidate judged better / mixed with the baseline by lint (lint.state through the compile job, lint.moved_away)
     and reports it as risky with the items; such a candidate is neither combined further nor applied. The rules themselves are tested on fixtures (public fixture tests)."""
@@ -670,7 +712,7 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, k1_locks, h5_patch_names, l1_guard_relations,
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, k1_locks, h5_patch_names, l1_guard_relations,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):

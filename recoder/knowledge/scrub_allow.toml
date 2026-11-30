@@ -27,6 +27,10 @@ words = ["_Unwind_Resume", "__aeabi_unwind_cpp_pr0", "__chk_fail", "__fortify_fa
 patterns = ["_ZSt\\d+__throw_\\w+"]
 
 [[allow]]
+reason = "integer division helpers of libgcc / the ARM run-time ABI and the mangled names of the C++ allocation operators (public ABI names) - lint lists them with their number of argument words"
+words = ["__divsi3", "__udivsi3", "__modsi3", "__umodsi3", "__aeabi_idiv", "__aeabi_uidiv", "__aeabi_idivmod", "__aeabi_uidivmod", "_Znwj", "_Znaj", "_ZdlPv", "_ZdaPv"]
+
+[[allow]]
 reason = "stack-protector and fortify entry points of the C library (documented GCC / glibc interfaces)"
 words = ["__stack_chk_fail", "__stack_chk_guard"]
 patterns = ["__\\w+_chk"]

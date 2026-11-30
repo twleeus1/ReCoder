@@ -143,8 +143,8 @@ def _files_with(files, ctx, N):
 def _metric(r, fn):
     """Evaluation result -> (match?, diff lines, CU matches) or None (error)."""
     if 'error' in r: return None
-    st = r.get('funcs', {}).get(fn); fd = r.get('fdiff', {}).get(fn)
-    ok = bool(st and core.is_ok(st[2]))
+    fd = r.get('fdiff', {}).get(fn)
+    ok = core.is_ok(search.verdict_in(r, fn)[1])            # (fn is a symbol of the functions table: its clone number may be older than this compile)
     return ok, (fd[2] if fd else (0 if ok else 10 ** 6)), r['match']
 
 def _better(m, best):

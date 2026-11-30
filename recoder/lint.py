@@ -26,6 +26,10 @@ body are found on the other side, the body is expanded (an inlining difference) 
 A value of the original (linked file) that may be an integer or an address is decided by looking at the rebuilt side (certain through relocations).
 Where two such values are added (an anchor plus an offset that happens to lie in the address range of the code) the one in whose section the sum lies is the address.
 A block whose predecessors are unknown (a landing pad of the unwinder) takes over r4-r11 only where the register holds one value in the whole function.
+What is placed after a call that does not return (`bl __stack_chk_fail` behind the epilogue, a throw) is not reached from it: the state of such a tail does not flow on.
+A section anchor names an object only where it is used with its offset (`.bss+0` put away in a stack slot and read back as base of `[rX, #4]` is the object at +4,
+not the first object of the section - and an anchor behind the end of the data of a linked executable is no integer constant); the slots below every stack position
+whose address the function takes are the compiler's own and keep their value across calls.
 
 Usage: python -m recoder.lint <original ELF> <rebuilt .o|linked file> [function...] [-a (matching functions too)] [-v] [-d (print fact sets)]      module: lint_obj(), findings()"""
 import os, re, sys, struct, collections
@@ -34,11 +38,14 @@ from .fcmp import u16, u32, sx, M32, norm
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from capstone import arm_const as AC
 
-VERSION = 4            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
+VERSION = 5            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
                        # 3: path facts (call always followed by, call condition); stack arguments are the contiguous slots the function does not read back;
                        #    Thumb-2 word switch tables (adr + ldr.w pc) and the length of tbb / tbh tables
                        # 4: lr as a value register in compares / index operands; a block with unknown predecessors inherits a register only when
                        #    nothing else is ever put into it; anchor + offset of a linked executable when the offset falls into the image
+                       # 5: no flow from a call that does not return into the block placed after it; the compiler's own stack slots survive calls in a
+                       #    function that hands out the address of a local; an anchor that is only put away, or is the base of a memory operand, does
+                       #    not name the object in front of it; no arguments beyond the prototype of a C library function
 CAP = 6                      # size limit of a value set (beyond it: 'unknown')
 FILL = 12                    # a block that stores the same small constant to this many bytes or more is an inlined memset / aggregate initialisation (a pseudo call for the path facts)
 FILLNAME = '(fill)'
@@ -303,6 +310,8 @@ class Fn:
         self.cst = []                                       # stores of a small constant in the final pass (offset, value, bytes, condition) - a block that stores the same constant FILL bytes or more is an inlined memset / aggregate initialisation
         self.gotv = V(('got', 0)) if obj.rel else (V(('A', obj.got)) if obj.got is not None else None)
         self.escaped = any(I.k in ('add', 'mov') and len(I.ops) >= 2 and I.ops[0][1] not in (13, 7, 11) and any(op[:2] == ('r', 13) for op in I.ops[1:]) for I in self.ins)
+        self.slow = None                                    # lowest stack position (offset from the stack pointer at entry) whose address the function takes; None: not known
+        self._taken = None                                  # collecting pass: the positions seen
 
     # ---- names and targets
     def canon(self, names):
@@ -492,12 +501,12 @@ class Fn:
                     for t in f[1]:
                         if t in at: lead.add(at[t])
         L = sorted(lead); bidx = {s: i for i, s in enumerate(L)}; ends = L[1:] + [N]
-        succ = [[] for _ in L]
+        succ = [[] for _ in L]; nr = NORETURN | _NORET.get(id(self.L), frozenset())
         for i, s in enumerate(L):
             I = ins[ends[i] - 1]; f = I.flow; e = ends[i]
             ft = e < N and ins[e].o == I.o + I.n
             if f is None:
-                if ft: succ[i].append(bidx[e])
+                if ft and not self._noret(I, nr): succ[i].append(bidx[e])
             else:
                 if f[0] == 'br':
                     if f[1] is not None: succ[i].append(bidx[at[f[1]]])
@@ -515,9 +524,8 @@ class Fn:
         IN = [None] * len(L); OUT = [None] * len(L); IN[0] = ent
         def unknown(i):
             s = St([opq(('b', i, r)) for r in range(15)]); s.r[13] = V(('sp', None)); return s
-        for i in range(1, len(L)):
-            if not pred[i]: IN[i] = unknown(i)
         nb = len(L); TK = [None] * nb
+        orphans = [i for i in range(1, nb) if not pred[i]]
         def edge(p, i):
             """State passed from block p to i: when p ends in 'conditional-execution run + conditional branch' the taken path (TK) differs from the fall-through (OUT)."""
             if TK[p] is None: return OUT[p]
@@ -545,9 +553,12 @@ class Fn:
                     OUT[i] = cur; TK[i] = tk
                     for j in succ[i]:
                         if j not in inw: work.append(j); inw.add(j)
-        fix(collections.deque(range(nb)))
-        orphans = [i for i in range(1, nb) if not pred[i]]
-        if orphans:                                     # block with unknown predecessors (landing pad, table branch): it inherits r4-r11 whose value is constant across the function (GOT base, anchors)
+        def solve():
+            for i in range(nb): IN[i] = OUT[i] = TK[i] = None
+            IN[0] = ent
+            for i in orphans: IN[i] = unknown(i)
+            fix(collections.deque(range(nb)))
+            if not orphans: return                      # block with unknown predecessors (landing pad, table branch): it inherits r4-r11 whose value is constant across the function (GOT base, anchors)
             reach = [IN[i] for i in range(1, nb) if IN[i] is not None and OUT[i] is not None and pred[i]]
             keep = {}
             for r in range(4, 12):                      # exactly one known value (the rest unknown) and it holds in at least half of the blocks
@@ -571,10 +582,40 @@ class Fn:
                     for r, v in keep.items(): IN[i].r[r] = v
                     if ksp is not None and kslot: IN[i].r[13] = ksp; IN[i].s = dict(kslot)
                 fix(collections.deque(range(nb)))
+        self.slow = None; solve()
+        if self.escaped:
+            # A function that hands out the address of a local: a callee may write to that local, so stack slots are not trusted across
+            # a call. The compiler's own slots (spilled registers, outgoing arguments) lie below every local, and nothing but the
+            # function itself writes them: once the lowest position whose address is taken is known (from a first solution that trusts
+            # no slot), the slots below it are kept across calls and the function is solved again - until that position stays.
+            # A block whose stack pointer is not known (a landing pad takes the addresses of locals for their destructors) is read with
+            # the stack pointer of the body, the one most blocks have; an address taken at an unknown position leaves no slot trusted.
+            for _ in range(4):
+                sps = collections.Counter(self.spk(IN[i]) for i in range(nb) if IN[i] is not None); sps.pop(None, None)
+                body = V(('sp', sps.most_common(1)[0][0])) if sps else None
+                self._taken = set(); keep = (dict(self._tk), set(self.spread))
+                for i in range(nb):
+                    if IN[i] is None: continue
+                    st = IN[i].copy()
+                    if body is not None and self.spk(st) is None: st.r[13] = body
+                    self.block(L[i], ends[i], st, None)
+                self._tk, self.spread = keep
+                lo = None if (None in self._taken or not self._taken) else min(self._taken); self._taken = None
+                if lo is None:
+                    if self.slow is not None: self.slow = None; solve()
+                    break
+                if self.slow is not None and lo >= self.slow: break
+                self.slow = lo; solve()
+            else: self.slow = None; solve()             # still moving: trust no slot
         for i in range(len(L)):
             self.block(L[i], ends[i], (IN[i] or unknown(i)).copy(), F)
         self._paths(F, L, ends, succ, pred, at)
         return F
+
+    def _noret(self, I, nr):
+        """Is I an unconditional direct call of a function that does not return (what follows it in the layout is then not reached from it:
+        the state of an error tail - `bl __stack_chk_fail` behind the epilogue, a throw - must not flow into the block placed after it)."""
+        return I.k == 'bl' and not I.cc and bool(I.ops) and I.ops[0][0] != 'r' and cbase(self.callee(I)[0]) in nr
 
     def _fixed(self, r, v, L, ends, OUT, TK):
         """Does register r hold v wherever the function sets it: every block that writes r (restoring it from the stack at the end of
@@ -765,16 +806,43 @@ class Fn:
     def wr(self, st, I, n, v):
         if n == 15 or n < 0: return
         if v is None: v = V(('sp', None)) if n == 13 else opq((I.o, n))
+        elif self._taken is not None and n not in (13, 7, 11):         # the address of a stack position in a register (not the frame pointer)
+            for a in v:
+                if a[0] == 'sp': self._taken.add(a[1])
         st.r[n] = v
         if n < 4: st.f = (st.f | (1 << n)) if known(v) else (st.f & ~(1 << n))
     def use(self, st, n, F):
         if n in (13, 15) or n < 0: return
         self.consume(st.r[n], F)
         if n < 4: st.f &= ~(1 << n)
+    def anchored(self, a):
+        """Is the atom an address of writable data that may be a mere anchor: a section + offset of a relocatable file, or an address
+        in the data of a linked file (where a section anchor and the address of the first object behind it are the same number).
+        An anchor may also lie behind the end of its section (the compiler places it so that offsets in both directions reach the
+        objects): in a linked executable a constant up to ANCHOR_REACH behind the end of a data section is such an address."""
+        k = a[0]
+        if k == 'a':
+            name, sh, value, size, typ, bind = self.o.syms[a[1]]
+            return isinstance(sh, int) and (typ == 'STT_SECTION' or not name or name.startswith('.L')) and self.o.kind(sh) in ('data', 'bss')
+        if self.rel or k not in ('A', 'c'): return False
+        if k == 'A' or self.ambv(a[1]): return self.o.kind(None, a[1]) in ('data', 'bss')
+        return self.exe and _behind_data(self.o, a[1])
+    def spill(self, st, n, F):
+        """A register stored to the stack. Like any use - except for the address of writable data that is only put away (a section
+        anchor kept in a slot): which object it stands for shows where it is used, with the offset added there. The name of the object
+        that happens to lie at the anchor is a fact only when the other side refers to that object too ('weak')."""
+        if n in (13, 15) or n < 0: return
+        if F is not None:
+            for a in st.r[n]:
+                d = self.desc(a)
+                if d is not None: F.val.add(('weak', d) if self.anchored(a) else d)
+        if n < 4: st.f &= ~(1 << n)
     def generic(self, I, st, F):
-        for op in I.ops:
-            if op[0] == 'm': self.maddr(I, st, op, F, store=I.k in ('st', 'vst', 'stm'))
-        for n in I.rr: self.use(st, n, F)
+        mem = set()                                         # the base of a memory operand is an address: maddr names what is accessed (base + displacement) - the
+        for op in I.ops:                                    # base alone is no value of its own (an anchor is not the object in front of it, a pointer + offset no integer)
+            if op[0] == 'm': self.maddr(I, st, op, F, store=I.k in ('st', 'vst', 'stm')); mem.add(op[1])
+        for n in I.rr:
+            if n not in mem: self.use(st, n, F)
         for n in I.rw: self.wr(st, I, n, None)
     def step(self, I, st, F):
         if F is not None and I.sf: self.fk[I.o] = self._flagkey(I, st)
@@ -867,8 +935,8 @@ class Fn:
         if F is not None:
             F.call[name] += 1
             if handle is not None: F.cref[name] = handle
-            cb = cbase(name); sg = []
-            for i in range(4):
+            cb = cbase(name); sg = []; nw = ARGWORDS.get(cb, 12)
+            for i in range(min(4, nw)):
                 if st.f >> i & 1:
                     for d in self.kdescs(st.r[i], True):
                         F.arg.add((cb, i, d))
@@ -876,7 +944,7 @@ class Fn:
                     self.consume(st.r[i], F)
             sp = self.spk(st)
             if sp is not None:                                  # stack arguments: the slots from sp upward that were written since the previous call, up to the first
-                for k in range(0, 32, 4):                       # one that was not written or that the function reads back (a spilled constant next to the arguments)
+                for k in range(0, 4 * max(0, nw - 4), 4):       # one that was not written or that the function reads back (a spilled constant next to the arguments)
                     if (sp + k) not in st.sf or (sp + k) in self.spread: break
                     v = st.s.get(sp + k)
                     if v is None or not known(v): continue
@@ -886,8 +954,9 @@ class Fn:
             self.sites.append((I.o, cb, tuple(sorted(set(sg), key=repr)), _CCN.get(I.ccv) if I.cc else None))
         for r in (0, 1, 2, 3, 12, 14): st.r[r] = opq((I.o, r))
         st.f = 0; st.sf = set()
-        if self.escaped and st.s:                                   # function that leaks the address of a local: stack slots cannot be trusted after a call (only slots holding the GOT base are kept)
-            g = self.gotv; st.s = {k: v for k, v in st.s.items() if v == g}
+        if self.escaped and st.s:                                   # function that leaks the address of a local: stack slots cannot be trusted after a call (only slots holding
+            g = self.gotv; lo = self.slow                           # the GOT base and the slots below every position whose address is taken - spilled registers - are kept)
+            st.s = {k: v for k, v in st.s.items() if v == g or (lo is not None and k < lo)}
     def icall(self, I, st, F, reg):
         name = '(indirect)'
         if reg >= 0 and reg != 15:
@@ -1050,7 +1119,8 @@ class Fn:
                         for d in self.kdescs(v):
                             F.store.add((dd, I.w if I.w != 8 else 4, d))
                             if dd[0] == 'g': F.seq.append((I.o, dd[1], dd[2]))
-                self.use(st, r, F)
+                if stack: self.spill(st, r, F)
+                else: self.use(st, r, F)
             if I.wb: self.wback(I, st, m, post[1] if post is not None else None)
             return
         if k == 'push':
@@ -1106,7 +1176,7 @@ class Fn:
                     if r < 0 or r == 13 or r > 14: continue             # lr (r14) is used as a value register as well (stm sp, {r8, lr} - stack arguments)
                     if sp is not None:
                         st.s[sp + dec + 4 * i] = R[r]; st.sf.add(sp + dec + 4 * i)
-                    self.use(st, r, F)
+                    self.spill(st, r, F)
             if I.wb: self.wr(st, I, base, addc(bv, 4 * len(rs)) if (bv and I.id not in (_ID['STMDB'], _ID['STMDA'])) else (addc(bv, -4 * len(rs)) if bv else None))
             return
         if k == 'bl':
@@ -1174,6 +1244,20 @@ NORETURN = frozenset(('abort', 'exit', '_exit', '_Exit', 'quick_exit', '__stack_
                       '_ZSt24__throw_invalid_argumentPKc', '_ZSt20__throw_domain_errorPKc', '_ZSt21__throw_runtime_errorPKc', '_ZSt19__throw_range_errorPKc',
                       '_ZSt22__throw_overflow_errorPKc', '_ZSt23__throw_underflow_errorPKc', '_ZSt19__throw_ios_failurePKc', '_ZSt20__throw_system_errori',
                       '__aeabi_unwind_cpp_pr0', 'err', 'errx', 'verr', 'verrx'))
+# Number of argument words (r0-r3, then the stack) of C library / compiler runtime functions with a fixed prototype: a register beyond it
+# that happens to hold a constant at the call (loaded early for a later use) is no argument. Functions that take a variable number of
+# arguments or floating-point values are not listed (their register use depends on the call and on the float ABI).
+ARGWORDS = dict(
+    strlen=1, strdup=1, strcpy=2, strcat=2, strcmp=2, strcasecmp=2, strchr=2, strrchr=2, strstr=2, strcasestr=2, strpbrk=2, strspn=2, strcspn=2, strtok=2, strsep=2,
+    strncpy=3, strncat=3, strncmp=3, strncasecmp=3, strtok_r=3, strtol=3, strtoul=3, strtoll=3, strtoull=3, strtod=2, strtof=2, atoi=1, atol=1, atoll=1, atof=1,
+    memset=3, memcpy=3, memmove=3, memcmp=3, bcmp=3, memchr=3, bzero=2, malloc=1, calloc=2, realloc=2, free=1, strerror=1, getenv=1, perror=1, puts=1, putchar=1,
+    __strcpy_chk=3, __strcat_chk=3, __strncpy_chk=4, __strncat_chk=4, __memcpy_chk=4, __memmove_chk=4, __memset_chk=4, __fgets_chk=4,
+    fopen=2, fopen64=2, fdopen=2, fclose=1, fflush=1, feof=1, ferror=1, fileno=1, ftell=1, rewind=1, fseek=3, fread=4, fwrite=4, fgets=3, fputs=2, fputc=2, fgetc=1,
+    access=2, unlink=1, rmdir=1, chdir=1, opendir=1, readdir=1, closedir=1, usleep=1,
+    pthread_mutex_lock=1, pthread_mutex_unlock=1, pthread_mutex_destroy=1, pthread_mutex_init=2, pthread_create=4, pthread_join=2, pthread_detach=1, pthread_cancel=1,
+    sem_wait=1, sem_post=1, sem_destroy=1, sem_init=3, _Znwj=1, _Znaj=1, _ZdlPv=1, _ZdaPv=1,
+    __divsi3=2, __udivsi3=2, __modsi3=2, __umodsi3=2, __aeabi_idiv=2, __aeabi_uidiv=2, __aeabi_idivmod=2, __aeabi_uidivmod=2)
+
 _NRSCAN = {}                 # (path of the original, path of an object) -> result of noret_scan
 _NORET = {}                  # id(linked original or reference object) -> names of calls that do not return (NORETURN + what the objects show)
 
@@ -1235,6 +1319,13 @@ def _sccs(nodes, succ):
                     if w == v: break
                 out.append(comp)
     return out
+
+ANCHOR_REACH = 4096          # how far behind the end of a data section a section anchor may lie (the offset range of a load from an anchor)
+def _behind_data(O, v):
+    """Does address v lie behind the end of a writable data section of the linked file O, within the reach of a section anchor."""
+    e = getattr(O, '_lint_dend', None)
+    if e is None: e = O._lint_dend = [x['sh_addr'] + x['sh_size'] for i, x in enumerate(O.secs) if x['sh_addr'] and x['sh_size'] and O.kind(i) in ('data', 'bss')]
+    return any(q <= v < q + ANCHOR_REACH for q in e)
 
 def _immediate(v):
     """Does a constant (or its negation / complement) fit the immediate of a compare: ARM (8 bits rotated by an even amount) or Thumb-2 (8 bits shifted, repeated byte patterns)."""
@@ -1342,6 +1433,7 @@ def _alts(d):
         a = _alts(d[2]); return (a + [('c', d[1])]) if _addr_first(d[2]) else ([('c', d[1])] + a)
     if k == 'ps': return [('s', d[1]), ('rb', b'ptr')]
     if k == 'cmpamb': return [('c', d[1])]
+    if k == 'weak': return _alts(d[1])
     if k in ('c', 's', 'g', 'rb', '+'): return [d]
     out = [()]
     for x in d:
@@ -1358,6 +1450,7 @@ def _settle(mine, other):
     for d in mine:
         al = _alts(d)
         if isinstance(d, tuple) and d and d[0] == 'cmpamb' and al[0] not in uni: continue      # seen as the address used in a comparison (end pointer)
+        if isinstance(d, tuple) and d and d[0] == 'weak' and not any(x in uni for x in al): continue      # an anchor that was only put away (Fn.spill)
         out.add(next((x for x in al if x in uni), al[0]))
     return out
 
