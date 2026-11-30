@@ -162,7 +162,8 @@ def attach(rep, a, ret=None):
                                                 control=ret.get('control'))
         if ret.get('expect') == 'fixed': rep.lim('toolchain', 'only the compiler\'s own __builtin_expect setting (shown as 1 / 99) was tried: %s' % ret.get('expect_why'))
         if ret.get('natural') is not None: rep.ev('diag', 'natural-form candidates are scored the same way without diagnostic markers (default options) - a match can go straight to apply / apply-patch')
-        rep.lim('approx', 'the probability N is one per CU: combinations of different probabilities per branch are not seen (the combination search pairs two branches at the same N). __builtin_expect distributes over && and ||, so operand branches are tried separately')
+        rep.lim('approx', 'the hit rate N is one per compile: in a two-branch combination each branch is true N %% or 100 - N %% of the time (its direction is chosen per branch, N runs over the whole sweep) - two branches at different distances from 50 %% are not seen, nor three branches together. The combinations are compiled in the order the single-branch results suggest, up to a limit%s. __builtin_expect distributes over && and ||, so operand branches are tried separately' % (
+            (' (%d of %d settings compiled%s)' % (ret['pairs']['tried'], ret['pairs']['of'], ', stopped at a match' if ret['pairs']['stop'] == 'match' else '')) if ret.get('pairs') else ''))
         rep.lim('coverage', 'branches whose condition spans several lines or sits in a macro, the ternary operator and switch are not diagnosed. Diagnostic markers exist only in the copy and are rejected by the apply path')
         if t: target_feats(rep, t)
     elif cmd == 'crossport':

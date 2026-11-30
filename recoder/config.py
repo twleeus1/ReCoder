@@ -133,6 +133,7 @@ class Config:
         self.rules = tuple((r['id'], r['text']) for r in raw.get('rule', [])) or DEFAULT_RULES
         dg = raw.get('diag', {}); self.diag_markers = tuple(dg.get('markers', DEFAULT_DIAG))
         pb = raw.get('probe', {}); self.probe_probs = tuple(pb.get('probs', DEFAULT_PROBS)); self.probe_max_branch = pb.get('max_branch', 40)
+        self.probe_max_combo = pb.get('max_combo', 240)       # compiles of the two-branch stage of probe (it stops at a match; `--combos N` overrides)
         pv = _merge(DEFAULT_PROV, S(raw.get('provenance', {}))); pv['docs'] = [ab(x) for x in pv['docs']]; self.prov = pv
         ts = S(raw.get('tests', {}))
         self.tests_dir = ab(ts['dir']) if ts.get('dir') else None

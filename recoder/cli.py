@@ -475,7 +475,7 @@ def p_probe(a):
     res = {}
     if not a.dump_only:
         res = probe.run(a.target, a.func, J=a.j, probs=[int(x) for x in a.probs.split(',')] if a.probs else None, depth=a.depth, natural=not a.no_natural,
-                        only=[int(x) for x in a.branch.split(',')] if a.branch else None, top=a.top)
+                        only=[int(x) for x in a.branch.split(',')] if a.branch else None, top=a.top, combos=a.combos)
     if a.dump or a.dump_only: res['dump'] = probe.dump(a.target, a.func, keep=a.keep)
     return res
 
@@ -625,6 +625,7 @@ def build_parser():
     x.add_argument('--refresh', action='store_true', help='recompute from the status copy, the sources and the records'); x.add_argument('-v', action='store_true'); x.add_argument('--limit', type=int, default=40)
     x = sp.add_parser('probe', help='branch-probability diagnosis: sweep __builtin_expect + --param probabilities in copies and try natural forms'); x.add_argument('target'); x.add_argument('func')
     x.add_argument('-j', type=int, default=12); x.add_argument('--probs', help='probabilities (comma separated, default 55,65,75,85,90,95,99)'); x.add_argument('--depth', type=int, default=2, help='2 = up to combinations of two branches (default)')
+    x.add_argument('--combos', type=int, help='compiles of the two-branch stage (default: as many as the single-branch stage, at least 64, at most [probe] max_combo = 240)')
     x.add_argument('--branch', help='only these branch numbers (comma separated)'); x.add_argument('--top', type=int, default=8); x.add_argument('--no-natural', action='store_true', help='skip the natural-form candidates')
     x.add_argument('--dump', action='store_true', help='also summarise the fnsplit / ipa-inline / IRA / profile_estimate dumps'); x.add_argument('--dump-only', action='store_true', help='dump summary only')
     x.add_argument('--keep', action='store_true', help='keep the dump work directory')

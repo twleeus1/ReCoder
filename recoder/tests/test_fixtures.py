@@ -15,7 +15,7 @@ from .. import fcmp, lint, srctext, guards, scrub
 from .. import patterns as PT
 from . import demo
 
-TITLE = 'public fixture tests (comparer grades · lint findings · lint path facts · lint value tracking · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene)'
+TITLE = 'public fixture tests (comparer grades · lint findings · lint path facts · lint value tracking · lint 64-bit compares · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene)'
 ELF = demo.fix('demo.elf')
 
 def _grades(o):
@@ -254,8 +254,44 @@ def f13_candidate_moves_away():
         for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
         if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
 
+WIDE = os.path.join(os.path.dirname(demo.FIX), 'wide')
+
+def f15_double_word_compares():
+    """lint and 64-bit compares (fixtures/wide, built from wide.c in ARM and in Thumb-2 code): a function that gives up while LESS than a
+    limit has passed against one that gives up once the limit has passed - the same calls, strings and constants, only the branch after
+    the double-word compare (`cmp ; cmpeq`, `cmp ; it eq ; cmpeq`, `cmp ; sbcs`) goes the other way. That is found as grade B `call
+    condition reversed`, unsigned and signed; with a small limit it stays grade C like any small constant. The same comparison laid out
+    the other way round (opposite condition to the opposite block) is no finding, a 32-bit compare against a 64-bit one is another
+    comparison (C), not a reversed one, and ARM against Thumb-2 code of the same source (`cmp #99` + ls against `cmp #100` + lo, the
+    constant on the other side) agrees on every condition."""
+    U = lambda rel, K: (rel + lint.WIDE, K)
+    for o, w in (('wide_orig.o', 'wide_wip.o'), ('wide_t2_orig.o', 'wide_t2_wip.o')):
+        rows = {x['name']: x for x in lint.lint_obj(WIDE + '/' + o, WIDE + '/' + w, all_funcs=True)}
+        assert {n: r['grade'] for n, r in rows.items()} == dict(wait_unsigned='diff', wait_signed='diff', wait_layout='diff', wait_narrow='diff', wait_small='diff'), {n: r['grade'] for n, r in rows.items()}
+        for name, lt, ge in (('wait_unsigned', U('u<', 1000), U('u>=', 1000)), ('wait_signed', U('<', 100000), U('>=', 100000))):
+            d = rows[name]['diff']; assert set(d) == {'flip'} and rows[name]['top'] == 'B', (o, name, d)
+            assert d['flip'] == ([('note', None, lt), ('ready', None, ge)], [('note', None, ge), ('ready', None, lt)]), (o, name, d['flip'])     # the note when LESS has passed / the next poll otherwise - and the other way round
+        t = '\n'.join(lint.fmt_row(rows['wait_unsigned'])); assert 'B call condition reversed original only: note when (64-bit) u< 1000, ready when (64-bit) u>= 1000 | rebuilt only: note when (64-bit) u>= 1000' in t, t
+        assert ('flip', 'o', 'note when (64-bit) < 0x186a0') in lint.keyset(rows['wait_signed']['diff']) and len(lint.keyset(rows['wait_signed']['diff'])) == 4
+        assert rows['wait_layout']['diff'] == {} and rows['wait_layout']['top'] is None, rows['wait_layout']['diff']
+        d = rows['wait_small']['diff']; assert set(d) == {'path'} and d['path'][0] == [('note', None, U('u<', 100)), ('ready', None, U('u>=', 100))] and rows['wait_small']['top'] == 'C', d
+        d = rows['wait_narrow']['diff']; assert 'flip' not in d and d['path'] == ([('note', None, ('u>=', 1000)), ('ready', None, ('u<', 1000))], [('note', None, U('u>=', 1000)), ('ready', None, U('u<', 1000))]), d
+    for a, b in (('wide_orig.o', 'wide_t2_orig.o'), ('wide_wip.o', 'wide_t2_wip.o'), ('wide_t2_orig.o', 'wide_orig.o')):     # the same source in the other instruction set: no condition differs
+        for r in lint.lint_obj(WIDE + '/' + a, WIDE + '/' + b, all_funcs=True): assert not ({'flip', 'path', 'pathv', 'follow'} & set(r['diff'])), (a, b, r['name'], r['diff'])
+    for f in ('wide_orig.o', 'wide_wip.o', 'wide_t2_orig.o', 'wide_t2_wip.o'): assert all(not r['diff'] for r in lint.lint_obj(WIDE + '/' + f, WIDE + '/' + f, all_funcs=True)), f
+    O = fcmp.load(WIDE + '/wide_t2_orig.o'); A = fcmp.load(WIDE + '/wide_orig.o')
+    def keys(X, n):
+        F = lint.Fn(X, [i for m, i in X.func_syms() if m == n][0], X); F.run(); return sorted((k, P.mn) for k, P in F.wide.values()), sorted(v for o_, v in F.fk.items() if o_ in F.wide)
+    assert keys(O, 'wait_unsigned') == ([('cmp64', 'cmp')], [('cmp64', 999, True)]) and keys(A, 'wait_unsigned') == ([('cmp64', 'cmp')], [('cmp64', 999, False)])     # Thumb-2 has the constant on the left (both words in registers)
+    assert keys(O, 'wait_signed') == ([('cmp64s', 'cmp')], [('cmp64s', 99999, True)]) and keys(O, 'wait_small') == ([('cmp64', 'cmp')], [('cmp64', 100, False)]) and keys(A, 'wait_small')[1] == [('cmp64', 99, False)]
+    assert keys(O, 'wait_narrow') == ([], []) and keys(fcmp.load(WIDE + '/wide_t2_wip.o'), 'wait_narrow')[1] == [('cmp64', 999, True)]
+    for f in sorted(os.listdir(WIDE)):                                                                          # hygiene as for the other fixtures
+        b = open(WIDE + '/' + f, 'rb').read(); t = scrub.binary_text(b, WIDE + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
 TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
-         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors]
+         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.have_fixtures():

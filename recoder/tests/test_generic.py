@@ -229,6 +229,75 @@ def g8_probe_expect_modes():
         assert all(x for m_, x in calls if m_) and 'probabilities %s' % ','.join(map(str, C.probe_probs)) in txt.split('\n')[0] and 'own' not in txt.split('\n')[0] and '! ' not in txt, txt.split('\n')[0]
     finally: probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe.predicted = keep; probe.POOL.pop((t, 'x'), None)
 
+def g9_probe_two_branches():
+    """probe, two branches together. The fake function matches only when its first branch is true a little more than half of the time and
+    its loop condition a little less - the product of the two (a block is moved when the path through both is likely enough) decides,
+    as it does in a scheduler threshold. Neither branch gets there alone, and the branch that helps most alone is another one, so a
+    search that layers a second branch onto the best single setting (its direction, its N) never compiles the setting. The pair stage
+    gives each branch its own direction at every hit rate of the sweep, ranks the settings by the single-branch results, stops at the
+    match, sweeps finely for the window and gives hints per branch; the number of compiles is limited."""
+    import sqlite3
+    t = next(iter(core.TARGETS)); fn = 'f'; ctx = _ctx(); text = '\n'.join(SAMPLE); calls = []
+    con = sqlite3.connect(':memory:'); con.execute('create table functions(target, cu, func, base, state)'); con.execute('insert into functions values(?,?,?,?,?)', (t, 'x', fn, fn, 'diff'))
+    class TC:
+        caps = dict(expect_prob=True, dumps={})
+        def expect_mode(self, T=None, cu=None): return ('param', None)
+        def expect_own(self, T, cu): return None
+    def fake(job):
+        tt, cu, mods, fns, extra, base = job[:6]
+        m = re.search(r'builtin-expect-probability=(\d+)', extra); N = int(m.group(1)) if m else None
+        pr = {cond: (N if way == '1' else 100 - N) for cond, way in re.findall(r'__builtin_expect\(!!\((.*?)\), (\d)\)', mods.get('x.c.src', ''))}
+        calls.append((tuple(sorted(pr.items())), N)); d = 20
+        if pr.get('a == -1', 97) < 50: d = 30                                   # alone, either of the two only makes it worse on the wrong side of 50 %
+        if pr.get('r < a', 3) > 50: d = 28
+        if pr.get('a > 3', 50) >= 90: d = min(d, 12)                            # the best single branch: closer, no match
+        if pr.get('q("x(") == 0', 50) < 10: d = 25
+        if 'a == -1' in pr and 'r < a' in pr and pr['a == -1'] > 50 > pr['r < a'] and pr['a == -1'] * (100 - pr['r < a']) < 4000: d = 0
+        return 'h', dict(match=5 + (d == 0), total=9, numgap=0, line=0, linebad=[], rows={}, funcs={fn: (64, 64, 'MATCH' if d == 0 else 'DIFF')}, fdiff={fn: (64, 64, d)})
+    keep = (probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe.predicted)
+    def go(**kw):
+        L = []; calls.clear(); probe.POOL[(t, 'x')] = [('call', 71.0), ('call', 29.0), ('early return', 39.0), ('loop exit', 97.0), ('loop exit', 3.0), ('pointer', 40.0), ('pointer', 60.0)]
+        return probe.run(t, fn, J=1, natural=False, save=False, out=L.append, **kw), '\n'.join(L)
+    try:
+        probe.db = lambda: con; search.resolve = lambda _t, f: f; core.base_dir = lambda _t: '/nonexistent/base'; search.read_src = lambda _t, d=None: {'x.c.src': text}; search.make_ctx = lambda _t, f, files: ctx
+        core.tc = lambda _t: TC(); search.evaluate = fake; search.pool = lambda jobs, J: [fake(j) for j in jobs]
+        probe.predicted = lambda *a: {4: [dict(bb=2, comb=97.0, heur=[('loop exit', 97.0)])], 9: [dict(bb=7, comb=3.0, heur=[('loop exit', 3.0)])]}
+        brs = probe.branches(ctx.L, ctx.ob); k = {b['cond']: b['k'] for b in brs}; ka, kf, kw_, kp, kq = k['a == -1'], k['r < a'], k['a > 3 && p != NULL'], k['p != NULL'], k['q("x(") == 0']
+        r, txt = go()
+        assert r['best']['k'] == k['a > 3'] and not r['best']['ok'] and r['best']['diff'] == 12, r['best']                 # alone: another branch, and no match
+        c = r['combo']; assert c and c['ok'] and c['diff'] == 0 and r['verdict'] == 'probability-cause', (c, r['verdict'])
+        assert [(x['k'], x['dir']) for x in c['sets']] == [(ka, 1), (kf, 0)] and c['window'] == list(range(51, 64)) and c['N'] in c['window'], c    # 63 * 63 < 4000 <= 64 * 64
+        assert c['sets'][0]['ps'] == list(range(51, 64)) and c['sets'][1]['ps'] == list(range(37, 50)) and c['sets'][0]['p'] + c['sets'][1]['p'] == 100, c['sets']
+        assert c['cells']['64'] == dict(ok=False, diff=20, cu=5) and c['cells']['99']['diff'] == 20 and c['cells']['55']['ok'], c['cells']
+        P = r['pairs']; assert P['stop'] == 'match' and P['tried'] < P['limit'] <= C.probe_max_combo and P['tried'] < P['of'] and P['tier'] == 0, P
+        assert c['sets'][0]['hints']['window'] == [50, 64] and c['sets'][1]['hints']['window'] == [36, 50], (c['sets'][0]['hints'], c['sets'][1]['hints'])   # a marker keeps its side of 50 %
+        assert any(h['how'] == 'replace loop exit 97% -> pointer 60%' for h in c['sets'][0]['hints']['found']) and any(h['how'] == 'replace loop exit 3% -> pointer 40%' for h in c['sets'][1]['hints']['found'])
+        assert 'two-branch combination: #%d L4 `a == -1` true 51~63%% + #%d L9 `r < a` true 37~49%% -> match, diff 0' % (ka, kf) in txt and 'markers #%d=1, #%d=0 at hit rate N=51~63' % (ka, kf) in txt, txt
+        assert 'stopped at a match' in txt and 'hints for #%d of the combination (both branches at once) (window 50-64%%' % ka in txt and 'at true-probability 51~63% + ' in txt, txt
+        both = [x for x in calls if len(x[0]) == 2]; assert both and all(len(x[0]) <= 2 for x in calls) and len(both) == P['tried'] + len(c['cells']) - sum(1 for x in both[:P['tried']] if dict(x[0]).keys() == {'a == -1', 'r < a'} and dict(x[0])['a == -1'] > 50 > dict(x[0])['r < a'])
+        r, txt = go(combos=0); assert r['combo'] is None and r['pairs'] == dict(tried=0, of=r['pairs']['of'], limit=0, stop='limit', tier=None) and r['verdict'] == 'probability-partial' and 'limit 0' in txt, (r['pairs'], r['verdict'])
+        r, txt = go(depth=1); assert r['combo'] is None and r['pairs'] is None and 'two-branch' not in txt
+        r, txt = go(refine=False); assert r['combo']['ok'] and r['combo']['window'] == [55], r['combo']['window']              # without the fine sweep: the swept hit rates only
+        # the plan itself: every setting once, overlapping ranges left out, the settings whose halves are harmless alone first, a branch that never moves anything last
+        probs = list(C.probe_probs); m0 = (False, 20, 5); tab = {}
+        for b in brs:
+            for d in (1, 0):
+                for N in probs:
+                    mm = fake((t, 'x', {'x.c.src': '\n'.join(probe.inject(ctx.L, [(b, d)]))}, (fn,), '--param builtin-expect-probability=%d' % N, ''))[1]; tab[(b['k'], d, N)] = (False, mm['fdiff'][fn][2], 5)
+        plan = probe.pair_plan(brs, tab, probs, m0); keys = [x[1:] for x in plan]
+        assert len(set(keys)) == len(keys) and all(a[0] < b[0] for a, b, N in keys) and [x[0] for x in plan] == sorted(x[0] for x in plan)
+        pairs = {(a[0], b[0]) for a, b, N in keys}; assert (kw_, kp) not in pairs and (kw_, k['a > 3']) not in pairs and (k['a > 3'], kp) in pairs and len(keys) == len(pairs) * 4 * len(probs), sorted(pairs)
+        tier = {x[1:]: x[0] for x in plan}
+        assert tier[((ka, 1), (kf, 0), 55)] == 0 and tier[((ka, 0), (kf, 0), 55)] == 1 and tier[((ka, 0), (kf, 1), 55)] == 2 and tier[((ka, 1), (kp, 1), 55)] == 3 and tier[((ka, 0), (kp, 0), 55)] == 4, [tier[((ka, d1), (kf, d2), 55)] for d1 in (1, 0) for d2 in (1, 0)]
+        lead = [(k['a > 3'], 1, 90)]; pl = probe.pair_plan(brs, tab, probs, m0, lead)                                   # what the best single setting is layered with comes first
+        assert [x[0] for x in pl[:8]] == [-1] * 8 and pl[8][0] == 0 and all((k['a > 3'], 1) in x[1:3] and x[3] == 90 for x in pl[:8]) and sorted(x[1:] for x in pl) == sorted(keys), pl[:9]
+        tab[(ka, 1, 72)] = (False, 20, 5); pl = probe.pair_plan(brs, tab, probs, m0, [(ka, 1, 72)]); del tab[(ka, 1, 72)]  # a best setting from the fine sweep: the other half was not compiled alone at that N
+        assert len(pl) == len(plan) + 10 and all(x[0] == -1 and x[3] == 72 and (ka, 1) in x[1:3] for x in pl[:10]) and pl[10][3] != 72, pl[:11]
+        tab[(kq, 1, 99)] = None; plan2 = probe.pair_plan(brs, tab, probs, m0)                                           # a half that does not compile alone
+        assert not any(N == 99 and (kq, 1) in (a, b) for _, a, b, N in plan2) and len(plan2) == len(plan) - 2 * (len({p_ for p_ in pairs if kq in p_}))
+        assert probe._ptrue(1, 70, None) == 70 and probe._ptrue(0, 70, None) == 30 and probe._ptrue(1, None, (100, 0)) == 100 and probe._ptrue(0, None, (99, 1)) == 1
+    finally: probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe.predicted = keep; probe.POOL.pop((t, 'x'), None)
+
 # ---------------------------------------------------------------- crossport
 BEF = ['int f(int a)', '{', '@20', '\tint i, n;', '\tfor (i = 0; i < a; i++) {', '\t\tn += i;', '\t}', '@30', '\tif (n) return 1;', '\treturn 0;', '}']
 AFT = ['int f(int a)', '{', '@20', '\tint n, k;', '\tfor (k = 0; k < a; k++) {', '\t\tn += k;', '\t}', '@30', '\tif (n) return 1;', '\tif (n) return 1;', '\treturn 0;', '}']
@@ -636,7 +705,8 @@ def h5_patch_names():
 
 def l1_guard_relations():
     """lint path facts, the parts that need no binary: comparisons are normalised (`> K` is `>= K+1`, unsigned `>= 1` is `!= 0`, exchanged operands,
-    a compare without a constant keeps only its class), a register constant counts as a compare constant only when no immediate could hold it,
+    a compare without a constant keeps only its class) - double-word compares the same way over 64 bits, with the conditions their flags
+    really carry -, a register constant counts as a compare constant only when no immediate could hold it,
     call keys that may name other sites on the two sides are found, and the calls that do not return are known."""
     from .. import lint
     R = lint.guard_rel
@@ -648,6 +718,15 @@ def l1_guard_relations():
     assert R('cmp', None, False, 'EQ') == ('==', None) != R('cmp', None, False, 'NE') and R('cmp', 3, False, 'VS') is None
     assert R('tst', 4, False, 'NE') == ('&!=0', 4) and R('tst', 4, False, 'EQ') == ('&==0', 4) and R('tst', 4, False, 'MI') is None and R('teq', 7, False, 'EQ') == ('==', 7)
     assert R('switch', None, False, 'EQ') == ('switch', None) and R('f:lsls', 31, False, 'MI') == ('lsls mi', None)
+    W = lambda rel, K: (rel + lint.WIDE, K)                                                                          # double-word compares: the same normalisation over 64 bits, named apart
+    assert R('cmp64', 999, True, 'HS') == R('cmp64', 1000, False, 'LO') == R('cmp64', 999, False, 'LS') == W('u<', 1000) != R('cmp', 1000, False, 'LO')      # 999 >= x  is  x < 1000  is  x <= 999
+    assert R('cmp64', 999, True, 'LO') == R('cmp64', 999, False, 'HI') == R('cmp64', 1000, False, 'HS') == W('u>=', 1000) and R('cmp64', 53, False, 'HI') == R('cmp64', 54, False, 'HS')
+    assert R('cmp64', 1 << 32, False, 'EQ') == W('==', 1 << 32) and R('cmp64', 0, False, 'HI') == W('!=', 0) and R('cmp64', lint.M64, False, 'LS') == W('u<=', -1) and R('cmp64', (1 << 32) - 1, False, 'HI') == W('u>=', 1 << 32)
+    assert R('cmp64s', 99999, True, 'GE') == R('cmp64s', 100000, False, 'LT') == W('<', 100000) and R('cmp64s', lint.M64, False, 'GE') == W('>=', -1) and R('cmp64s', 5, False, 'LO') == W('u<', 5)
+    assert R('cmp64', 5, False, 'GE') is None and R('cmp64', 5, False, 'MI') is None and R('cmp64s', 5, False, 'EQ') is None and R('cmp64s', 5, False, 'HI') is None and R('cmp64s', 5, True, 'LS') is None   # flags the pair does not set
+    assert R('cmp64', None, False, 'LO') == R('cmp64', None, True, 'HI') == W('u<', None) != R('cmp', None, False, 'LO') and R('cmp64s', None, False, 'GE') == W('>=', None)
+    N = lint._negrel; assert N('u<' + lint.WIDE) == 'u>=' + lint.WIDE and N('>=') == '<' and N('==') == '!=' and N('&!=0') == '&==0' and N('u<=') == 'u>' and N('switch') is None and N('lsls mi') is None
+    assert lint.GRADE['flip'] == 'B' and lint.CATS.index('flip') < lint.CATS.index('path') and lint._fmt_item('flip', ('f', None, W('u<', 1 << 40))) == 'f when (64-bit) u< 0x10000000000' and lint._fmt_item('path', ('f', None, ('<', -5000))) == 'f when < 0xffffec78'
     assert all(lint._immediate(v) for v in (0, 1, 255, 0x3fc, 0xff000000, -1, -256, 0x00ab00ab, 0xcdcdcdcd, 0x1fe00)) and not any(lint._immediate(v) for v in (0x12345, 1001, 0x2e3b))
     K = lambda cb, **a: (cb, tuple(sorted(((int(k[1:]), ('c', v)) for k, v in a.items()), key=repr)))
     both = {K('log', a0=4, a5=1), K('log', a0=4, a5=2), K('put', a1=1)}
@@ -894,7 +973,7 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):

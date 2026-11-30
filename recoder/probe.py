@@ -12,7 +12,10 @@
               (macros, inlined header code), which the hit rate moves as well.
        fixed  nothing of the kind: only the two settings of the compiler itself (shown as 1 % / 99 %), no window, no hints - said so
               in the output together with what to configure.
-  3. Without a match, a second branch is layered onto the three best settings (same N).
+  3. Without a match, two branches are set together. One compile has one hit rate N for every __builtin_expect in it, so each of the two
+     is true N % or 100 - N % of the time: the direction is chosen per branch and N runs over the whole sweep (true 60 % for one and
+     40 % for the other is `1` + `0` at N = 60). The single-branch results rank the settings (pair_plan), the number of compiles is
+     limited ([probe] max_combo, --combos), the search stops at a match, and the best combination is swept finely for its window.
   4. Natural source forms that give that probability (the guard / return / comparison / switch family of patterns plus the nested
      duplicate guard and dead negated guard defined here) are scored without diagnostic markers, and the natural form that matches
      or gets as close is offered.
@@ -160,6 +163,55 @@ def _better(m, best):
     k = (not m[0], m[1], -m[2])
     return best is None or k < best
 
+def _ptrue(d, N, own):
+    """True-probability (%) of a branch marked with direction d at hit rate N (None = the compiler's own setting, own = (p for 1, p for 0))."""
+    return (N if d else 100 - N) if N is not None else own[0 if d else 1]
+
+PAIR_MIN = 64        # compiles the two-branch stage may always use (beyond it: as many as the single-branch stage took, up to [probe] max_combo)
+
+def pair_plan(brs, tab, probs, m0, lead=()):
+    """The two-branch settings worth compiling, most promising first -> [(tier, (k1, d1), (k2, d2), N)].
+    A setting is two branches, a direction for each (its condition is then true N % or 100 - N % of the time) and the hit rate N of the
+    compile: 4 x len(probs) settings per pair of branches. The single-branch results tab[(k, d, N)] = (match, diff, CU matches) | None
+    rank them:
+      tier  -1     one half is a setting of lead = [(k, d, N)] (the best setting of the single branches that helped most): any other branch
+                   layered onto it at its N
+            0      both branches move the function when set alone (somewhere in the sweep) and neither half makes it worse than the baseline
+            1, 2   one / both halves alone make it worse
+            3 ...  a branch that changes nothing alone at any probability (3 for each such branch, plus the worse halves)
+      then the sum of the diff lines of the two halves alone, then the distance of the two branches in source lines.
+    Left out: a setting one half of which does not compile alone, and a pair whose ranges overlap (a whole condition and one of its operands)."""
+    base = (m0[0], m0[1]); by = {b['k']: b for b in brs}
+    live = {b['k']: any(tab.get((b['k'], d, N)) is not None and tab[(b['k'], d, N)][:2] != base for d in (1, 0) for N in probs) for b in brs}
+    apart = lambda b1, b2: not (b1['i'] == b2['i'] and not (b2['a'] >= b1['b'] or b2['b'] <= b1['a']))
+    out = {}
+    def add(key, tier, b1, d1, b2, d2, N):
+        if b1['k'] > b2['k']: b1, d1, b2, d2 = b2, d2, b1, d1
+        s_ = ((b1['k'], d1), (b2['k'], d2), N)
+        if s_ not in out: out[s_] = (key, (tier,) + s_)
+    for k, d, N in lead:                                   # (its N may come from the fine sweep: the other half was not compiled alone at it)
+        m1 = tab.get((k, d, N))
+        if k not in by or m1 is None: continue
+        for b2 in brs:
+            if b2['k'] == k or not apart(by[k], b2): continue
+            for d2 in (1, 0):
+                m2 = tab.get((b2['k'], d2, N), base if N not in probs else None)
+                if m2 is not None: add((-1, m1[1] + m2[1], abs(by[k]['i'] - b2['i']), k, b2['k'], d == d2, 0), -1, by[k], d, b2, d2, N)
+    for x, b1 in enumerate(brs):
+        for b2 in brs[x + 1:]:
+            if not apart(b1, b2): continue
+            dead = (not live[b1['k']]) + (not live[b2['k']])
+            for n, N in enumerate(probs):
+                for d1 in (1, 0):
+                    m1 = tab.get((b1['k'], d1, N))
+                    if m1 is None: continue
+                    for d2 in (1, 0):
+                        m2 = tab.get((b2['k'], d2, N))
+                        if m2 is None: continue
+                        worse = (not m1[0] and m1[1] > m0[1]) + (not m2[0] and m2[1] > m0[1])
+                        add((3 * dead + worse, m1[1] + m2[1], abs(b1['i'] - b2['i']), b1['k'], b2['k'], d1 == d2, n), 3 * dead + worse, b1, d1, b2, d2, N)
+    return [s_ for _, s_ in sorted(out.values(), key=lambda x: x[0])]
+
 def _prange(ps):
     """List of true-probabilities (%) -> short notation."""
     ps = sorted(set(ps))
@@ -167,7 +219,7 @@ def _prange(ps):
     if len(ps) == 1: return '%d%%' % ps[0]
     return '%d~%d%%' % (ps[0], ps[-1]) if len(ps) > 2 else '%d%%, %d%%' % tuple(ps)
 
-def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=print, save=True, refine=True):
+def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=print, save=True, refine=True, combos=None):
     """-> dict(target, func, cu, base (diff/CU), branches[...], best, combo, natural[...], verdict). The diagnosis happens in copies only."""
     con = db(); con.executescript(SCHEMA)
     fn = search.resolve(t, fn)
@@ -246,7 +298,7 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
             for N in fine: jobs.append((t, cu, mods, (fn,), extra(N), base)); meta.append((e, d, N))
         R = search.pool(jobs, J); res['jobs'] += len(jobs)
         for (e, d, N), (h, r) in zip(meta, R):
-            m = _metric(r, fn)
+            m = _metric(r, fn); tab[(e['k'], d, N)] = m
             if m is None: continue
             pp = N if d else 100 - N; e['cells'][str(pp)] = dict(ok=m[0], diff=m[1], cu=m[2], dir=d, N=N)
             k_ = (not m[0], m[1], -m[2]); kb = (not e['best']['ok'], e['best']['diff'], -e['best']['cu'])
@@ -267,27 +319,59 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
     if best_key:
         e = next(x for x in res['branches'] if x['k'] == best_key[0])
         res['best'] = dict(k=e['k'], line=e['line'], cond=e['cond'], kind=e['kind'], pred=e.get('pred'), **e['best'])
-    # ---- 2) layering a second branch (same N)
-    res['combo'] = None
+    # ---- 2) two branches together: direction and probability per branch (one hit rate N per compile: each is true N % or 100 - N %)
+    res['combo'] = None; res['pairs'] = None
     if depth >= 2 and res['best'] and not res['best']['ok'] and len(brs) > 1:
-        firsts = [(e['k'], e['best']['dir'], e['best']['N']) for e in rank[:3] if e['best']['diff'] < m0[1]] or [best_key]
-        jobs = []; meta = []; bk_ = brmap
-        for k1, d1, N1 in firsts:
-            for br in brs:
-                if br['k'] == k1: continue
-                for d2 in (1, 0):
-                    N_ = inject(ctx.L, [(bk_[k1], d1), (br, d2)])
-                    if N_ is None: continue
-                    jobs.append((t, cu, search.diff_files(files, _files_with(files, ctx, N_)), (fn,), extra(N1), base)); meta.append((k1, d1, br['k'], d2, N1))
-        R = search.pool(jobs, J); res['jobs'] += len(jobs); cb = None; ck = None
-        for mt, (h, r) in zip(meta, R):
-            m = _metric(r, fn)
-            if _better(m, cb): cb = (not m[0], m[1], -m[2]); ck = mt
+        lead = [(e['k'], e['best']['dir'], e['best']['N']) for e in rank[:3] if e['best']['diff'] < m0[1]]       # as before: the best settings of the single branches, any other branch layered on
+        plan = pair_plan(brs, tab, probs, m0, lead); bk_ = brmap
+        limit = combos if combos is not None else min(core.C.probe_max_combo, max(PAIR_MIN, 2 * len(brs) * len(probs)))
+        def pjobs(sets):
+            return [(t, cu, search.diff_files(files, _files_with(files, ctx, inject(ctx.L, [(bk_[a[0]], a[1]), (bk_[b[0]], b[1])]))), (fn,), extra(N), base) for a, b, N in sets]
+        done = {}; order = []; pos = 0; stop = 'all'; step = max(2 * J, 16)
+        while pos < len(plan):
+            if pos >= limit: stop = 'limit'; break
+            end = min(pos + step, limit, len(plan))
+            cut = next((q for q in range(pos + J, end) if plan[q][0] != plan[q - 1][0]), end)        # a batch ends where the next tier begins (once it keeps every worker busy)
+            part = [x[1:] for x in plan[pos:cut]]; pos += len(part)
+            R = search.pool(pjobs(part), J); res['jobs'] += len(part)
+            for st_, (h, r) in zip(part, R): done[st_] = _metric(r, fn); order.append(st_)
+            if any(done[st_] is not None and done[st_][0] for st_ in part): stop = 'match'; break
+        res['pairs'] = dict(tried=len(order), of=len(plan), limit=limit, stop=stop, tier=plan[len(order) - 1][0] if order else None)
+        cb = None; ck = None
+        for st_ in order:
+            m = done[st_]
+            if _better(m, cb): cb = (not m[0], m[1], -m[2]); ck = st_
+        out('  two-branch combinations: %d of %d settings compiled (two branches, a direction for each, one hit rate N per compile; ranked by the single-branch results%s)' % (
+            len(order), len(plan), {'match': '; stopped at a match', 'limit': '; limit %d - [probe] max_combo / --combos' % limit, 'all': ''}[stop]))
         if cb and cb < best_all:
-            k1, d1, k2, d2, N1 = ck
-            res['combo'] = dict(ok=not cb[0], diff=cb[1], cu=-cb[2], N=N1, sets=[dict(k=k1, dir=d1, line=bk_[k1]['i'], cond=bk_[k1]['cond'][:80]), dict(k=k2, dir=d2, line=bk_[k2]['i'], cond=bk_[k2]['cond'][:80])])
-            out('  two-branch combination (N=%s): #%d=%d + #%d=%d -> %s, diff %d' % ("the compiler's own setting" if N1 is None else N1, k1, d1, k2, d2, 'match' if not cb[0] else 'differs', cb[1]))
-        else: out('  %d two-branch combinations: none better than the best single branch' % len(jobs))
+            (k1, d1), (k2, d2), N1 = ck; row = {s_[2]: m for s_, m in done.items() if s_[:2] == ck[:2]}
+            kb = lambda m: None if m is None else (not m[0], m[1], -m[2])
+            def more(Ns):                                          # the same two directions at other hit rates
+                Ns = [N for N in Ns if N not in row]
+                if not Ns: return
+                R = search.pool(pjobs([((k1, d1), (k2, d2), N) for N in Ns]), J); res['jobs'] += len(Ns)
+                for N, (h, r) in zip(Ns, R): row[N] = _metric(r, fn)
+            more([N for N in probs if tab.get((k1, d1, N)) is not None and tab.get((k2, d2, N)) is not None])       # the rest of the sweep: the window of the combination
+            if refine and sweep:                                   # and finely around it, as for a single branch
+                Ns = sorted(N for N, m in row.items() if N is not None and kb(m) == min(x for x in map(kb, row.values()) if x is not None))
+                if Ns:
+                    ps = sorted(sweep); lo = max([x for x in ps if x < Ns[0]] or [50]); hi = min([x for x in ps if x > Ns[-1]] or [100])
+                    fine = [n for n in range(lo + 1, hi) if n not in ps and 50 < n < 100]; more(fine[::max(1, -(-len(fine) // 14))])
+            cb = min(x for x in map(kb, row.values()) if x is not None)
+            win = sorted((N for N, m in row.items() if kb(m) == cb), key=lambda N: (N is None, N or 0))
+            if N1 not in win: N1 = win[0]
+            sets = []
+            for k, d in ((k1, d1), (k2, d2)):
+                sets.append(dict(k=k, dir=d, p=_ptrue(d, N1, own), ps=sorted(_ptrue(d, N, own) for N in win), tried=sorted(_ptrue(d, N, own) for N, m in row.items() if m is not None),
+                                 line=bk_[k]['i'], cond=bk_[k]['cond'][:80], pred=pred.get(bk_[k]['i'])))
+            res['combo'] = dict(ok=not cb[0], diff=cb[1], cu=-cb[2], N=N1, window=win, sets=sets,
+                                cells={('own' if N is None else str(N)): (None if m is None else dict(ok=m[0], diff=m[1], cu=m[2])) for N, m in row.items()})
+            nw = [N for N in win if N is not None]
+            out('  two-branch combination: %s -> %s, diff %d' % (' + '.join('#%d L%d `%s` true %s' % (x['k'], x['line'], x['cond'][:32], _prange(x['ps'])) for x in sets), 'match' if not cb[0] else 'differs', cb[1]))
+            out('      markers %s at hit rate %s   [N:diff %s]' % (', '.join('#%d=%d' % (x['k'], x['dir']) for x in sets),
+                ' and '.join(([('N=%d' % nw[0]) if len(nw) == 1 else 'N=%d~%d' % (nw[0], nw[-1])] if nw else []) + (["the compiler's own setting"] if None in win else [])),
+                ' '.join('%s:%s' % ('own' if N is None else N, 'error' if m is None else ('M' if m[0] else m[1])) for N, m in sorted(row.items(), key=lambda x: (x[0] is None, x[0] or 0)))))
+        else: out('  two-branch combinations: none better than the best single branch')
     # ---- 3) natural-form candidates
     res['natural'] = None
     if natural:
@@ -340,25 +424,36 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
     res['verdict'] = v
     msg = {'no-branch': 'no branch to diagnose', 'probability-cause': 'branch probability is the cause (matches with diagnostic markers)', 'probability-partial': 'branch probability reduces the diff but does not give a match (another cause is involved)',
            'not-probability': 'changing branch probabilities does not help - the cause is elsewhere (expression structure, types, inlining, register allocation)'}[v.split('+')[0]]
-    if res['best'] and res['best']['diff'] < m0[1] or (res['best'] and res['best']['ok']):
+    if bst is not None and bst is res['combo']:
+        msg += ': %s, diff %d->%d' % (' + '.join('#%d L%d `%s` at true-probability %s' % (x['k'], x['line'], x['cond'][:40], _prange(x['ps'])) for x in bst['sets']), m0[1], bst['diff'])
+    elif res['best'] and res['best']['diff'] < m0[1] or (res['best'] and res['best']['ok']):
         b_ = res['best']; msg += ': #%d L%d `%s` at true-probability %s, diff %d->%d' % (b_['k'], b_['line'], b_['cond'][:40], _prange(b_['p']), m0[1], b_['diff'])
         if b_.get('pred') and len(b_['pred']) == 1: msg += ' (prediction for the current source %g%%)' % b_['pred'][0]['comb']
     out('  verdict: %s%s' % (msg, ' · a natural form matches' if nat_ok else ''))
     res['hints'] = None
+    def hint(pr, ps, allp, who='', ends=(0, 100)):
+        """Hints for one branch: its prediction pr of the current source, the true-probabilities ps that gave the best result, allp all that were
+        tried (the window ends at the nearest one that was worse, or at ends where nothing beyond was tried)."""
+        lo = max([x for x in allp if x < min(ps)] or [ends[0]]); hi = min([x for x in allp if x > max(ps)] or [ends[1]])
+        hs = hints(pr['heur'], POOL.get((t, cu), []), lo, hi)
+        if hs:
+            out('  prediction-combination hints%s (window %d-%d%%, only heuristics observed in the dumps of this CU - now %g%% = %s):' % (who, lo, hi, pr['comb'], ' + '.join('%s %g%%' % tuple(h) for h in pr['heur'])))
+            for v, how, combo in hs: out('     %5.1f%%  %s  → %s' % (v, how, ' + '.join('%s %g%%' % h for h in combo)))
+        else: out('  prediction-combination hints%s: no one-step change (remove / add / replace) of the observed heuristics lands in the window %d-%d%%' % (who, lo, hi))
+        return dict(window=[lo, hi], current=pr, found=[dict(p=v, how=how, combo=[list(x) for x in combo]) for v, how, combo in hs])
     b_ = res['best']
     if b_ and (b_['ok'] or b_['diff'] < m0[1]) and not sweep:
         out('  prediction-combination hints: not available - with the two fixed settings there is no probability window to aim at (see the note at the top)')
     elif b_ and (b_['ok'] or b_['diff'] < m0[1]) and not (b_.get('pred') and len(b_['pred']) == 1) and mode == 'patch':
         out('  prediction-combination hints: none - %s' % ('the compiler predicts several branches on that source line (%d), so the one to change cannot be told' % len(b_['pred']) if b_.get('pred') else 'no prediction of the current source was read for that branch line (--dump shows the profile dump)'))
     if b_ and b_.get('pred') and len(b_['pred']) == 1 and (b_['ok'] or b_['diff'] < m0[1]) and sweep:
-        e = next(x for x in res['branches'] if x['k'] == b_['k']); allp = sorted(int(x) for x in e['cells'])
-        lo = max([x for x in allp if x < min(b_['p'])] or [0]); hi = min([x for x in allp if x > max(b_['p'])] or [100])
-        hs = hints(b_['pred'][0]['heur'], POOL.get((t, cu), []), lo, hi)
-        res['hints'] = dict(window=[lo, hi], current=b_['pred'][0], found=[dict(p=v, how=how, combo=[list(x) for x in combo]) for v, how, combo in hs])
-        if hs:
-            out('  prediction-combination hints (window %d-%d%%, only heuristics observed in the dumps of this CU - now %g%% = %s):' % (lo, hi, b_['pred'][0]['comb'], ' + '.join('%s %g%%' % tuple(h) for h in b_['pred'][0]['heur'])))
-            for v, how, combo in hs: out('     %5.1f%%  %s  → %s' % (v, how, ' + '.join('%s %g%%' % h for h in combo)))
-        else: out('  prediction-combination hints: no one-step change (remove / add / replace) of the observed heuristics lands in the window %d-%d%%' % (lo, hi))
+        e = next(x for x in res['branches'] if x['k'] == b_['k'])
+        res['hints'] = hint(b_['pred'][0], b_['p'], sorted(int(x) for x in e['cells']))
+    if bst is not None and bst is res['combo'] and sweep:              # the combination is the best setting: each of its branches has a window of its own -
+        for x in bst['sets']:                                           # both moved with the one hit rate, so the two windows hold together (a marker keeps its side of 50 %)
+            if x.get('pred') and len(x['pred']) == 1 and x['ps']:
+                x['hints'] = hint(x['pred'][0], x['ps'], x['tried'], ' for #%d of the combination (both branches at once)' % x['k'], (50, 100) if x['dir'] else (0, 50))
+            else: x['hints'] = None; out('  prediction-combination hints for #%d of the combination: none - %s' % (x['k'], 'the compiler predicts several branches on that source line' if x.get('pred') else 'no prediction of the current source was read for that branch line (--dump shows the profile dump)'))
     if save:
         con.execute('insert into probes(target,func,at,base,result) values(?,?,?,?,?)', (t, fn, now(), os.path.basename(base), json.dumps(res, ensure_ascii=False, default=str))); con.commit()
     return res

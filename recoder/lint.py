@@ -15,9 +15,14 @@ aggregate initialisation) counts as a call of the pseudo target (fill)(value, by
   path    the comparison that decides whether a call happens: (call, relation, constant) for a conditional branch (return, tail call,
           conditionally executed call) one outcome of which leads to the call on every path while the other can leave without it;
           pathv the same without a constant (register against register: only the class of the relation), or decided by a switch table
+          A double-word compare (`cmp aH, bH ; cmpeq aL, bL` with an unsigned condition, `cmp aL, bL ; sbcs t, aH, bH` with ge / lt) is one
+          comparison of 64-bit values (relations written `u< 1000` + "64-bit"): its constant is the two words together, and which way the
+          branch goes is compared like for a single-word compare (`999 >= x` reads `x u< 1000`).
+  flip    a path fact both sides have with the relation the other way round (`x u< 1000` decides the call in the original, `x u>= 1000` in
+          the rebuild) and a constant that is no small number: the behaviour is reversed, whatever the layout
 Register numbers, block placement, instruction order, literal-pool positions and the stack frame do not enter the result (stack-relative accesses are dropped).
 Grades  A certain (strings, call targets, floats, global names, log lines)  B likely (large integer constants, call counts, constant arguments, global offsets,
-          call always followed by)
+          call always followed by, call condition reversed)
         C for reference (call conditions - comparisons that mean the same after an earlier test read differently -, small constants, field offsets,
           returns, stores, order of global stores, items only in an expanded body, addresses into the middle of a string - these also change with
           optimisation differences)
@@ -38,7 +43,7 @@ from .fcmp import u16, u32, sx, M32, norm
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from capstone import arm_const as AC
 
-VERSION = 5            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
+VERSION = 6            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
                        # 3: path facts (call always followed by, call condition); stack arguments are the contiguous slots the function does not read back;
                        #    Thumb-2 word switch tables (adr + ldr.w pc) and the length of tbb / tbh tables
                        # 4: lr as a value register in compares / index operands; a block with unknown predecessors inherits a register only when
@@ -46,6 +51,8 @@ VERSION = 5            # 2: stack arguments of stm sp,{...,lr}; per-edge state f
                        # 5: no flow from a call that does not return into the block placed after it; the compiler's own stack slots survive calls in a
                        #    function that hands out the address of a local; an anchor that is only put away, or is the base of a memory operand, does
                        #    not name the object in front of it; no arguments beyond the prototype of a C library function
+                       # 6: double-word (64-bit) compares are comparisons of the path facts (cmp + cmpeq, cmp + sbcs); a call condition both sides
+                       #    have the other way round with a constant that is no small number is grade B (flip)
 CAP = 6                      # size limit of a value set (beyond it: 'unknown')
 FILL = 12                    # a block that stores the same small constant to this many bytes or more is an inlined memset / aggregate initialisation (a pseudo call for the path facts)
 FILLNAME = '(fill)'
@@ -66,7 +73,7 @@ for _k, _n in (('mov', ('MOV', 'MOVW')), ('movt', ('MOVT',)), ('mvn', ('MVN',)),
 _W = {}
 for _n, _w in (('LDR', 4), ('LDRB', 1), ('LDRH', 2), ('LDRSB', 1), ('LDRSH', 2), ('LDRD', 8), ('STR', 4), ('STRB', 1), ('STRH', 2), ('STRD', 8)):
     for _i in _ids(_n): _W[_i] = _w
-_ID = {n: getattr(AC, 'ARM_INS_' + n, -1) for n in ('CMN', 'ORR', 'AND', 'BIC', 'EOR', 'LSL', 'LSR', 'ASR', 'BLX', 'TBH', 'LDMIB', 'LDMDB', 'LDMDA', 'STMDB', 'STMDA', 'STMIB', 'CBZ', 'TST', 'TEQ')}
+_ID = {n: getattr(AC, 'ARM_INS_' + n, -1) for n in ('CMN', 'ORR', 'AND', 'BIC', 'EOR', 'LSL', 'LSR', 'ASR', 'BLX', 'TBH', 'LDMIB', 'LDMDB', 'LDMDA', 'STMDB', 'STMDA', 'STMIB', 'CBZ', 'TST', 'TEQ', 'CMP', 'SBC')}
 _CCN = {getattr(AC, 'ARM_CC_' + n): n for n in ('EQ', 'NE', 'HS', 'LO', 'MI', 'PL', 'VS', 'VC', 'HI', 'LS', 'GE', 'LT', 'GT', 'LE')}
 _CCINV = dict(EQ='NE', NE='EQ', HS='LO', LO='HS', MI='PL', PL='MI', VS='VC', VC='VS', HI='LS', LS='HI', GE='LT', LT='GE', GT='LE', LE='GT')
 _CCSWAP = dict(EQ='EQ', NE='NE', HS='LS', LS='HS', LO='HI', HI='LO', GE='LE', LE='GE', LT='GT', GT='LT')      # condition after exchanging the two compared operands
@@ -190,6 +197,30 @@ def _flows(B, ins):
             f = ('tbl', ts)
         I.flow = f; prev = I
 
+def _wide_pairs(ins):
+    """Double-word (64-bit) compares: {offset of the second instruction: (kind, first instruction)}.
+      cmp64   `cmp aH, bH ; cmpeq aL, bL` (Thumb-2: an `it eq` in between) - the flags are those of the high words where they differ and
+              of the low words otherwise: Z and C are those of the whole comparison (eq ne hs lo hi ls), N and V are not
+      cmp64s  `cmp aL, bL ; sbcs tmp, aH, bH` - the subtraction carried through both words: N, V and C are those of the whole
+              comparison (ge lt hs lo), Z is that of the high words only
+    The second instruction follows the first directly and is no branch target of its own."""
+    out = {}; tg = set()
+    for I in ins:
+        f = I.flow
+        if f and f[0] == 'br' and f[1] is not None: tg.add(f[1])
+        elif f and f[0] == 'tbl': tg.update(f[1])
+    plain = lambda I: I.id == _ID['CMP'] and len(I.ops) == 2 and all(op[0] == 'i' or (op[0] == 'r' and 0 <= op[1] < 15 and not op[2]) for op in I.ops)
+    for n, I in enumerate(ins):
+        if n == 0 or I.o in tg: continue
+        P = ins[n - 1]
+        if I.cc and _CCN.get(I.ccv) == 'EQ' and plain(I):
+            if P.k == 'it' and n >= 2 and P.o not in tg and P.o + P.n == I.o: I2 = P; P = ins[n - 2]
+            else: I2 = I
+            if not P.cc and plain(P) and P.o + P.n == I2.o: out[I.o] = ('cmp64', P)
+        elif I.id == _ID['SBC'] and I.sf and not I.cc and len(I.ops) in (2, 3) and not P.cc and plain(P) and P.o + P.n == I.o:
+            if all(op[0] == 'i' or (op[0] == 'r' and 0 <= op[1] < 15 and not op[2]) for op in I.ops[-2:]): out[I.o] = ('cmp64s', P)
+    return out
+
 def _table(B, I, at, start=None):
     """Address table after ldr pc, [pc, rX, lsl #2] (or at offset start) -> target offsets inside the function."""
     o = start if start is not None else (I.o + 8 if not I.thumb else ((B.start + I.o + 4) & ~3) - B.start + 0)
@@ -312,6 +343,7 @@ class Fn:
         self.escaped = any(I.k in ('add', 'mov') and len(I.ops) >= 2 and I.ops[0][1] not in (13, 7, 11) and any(op[:2] == ('r', 13) for op in I.ops[1:]) for I in self.ins)
         self.slow = None                                    # lowest stack position (offset from the stack pointer at entry) whose address the function takes; None: not known
         self._taken = None                                  # collecting pass: the positions seen
+        self.wide = _wide_pairs(self.ins); self._wv = {}    # double-word compares: offset of the second instruction -> (kind, first instruction); operand constants seen at the first
 
     # ---- names and targets
     def canon(self, names):
@@ -659,6 +691,28 @@ class Fn:
         if k == 'mov' and len(ops) == 2 and ops[1][0] == 'r' and not ops[1][2]: return ('cmp', 0, False)
         if k in ('bl', 'icall', 'bad'): return None
         return ('f:' + I.mn.split('.')[0], next((op[1] for op in ops if op[0] == 'i'), None), False)
+    def _word(self, op, st):
+        """One word of a double-word compare operand -> its constant (0 .. 2^32-1) or None. Here a constant in a register counts whatever its
+        size: the constant of a double-word compare with exchanged operands (`K >= x`) has to be in registers."""
+        if op[0] == 'i': return op[1] & M32
+        if op[0] == 'r' and 0 <= op[1] < 15 and not op[2]:
+            v = st.r[op[1]]
+            if len(v) == 1:
+                a = next(iter(v))
+                if a[0] == 'c': return a[1] & M32
+        return None
+    def _widekey(self, I, st, w):
+        """Flag source of the second instruction of a double-word compare (see _wide_pairs) -> (kind, 64-bit constant|None, operands exchanged):
+        the constant when both words of one operand are constants and the other operand is not."""
+        kind, P = w; first = self._wv.get(P.o)
+        if first is None: return None                       # the first instruction was not run in this pass (unreachable layout)
+        second = [self._word(op, st) for op in I.ops[-2:]]
+        hi, lo = (first, second) if kind == 'cmp64' else (second, first)
+        a = None if hi[0] is None or lo[0] is None else (hi[0] << 32 | lo[0]); b = None if hi[1] is None or lo[1] is None else (hi[1] << 32 | lo[1])
+        if (a is None) == (b is None): return (kind, None, False)
+        K, rev = (b, False) if b is not None else (a, True)
+        if self.ambv(K >> 32) or self.ambv(K & M32): K = ('amb', K)      # a word that may be an address of the linked file: an integer only when the other side compares with it too
+        return (kind, K, rev)
     def _paths(self, F, L, ends, succ, pred, at):
         """Path facts. A block 'must' reach call C when every path from its start to an exit of the function passes a C call (an endless
         loop exits at its entry block: 'before the next round').
@@ -845,7 +899,12 @@ class Fn:
             if n not in mem: self.use(st, n, F)
         for n in I.rw: self.wr(st, I, n, None)
     def step(self, I, st, F):
-        if F is not None and I.sf: self.fk[I.o] = self._flagkey(I, st)
+        if F is not None and I.sf:
+            w = self.wide.get(I.o)
+            if w is not None: self.fk[I.o] = self._widekey(I, st, w)
+            else:
+                self.fk[I.o] = self._flagkey(I, st)
+                if I.id == _ID['CMP'] and not I.cc: self._wv[I.o] = [self._word(op, st) for op in I.ops[:2]]
         self._step(I, st, F)
     def block(self, lo, hi, st, F):
         """Run a block. Conditionally executed instructions: the run with one condition (then) and the directly following run with the opposite condition (else) are executed apart and joined."""
@@ -1339,10 +1398,32 @@ def _immediate(v):
         if x in (b | b << 16, (b | b << 16) << 8, b * 0x01010101): return True
     return False
 
+M64 = (1 << 64) - 1
+WIDE = '/64'                 # suffix of the relation of a double-word compare
+_WIDECC = dict(cmp64=('EQ', 'NE', 'HS', 'LO', 'HI', 'LS'), cmp64s=('GE', 'LT', 'HS', 'LO'))
 def guard_rel(kind, K, rev, cc):
     """Flag source + condition -> normalised relation (relation, constant|None) or None. `> K` reads as `>= K+1`, unsigned `>= 1` as `!= 0`;
     without a constant only the class of the relation stays (operand order unknown: `<` and `>` are one class, `>=` and `<=` another)."""
     if kind == 'switch': return ('switch', None)
+    if kind in _WIDECC:                                 # a double-word compare: the same relations over 64 bits, named apart ('u</64') - a compare of
+        if cc not in _WIDECC[kind]: return None         # another width is another comparison; only the conditions whose flags the pair really sets
+        cc = _CCSWAP.get(cc) if rev else cc
+        if K is None:
+            return (dict(EQ='==', NE='!=', LT='<', GT='<', GE='>=', LE='>=', LO='u<', HI='u<', HS='u>=', LS='u>=')[cc] + WIDE, None)
+        if cc in ('EQ', 'NE'): return (('==' if cc == 'EQ' else '!=') + WIDE, sx(K & M64, 64))
+        if cc in ('HS', 'LO', 'HI', 'LS'):
+            u = K & M64
+            if cc in ('HI', 'LS'):
+                if u == M64: return (('u>' if cc == 'HI' else 'u<=') + WIDE, -1)
+                u += 1
+            r = 'u>=' if cc in ('HS', 'HI') else 'u<'
+            if u == 1: return (('!=' if r == 'u>=' else '==') + WIDE, 0)
+            return (r + WIDE, sx(u, 64))
+        v = sx(K & M64, 64)
+        if cc in ('GT', 'LE'):
+            if v == (1 << 63) - 1: return (('>' if cc == 'GT' else '<=') + WIDE, v)
+            v += 1
+        return (('>=' if cc in ('GE', 'GT') else '<') + WIDE, v)
     if rev: cc = _CCSWAP.get(cc)
     if cc is None: return None
     if kind == 'cmp' or kind == 'teq':
@@ -1371,6 +1452,12 @@ def guard_rel(kind, K, rev, cc):
         if cc not in ('EQ', 'NE'): return None
         return ('&==0' if cc == 'EQ' else '&!=0', None if K is None else K & M32)
     return (kind[2:] + ' ' + cc.lower(), None)      # other flag setters (shifts, float compares): the mnemonic and the condition only
+
+_NEGREL = {'==': '!=', '<': '>=', 'u<': 'u>=', '>': '<=', 'u>': 'u<=', '&==0': '&!=0'}; _NEGREL.update({v: k for k, v in list(_NEGREL.items())})
+def _negrel(rel):
+    """The relation that holds exactly when rel does not (None when it has no such counterpart)."""
+    w = WIDE if rel.endswith(WIDE) else ''; n = _NEGREL.get(rel[:len(rel) - len(w)])
+    return n + w if n else None
 
 def _keydesc(d):
     """Argument value as part of a call-site key: by content, not by address (the same string at two addresses is one value). A value of a
@@ -1420,10 +1507,10 @@ def unit_facts(O, si, L, seen=None):
     c[k] = F; return F
 
 # ================================================================ comparison
-CATS = ('str', 'call', 'flt', 'glob', 'line', 'num', 'cnt', 'arg', 'goff', 'rb', 'follow', 'path', 'small', 'pathv', 'off', 'ret', 'store', 'ord', 'inl', 'smid')
+CATS = ('str', 'call', 'flt', 'glob', 'line', 'num', 'cnt', 'arg', 'goff', 'rb', 'follow', 'flip', 'path', 'small', 'pathv', 'off', 'ret', 'store', 'ord', 'inl', 'smid')
 CATNAME = dict(str='string', call='call target', flt='float constant', glob='global / function address', line='log line number', num='integer constant', cnt='call count', arg='call argument',
-               goff='global offset', rb='read-only data', follow='call always followed by', path='call condition', pathv='call condition (no constant)', small='small constant', off='field offset', ret='return constant', store='constant store', ord='order of global stores', inl='only in expanded body', smid='address inside a string')
-GRADE = dict(str='A', call='A', flt='A', glob='A', line='A', num='B', cnt='B', arg='B', goff='B', rb='B', follow='B', path='C', pathv='C', small='C', off='C', ret='C', store='C', ord='C', inl='C', smid='C')
+               goff='global offset', rb='read-only data', follow='call always followed by', flip='call condition reversed', path='call condition', pathv='call condition (no constant)', small='small constant', off='field offset', ret='return constant', store='constant store', ord='order of global stores', inl='only in expanded body', smid='address inside a string')
+GRADE = dict(str='A', call='A', flt='A', glob='A', line='A', num='B', cnt='B', arg='B', goff='B', rb='B', follow='B', flip='B', path='C', pathv='C', small='C', off='C', ret='C', store='C', ord='C', inl='C', smid='C')
 
 def _alts(d):
     """Candidate readings of a fact value (a value of a linked file that may be an address or an integer, data that may be a short string or an address table)."""
@@ -1529,7 +1616,7 @@ def _diff(a, b):
             x = sorted((n, a[k][n], b[k][n]) for n in set(a[k]) & set(b[k]) if a[k][n] != b[k][n])
             if x: out[k] = (x, [])
             continue
-        if k in ('inl', 'smid'): continue
+        if k in ('inl', 'smid', 'flip'): continue
         if k == 'ord':                                  # only the order of storing constants into the same globals differs (same behaviour; a hint that the source statements are ordered differently)
             if a[k] != b[k] and sorted(a[k]) == sorted(b[k]) and len(a[k]) == len(set(a[k])): out[k] = (a[k], b[k])
             continue
@@ -1555,6 +1642,15 @@ def _diff(a, b):
             x = {q for q in x if q[1] is None or (q[0], q[2]) not in gen}; y = {q for q in y if q[1] is None or (q[0], q[2]) not in gen}
         else: x, y = a[k], b[k]
         if x != y: out[k] = (sorted(x - y, key=repr), sorted(y - x, key=repr))
+    if 'path' in out:                                   # the same call decided by the same comparison with a constant that is no small number, the other way round
+        o, r = out['path']; rs = set(r)                 # (`< 1000` against `>= 1000`): no reading of an earlier test explains that - grade B, as a pair
+        fl = [(q, (q[0], q[1], (_negrel(q[2][0]), q[2][1]))) for q in o if _negrel(q[2][0]) and abs(q[2][1]) > TINY]
+        fl = [(q, n) for q, n in fl if n in rs]
+        if fl:
+            fo = {q for q, n in fl}; fr = {n for q, n in fl}
+            out['flip'] = ([q for q, n in fl], [n for q, n in fl]); o = [q for q in o if q not in fo]; r = [q for q in r if q not in fr]
+            if o or r: out['path'] = (o, r)
+            else: del out['path']
     if 'str' in out:                                    # tails of another string (an address into the middle of a string: split copies, end pointers) and empty strings go to C
         alls = a['str'] | b['str']
         mid = lambda x: x == b'' or any(y != x and y.endswith(x) for y in alls)
@@ -1607,11 +1703,11 @@ def compare_units(O, oi, R, ri, linepos, depth=2, reg=None):
                 F.merge(U, n); E.merge(U, n); did.append('expanded the body of %s on the %s side' % (side, _base(nm)))
         if not did: break
         d = _diff(_split(Fo2, Fr2, linepos), _split(Fr2, Fo2, linepos)); Fo, Fr = Fo2, Fr2; notes += did
-    if notes or nopath: d.pop('path', None); d.pop('pathv', None); d.pop('follow', None)             # likewise after expanding an inlined body (conditions inside the body are relative to its own entry)
+    if notes or nopath: d.pop('path', None); d.pop('pathv', None); d.pop('follow', None); d.pop('flip', None)             # likewise after expanding an inlined body (conditions inside the body are relative to its own entry)
     if notes:                                           # one-sided item that came from the expanded body -> inl
         so = _split(Eo, Fr, linepos); sr = _split(Er, Fo, linepos); inl_o = []; inl_r = []
         for k in list(d):
-            if k in ('cnt', 'ord', 'inl', 'smid', 'follow', 'path', 'pathv'): continue
+            if k in ('cnt', 'ord', 'inl', 'smid', 'follow', 'flip', 'path', 'pathv'): continue
             a, b = d[k]
             ea = [x for x in a if x in so[k]]; eb = [x for x in b if x in sr[k]]
             if not ea and not eb: continue
@@ -1653,10 +1749,12 @@ def _fmt_item(k, x):
     if k == 'rb': return bytes(x).hex()
     if k == 'arg': return '%s(arg%d=%s)' % (x[0], x[1], _fmt_desc(x[2]))
     if k == 'follow': return '%s after %s' % (_fmt_key(x[1]), _fmt_key(x[0]))
-    if k in ('path', 'pathv'):
+    if k in ('path', 'pathv', 'flip'):
         if x[2][0] == 'switch': return '%s by switch' % x[0]
-        return '%s when %s%s' % (_fmt_key(x[:2]), x[2][0],
-                                   '' if x[2][1] is None and not x[2][0][:1] in '=!<>u' else (' ?' if x[2][1] is None else (' %d' % x[2][1] if abs(x[2][1]) < 4096 else ' 0x%x' % (x[2][1] & M32))))
+        rel, K = x[2]; wide = rel.endswith(WIDE)
+        if wide: rel = rel[:-len(WIDE)]
+        return '%s when %s%s%s' % (_fmt_key(x[:2]), '(64-bit) ' if wide else '', rel,
+                                   '' if K is None and not rel[:1] in '=!<>u' else (' ?' if K is None else (' %d' % K if abs(K) < 4096 else ' 0x%x' % (K & (M64 if wide else M32)))))
     if k == 'store': return '%s←%s' % ('+0x%x' % x[0][1] if x[0][0] == '+' else _fmt_desc(x[0]), _fmt_desc(x[2]))
     return str(x)
 def _fmt_key(k): return k[0] + ('' if k[1] is None else '(%s)' % ','.join('arg%d=%s' % (i, _fmt_desc(d)) for i, d in k[1]))

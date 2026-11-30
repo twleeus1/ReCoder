@@ -71,7 +71,7 @@
 ## 그 밖
 * `[families]` — crossport 묶음 `{이름 = [대상…]}`(같은 소스를 쓰는 판끼리).
 * `[[rule]]` — 스킬 문서에 있어야 하는 규칙 `id`, `text`.
-* `[diag] markers` — 반영 경로에서 거부할 진단 표기. `[probe] probs, max_branch`.
+* `[diag] markers` — 반영 경로에서 거부할 진단 표기. `[probe] probs, max_branch, max_combo`(두 분기 조합 단계의 컴파일 수 상한, 기본 240).
 * `[provenance]` — `keywords`(추정 표시 정규식), `noise`, `dead`, `placeholder`(자리표시 선언 접두어), `docs`(추정 기록 문서), `stop_names`, `skip`, `src_ext`, `subdirs`.
 * `[patterns.<패턴 이름>]` — 패턴별 옵션(예: `[patterns.ioctl_struct] helper_prefixes = ["drv_"]` — 호출되지 않아도 함께 바꿀 헬퍼 접두어).
 * `[knowledge] files` — 프로젝트 쪽 패턴 지식 TOML(패키지의 `knowledge/*.toml` 에 더하고, 같은 이름은 덮어쓴다). 항목: `name, kind, cause, evidence, gcc, arch, source`.

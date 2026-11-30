@@ -274,9 +274,13 @@ read-only call is stopped (`submit_patch` is never interrupted).
   library banners) are small; unknown revisions are reported as such.
 - `lint` tracks values approximately; its B/C grades also react to optimisation differences, and
   differences that never pass through a register value (arithmetic structure, type widths) are
-  invisible to it. Its path facts (which call always follows which, which comparison decides a call)
+  invisible to it. Its path facts (which call always follows which, which comparison decides a call -
+  32-bit and double-word compares, and whether both sides decide it the same way round)
   see calls and block fills only, and react to the way the compiler merges or splits branches.
-- `probe` uses one probability per translation unit. GCC before 4.9 has no
+- `probe` uses one probability per compile: in a two-branch combination each branch is true N % or
+  100 - N % of the time (direction chosen per branch, N over the whole sweep), so two branches at
+  different distances from 50 % cannot be expressed, and the combinations are tried in a ranked
+  order up to a limit. GCC before 4.9 has no
   `--param builtin-expect-probability`: there only the compiler's own `__builtin_expect` setting
   (practically never / always) is tried, unless `caps.expect_patch` of the toolchain names its
   compiler proper (`cc1`, `cc1plus`) - then the same sweep runs with a diagnostic copy of it whose
