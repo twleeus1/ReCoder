@@ -4,7 +4,14 @@
   2. In a diagnostic copy put `__builtin_expect(!!(cond), 0|1)` on one branch and sweep `--param builtin-expect-probability=N`; only
      that CU is compiled and the fcmp verdict / diff line count of the wanted function compared with the baseline -> at what
      percentage for which branch does the function match (or the diff become smallest).
-     (GCC 4.6 has no such --param -> only the two fixed settings 0/1.)
+     A compiler without that option (GCC before 4.9 rejects it: "invalid parameter") knows one probability for __builtin_expect, the
+     hit rate 99.96 % of its predictor table. Toolchain.expect_mode says what is possible there:
+       patch  [toolchain.<name>.caps] expect_patch names the compiler proper (cc1 / cc1plus): the same sweep is run with a diagnostic
+              copy of it in the work directory whose hit rate is N (tools/expectpatch) - plus the compiler's own setting, shown as
+              0 % / 100 % (the hit rate read from the compiler proper is printed with it). A control compile without any marker tells whether the function carries a __builtin_expect of its own
+              (macros, inlined header code), which the hit rate moves as well.
+       fixed  nothing of the kind: only the two settings of the compiler itself (shown as 1 % / 99 %), no window, no hints - said so
+              in the output together with what to configure.
   3. Without a match, a second branch is layered onto the three best settings (same N).
   4. Natural source forms that give that probability (the guard / return / comparison / switch family of patterns plus the nested
      duplicate guard and dead negated guard defined here) are scored without diagnostic markers, and the natural form that matches
@@ -167,19 +174,38 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
     row = con.execute('select cu, state from functions where target=? and func=?', (t, fn)).fetchone()
     base = core.base_dir(t); files = search.read_src(t, base + '/src'); ctx = search.make_ctx(t, fn, files)
     if not row or not ctx: raise SystemExit('%s %s: no CU / source position (run `recoder scan %s` first)' % (t, fn, t))
-    cu = row[0]; caps = core.tc(t).caps
-    probs = list(probs or core.C.probe_probs) if caps.get('expect_prob') else [None]
+    cu = row[0]; mode, why_fixed = core.tc(t).expect_mode(core.TARGETS[t], cu)          # 'param' | 'patch' | 'fixed' (how a probability reaches this compiler)
+    sweep = list(probs or core.C.probe_probs) if mode != 'fixed' else []
+    if mode == 'patch': sweep = [p for p in sweep if 0 < p < 100]
+    probs = sweep + ([None] if mode != 'param' else [])        # None = the compiler's own __builtin_expect setting (the only one in fixed mode, one more in patch mode)
+    own = {'patch': (100, 0), 'fixed': (99, 1)}.get(mode)       # how that setting is written as a true-probability (99.96 % rounds to 100 next to a swept 99)
+    ownp = (core.tc(t).expect_own(core.TARGETS[t], cu) if mode == 'patch' else None) or 99.96
     brs = branches(ctx.L, ctx.ob, core.C.probe_max_branch)
     if only: brs = [b for b in brs if b['k'] in only]
     brmap = {b['k']: b for b in brs}
-    def extra(N): return ('--param builtin-expect-probability=%d' % N) if N is not None else ''
+    def extra(N): return ('--param builtin-expect-probability=%d' % N) if N is not None else ''         # (patch mode: the plug-in carries the option out with the patched copy)
     b0 = search.evaluate((t, cu, {}, (fn,), '', base))[1]; m0 = _metric(b0, fn)
     if m0 is None: raise SystemExit('baseline compile failed: %s' % b0.get('error'))
     res = dict(target=t, func=fn, name=core.src_name(t, fn), cu=cu, file=ctx.fname, base=dict(ok=m0[0], diff=m0[1], cu_match=m0[2], cu_total=b0['total']),
-               probs=probs, toolchain=core.tc_name(t), nbranch=len(brs), branches=[], jobs=0)
+               probs=probs, expect=mode, toolchain=core.tc_name(t), nbranch=len(brs), branches=[], jobs=0)
     out('%s %s [%s] baseline: %s, diff %d lines, CU matches %d/%d · %d branches · probabilities %s' % (t, res['name'], cu, 'match' if m0[0] else 'differs', m0[1], m0[2], b0['total'], len(brs),
-        ','.join(map(str, probs)) if probs[0] is not None else 'fixed (GCC 4.6: no --param)'))
+        {'param': ','.join(map(str, sweep)), 'patch': ','.join(map(str, sweep)) + ' + the compiler\'s own setting (patched copy of the compiler proper: no --param in this GCC)',
+         'fixed': 'fixed (no --param in this GCC)'}[mode]))
     if m0[0]: out('  the function already matches - nothing to diagnose'); res['verdict'] = 'already-match'; return res
+    if mode == 'fixed':
+        res['expect_why'] = why_fixed
+        out('  ! only the compiler\'s own __builtin_expect setting is tried (written as true-probability 1 %% / 99 %%; its real hit rate is fixed in the compiler, 99.96 %% in GCC 4.6): %s.' % why_fixed)
+        out('    Intermediate probabilities need [toolchain.%s.caps] expect_patch = ["<host path of cc1>", "<host path of cc1plus>"] - probe then compiles with a diagnostic'
+            ' copy of the compiler proper whose __builtin_expect hit rate is N (the toolchain itself is not written to). Without it: no probability window, so no prediction-combination hints;'
+            ' read the predictions of the current source with --dump and try the natural forms below.' % core.tc_name(t))
+    if mode == 'patch':                                     # control: the unchanged source at every hit rate - does the function carry a __builtin_expect of its own?
+        R = search.pool([(t, cu, {}, (fn,), extra(N), base) for N in sweep], J); res['jobs'] += len(sweep)
+        ctl = {N: _metric(r, fn) for N, (h, r) in zip(sweep, R)}; bad = {N: m for N, m in ctl.items() if m is None or (m[0], m[1]) != (m0[0], m0[1])}
+        res['control'] = {str(N): (None if m is None else dict(ok=m[0], diff=m[1])) for N, m in ctl.items()}
+        err = next((r.get('error') for h, r in R if 'error' in r), None)
+        if err and all(m is None for m in ctl.values()): raise SystemExit('the diagnostic copy of the compiler proper does not compile this CU: %s' % err)
+        if bad: out('  ! control: without any marker the function changes with the hit rate (%s) - it carries a __builtin_expect of its own (macro, inlined header code) that the sweep moves too; read the rows below against these' % (
+            ' '.join('%d:%s' % (N, 'error' if m is None else ('M' if m[0] else m[1])) for N, m in sorted(bad.items()))))
     try: pred = predicted(t, fn, cu, ctx)                 # the prediction the compiler gives each branch of the current source (profile_estimate dump)
     except Exception as e: pred = {}; out('  (baseline prediction probabilities unavailable: %r)' % (e,))
     # ---- 1) one branch at a time
@@ -199,7 +225,7 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
             for N in probs:
                 m = tab[(k, d, N)]
                 if m is None: nerr += 1; continue
-                p = (N if d else 100 - N) if N is not None else (99 if d else 1)
+                p = (N if d else 100 - N) if N is not None else own[0 if d else 1]
                 cells[p] = dict(ok=m[0], diff=m[1], cu=m[2], dir=d, N=N)
                 if _better(m, bb): bb = (not m[0], m[1], -m[2]); bk = (d, N)
         ps = [p for p, c in cells.items() if bb and (not c['ok'], c['diff'], -c['cu']) == bb]
@@ -209,11 +235,12 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
         if bb and (best_all is None or bb < best_all): best_all = bb; best_key = (k, bk[0], bk[1])
     rank = sorted([e for e in res['branches'] if e['best']], key=lambda e: (not e['best']['ok'], e['best']['diff'], -e['best']['cu']))
     # ---- 1b) fine sweep: for the two most improved branches sweep again around the best probability in steps of 1-2 %
-    if refine and probs[0] is not None:
+    if refine and sweep:
         jobs = []; meta = []
         for e in [x for x in rank if x['best']['diff'] < m0[1] or x['best']['ok']][:2]:
-            d = e['best']['dir']; Ns = sorted(c['N'] for c in e['cells'].values() if c['dir'] == d and (not c['ok'], c['diff'], -c['cu']) == (not e['best']['ok'], e['best']['diff'], -e['best']['cu']))
-            ps = sorted(probs); lo = max([x for x in ps if x < Ns[0]] or [50]); hi = min([x for x in ps if x > Ns[-1]] or [100])
+            d = e['best']['dir']; Ns = sorted(c['N'] for c in e['cells'].values() if c['N'] is not None and c['dir'] == d and (not c['ok'], c['diff'], -c['cu']) == (not e['best']['ok'], e['best']['diff'], -e['best']['cu']))
+            if not Ns: continue                                    # best only with the compiler's own setting: nothing between 99 and it
+            ps = sorted(sweep); lo = max([x for x in ps if x < Ns[0]] or [50]); hi = min([x for x in ps if x > Ns[-1]] or [100])
             fine = [n for n in range(lo + 1, hi) if n not in ps and 50 < n < 100]; step = max(1, -(-len(fine) // 14)); fine = fine[::step]
             mods = search.diff_files(files, _files_with(files, ctx, inject(ctx.L, [(brmap[e['k']], d)])))
             for N in fine: jobs.append((t, cu, mods, (fn,), extra(N), base)); meta.append((e, d, N))
@@ -228,7 +255,7 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
             if best_all is None or k_ < best_all: best_all = k_; best_key = (e['k'], d, N)
         rank = sorted([e for e in res['branches'] if e['best']], key=lambda e: (not e['best']['ok'], e['best']['diff'], -e['best']['cu']))
         if jobs: out('  fine sweep: %d settings (around the best probability of the top branches)' % len(jobs))
-    out('  best per branch (p = probability that the condition is true; baseline diff %d):' % m0[1])
+    out('  best per branch (p = probability that the condition is true; baseline diff %d%s):' % (m0[1], "; 0 / 100 = the compiler's own __builtin_expect, %g / %g %%" % (round(100 - ownp, 2), ownp) if mode == 'patch' else ''))
     for e in rank[:top]:
         b_ = e['best']; mark = 'match' if b_['ok'] else ('better' if b_['diff'] < m0[1] else ('same' if b_['diff'] == m0[1] else 'worse'))
         row_ = ' '.join('%s:%s' % (p, 'M' if c['ok'] else c['diff']) for p, c in sorted(e['cells'].items(), key=lambda x: int(x[0])))
@@ -259,7 +286,7 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
         if cb and cb < best_all:
             k1, d1, k2, d2, N1 = ck
             res['combo'] = dict(ok=not cb[0], diff=cb[1], cu=-cb[2], N=N1, sets=[dict(k=k1, dir=d1, line=bk_[k1]['i'], cond=bk_[k1]['cond'][:80]), dict(k=k2, dir=d2, line=bk_[k2]['i'], cond=bk_[k2]['cond'][:80])])
-            out('  two-branch combination (N=%s): #%d=%d + #%d=%d -> %s, diff %d' % (N1, k1, d1, k2, d2, 'match' if not cb[0] else 'differs', cb[1]))
+            out('  two-branch combination (N=%s): #%d=%d + #%d=%d -> %s, diff %d' % ("the compiler's own setting" if N1 is None else N1, k1, d1, k2, d2, 'match' if not cb[0] else 'differs', cb[1]))
         else: out('  %d two-branch combinations: none better than the best single branch' % len(jobs))
     # ---- 3) natural-form candidates
     res['natural'] = None
@@ -319,7 +346,11 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
     out('  verdict: %s%s' % (msg, ' · a natural form matches' if nat_ok else ''))
     res['hints'] = None
     b_ = res['best']
-    if b_ and b_.get('pred') and len(b_['pred']) == 1 and (b_['ok'] or b_['diff'] < m0[1]) and probs[0] is not None:
+    if b_ and (b_['ok'] or b_['diff'] < m0[1]) and not sweep:
+        out('  prediction-combination hints: not available - with the two fixed settings there is no probability window to aim at (see the note at the top)')
+    elif b_ and (b_['ok'] or b_['diff'] < m0[1]) and not (b_.get('pred') and len(b_['pred']) == 1) and mode == 'patch':
+        out('  prediction-combination hints: none - %s' % ('the compiler predicts several branches on that source line (%d), so the one to change cannot be told' % len(b_['pred']) if b_.get('pred') else 'no prediction of the current source was read for that branch line (--dump shows the profile dump)'))
+    if b_ and b_.get('pred') and len(b_['pred']) == 1 and (b_['ok'] or b_['diff'] < m0[1]) and sweep:
         e = next(x for x in res['branches'] if x['k'] == b_['k']); allp = sorted(int(x) for x in e['cells'])
         lo = max([x for x in allp if x < min(b_['p'])] or [0]); hi = min([x for x in allp if x > max(b_['p'])] or [100])
         hs = hints(b_['pred'][0]['heur'], POOL.get((t, cu), []), lo, hi)

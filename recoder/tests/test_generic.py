@@ -1,5 +1,6 @@
 """Package tests - they run without fixtures: probe (finding branches, inserting markers, natural forms, prediction combination, dump
-reading), rejection of diagnostic markers on apply, crossport porting rules (pins, applicability, helpers), locks between processes, finding class member functions, toolchain plug-ins (a real
+reading, the three ways a probability reaches a compiler and the patched copy of a compiler proper), rejection of diagnostic markers on
+apply, crossport porting rules (pins, applicability, helpers), line rows per function, locks between processes, finding class member functions, toolchain plug-ins (a real
 compile with local, command assembly for docker / wine), linepad methods, the configuration loader, the forbidden-word check with its
 allow list, environment detection helpers, evidence / limitations / JSON, the contract document.
 Sources and the main DB are not changed (temporary files go to tests_tmp of the configuration). run(verbose, out) -> (passed, failed)."""
@@ -104,6 +105,129 @@ def g6_diag_gate():
         assert 'guards.check(' in src and 0 < src.find('guards.check(') < src.find('search.backup('), fn
         assert 'force' not in src[src.find('guards.check(') - 80:src.find('guards.check(') + 60], fn + ': the diagnostic-marker check is skipped with --force'
     src = inspect.getsource(cli.p_crossport); assert 'p_apply_patch(' in src and 'force=False' in src
+
+def _fake_cc1(kind, decoy=True, slot=True):
+    """Bytes shaped like a GCC compiler proper as far as tools/expectpatch looks: an ELF / PE header with one loaded range, the names of
+    the first predictors, and the predictor table {name, hitrate, flags} (kind: 'elf32' | 'elf64be' | 'pe32')."""
+    import struct
+    names = [b'combined', b'DS theory', b'first match', b'no prediction', b'unconditional jump', b'loop iterations', b'__builtin_expect', b'guessed loop iterations', b'continue']
+    rates = [(10000, 0), (10000, 0), (10000, 0), (10000, 0), (10000, 1), (10000, 1), (9996, 1), (10000, 1), (5000, 0)]
+    ps, bo = (8, '>') if kind == 'elf64be' else (4, '<'); pf = bo + ('Q' if ps == 8 else 'I')
+    hdr = {'elf32': 52 + 32, 'elf64be': 64 + 56, 'pe32': 0x40 + 24 + 96 + 40}[kind]; va0 = 0x400000 + (0x1000 if kind == 'pe32' else 0)
+    blob = b'\0'; at = {}
+    for n in names: at[n] = hdr + len(blob); blob += n + b'\0'
+    if decoy: at['decoy'] = hdr + len(blob); blob += b'__builtin_expect\0'                    # the name of the built-in itself, as the compiler has it a second time
+    blob += b'\0' * (-len(blob) % 8)
+    va = lambda off: va0 + off - (hdr if kind == 'pe32' else 0)                               # (the PE section starts behind the headers, the ELF segment at offset 0)
+    tab = b''.join(struct.pack(pf, va(at[n]) if (slot or n != b'__builtin_expect') else 0) + struct.pack(bo + 'ii', h, f) for n, (h, f) in zip(names, rates))
+    tab += struct.pack(pf, 0) * 2
+    if decoy: tab += struct.pack(pf, va(at['decoy'])) + struct.pack(bo + 'iI', 114104, 0xce160000)     # a slot that holds the address but is no table entry
+    body = blob + tab; n = hdr + len(body)
+    if kind == 'elf32':
+        h = b'\x7fELF\x01\x01\x01' + b'\0' * 9 + struct.pack('<HHIIIIIHHHHHH', 2, 40, 1, va0, 52, 0, 0, 52, 32, 1, 0, 0, 0) + struct.pack('<IIIIIIII', 1, 0, va0, va0, n, n, 5, 0x1000)
+    elif kind == 'elf64be':
+        h = b'\x7fELF\x02\x02\x01' + b'\0' * 9 + struct.pack('>HHIQQQIHHHHHH', 2, 21, 1, va0, 64, 0, 0, 64, 56, 1, 0, 0, 0) + struct.pack('>IIQQQQQQ', 1, 5, 0, va0, va0, n, n, 0x1000)
+    else:
+        opt = struct.pack('<H', 0x10b) + b'\0' * 26 + struct.pack('<I', 0x400000) + b'\0' * 64
+        h = b'MZ' + b'\0' * 0x3a + struct.pack('<I', 0x40) + b'PE\0\0' + struct.pack('<HHIIIHH', 0x14c, 1, 0, 0, 0, 96, 0x102) + opt + b'.rdata\0\0' + struct.pack('<IIII', len(body), 0x1000, len(body), hdr) + b'\0' * 16
+    assert len(h) == hdr, (kind, len(h), hdr)
+    return h + body
+
+def g7_expect_patch():
+    """A compiler without --param builtin-expect-probability (GCC before 4.9) gets a probability through a diagnostic copy of its compiler
+    proper: the hit rate of the "__builtin_expect" predictor is found in the table by content (ELF 32 / 64, PE; a slot that merely holds the
+    address of the name is not taken) and that one number replaced. The plug-in turns the option into -B<copy> inside the work directory;
+    a compiler that has the option, or no caps.expect_patch, is left alone."""
+    import struct
+    from ..tools import expectpatch as X
+    for kind, ps in (('elf32', 4), ('elf64be', 8), ('pe32', 4)):
+        b = _fake_cc1(kind); at = X.find(b)
+        assert (at['hitrate'], at['ptr'], at['index']) == (9996, ps, 6), (kind, at)
+        c = X.patched(b, 70); diff = [i for i in range(len(b)) if b[i] != c[i]]
+        assert len(c) == len(b) and diff and set(diff) <= set(range(at['offset'], at['offset'] + 4)) and X.find(c)['hitrate'] == 7000, (kind, diff)       # one number, nothing else
+        assert struct.unpack_from(at['order'] + 'i', X.patched(b, 5), at['offset'])[0] == 500
+    b = _fake_cc1('elf32')
+    for bad, word in ((b.replace(b'__builtin_expect', b'__builtin_expekt'), 'not a GCC compiler proper'), (_fake_cc1('elf32', slot=False), 'predictor table was not found'), (b'#!/bin/sh\n', 'neither an ELF nor a PE')):
+        try: X.find(bad); raise AssertionError('found a table in: ' + word)
+        except X.ExpectPatchError as e: assert word in str(e), e
+    for pct in (0, 100, 250):
+        try: X.patched(b, pct); raise AssertionError('accepted %d' % pct)
+        except X.ExpectPatchError: pass
+    d_ = _tmp('exp_')
+    try:
+        open(d_ + '/cc1', 'wb').write(b); open(d_ + '/cc1plus.exe', 'wb').write(_fake_cc1('pe32')); open(d_ + '/notcc', 'wb').write(b'plain text\n'); w = d_ + '/w'; os.makedirs(w)
+        caps = dict(expect_prob=False, expect_patch=[d_ + '/cc1', d_ + '/cc1plus.exe']); T = dict(cus={'a': 'a.c', 'b': 'b.cpp'}, inc='')
+        old = toolchain.from_config('t-old', dict(kind='local', cc='xcc', cxx='x++', caps=caps))
+        assert old.expect_mode(T, 'a') == old.expect_mode(T, 'b') == old.expect_mode() == ('patch', None) and old.expect_source(T, 'b').endswith('/cc1plus.exe') and old.expect_own(T, 'a') == 99.96
+        assert old.expect(T, w, 'a', '-fz --param builtin-expect-probability=70') == '-fz -B%s/' % toolchain.base.EXPECT_DIR
+        cp = '%s/%s/cc1' % (w, toolchain.base.EXPECT_DIR); assert X.find(open(cp, 'rb').read())['hitrate'] == 7000 and os.access(cp, os.X_OK) and open(d_ + '/cc1', 'rb').read() == b       # the copy is patched, the compiler is not
+        assert old.expect(T, w, 'b', '--param=builtin-expect-probability=55') == '-B%s/' % toolchain.base.EXPECT_DIR and X.find(open(cp + 'plus.exe', 'rb').read())['hitrate'] == 5500
+        assert old.expect(T, w, 'a', '-O2') == '-O2' and old.expect(T, w, 'a', '') == ''                           # no option, nothing to do
+        new = toolchain.from_config('t-new', dict(kind='local', cc='xcc', cxx='x++', caps=dict(expect_patch=caps['expect_patch'])))
+        assert new.expect_mode(T, 'a') == ('param', None) and new.expect(T, w, 'a', '--param builtin-expect-probability=70') == '--param builtin-expect-probability=70' and new.expect_own(T, 'a') is None     # the compiler takes the option itself
+        wn = toolchain.from_config('t-w', dict(kind='wine', image='i', exe='c:\\x\\{tool}.exe'))
+        m, why = wn.expect_mode(dict(cus={'a': 'a.cpp'}), 'a'); assert m == 'fixed' and 'expect_patch' in why and wn.expect(T, w, 'a', '--param builtin-expect-probability=70').startswith('--param')
+        for files, cu, word in (([d_ + '/cc1'], 'b', 'names no cc1plus'), ([d_ + '/gone/cc1'], 'a', 'cc1:'), ([d_ + '/notcc', d_ + '/cc1'], None, 'neither an ELF nor a PE')):
+            m, why = toolchain.from_config('t-x', dict(kind='local', cc='c', cxx='c', caps=dict(expect_prob=False, expect_patch=files))).expect_mode(*((T, cu) if cu else ()))
+            assert m == 'fixed' and word in why, (files, why)
+        fake = d_ + '/fakecc'; open(fake, 'w').write('#!/bin/sh\nprintf "%s\\n" "$*" > args.txt\nls ' + toolchain.base.EXPECT_DIR + ' > seen.txt\nmkdir -p out && : > out/a.o\n'); os.chmod(fake, 0o755)
+        tc = toolchain.LocalGcc('t-old2', fake, fake, c_flags='-O2', caps=caps)
+        o, e = tc.compile(T, w, 'a', '--param builtin-expect-probability=85'); a = open(w + '/args.txt').read()
+        assert o and e is None and ('-B%s/' % toolchain.base.EXPECT_DIR) in a and '--param' not in a and open(w + '/seen.txt').read().split() == ['cc1', 'cc1plus.exe'], (o, e, a)
+        assert X.find(open(cp, 'rb').read())['hitrate'] == 8500
+        o, e = toolchain.LocalGcc('t-old3', fake, fake, caps=dict(expect_prob=False, expect_patch=[d_ + '/notcc', d_ + '/cc1plus.exe'])).compile(T, w, 'a', '--param builtin-expect-probability=85')
+        assert o is None and e.startswith('expect-patch:'), (o, e)                                                    # reported as a compile error of that job, with the reason
+    finally: shutil.rmtree(d_, ignore_errors=True)
+
+def g8_probe_expect_modes():
+    """probe with the three ways a probability reaches the compiler (Toolchain.expect_mode). The fake function matches when its first branch
+    is true 60-80 % of the time - which the compiler's own __builtin_expect (practically never / always) cannot show:
+      fixed  only the two own settings are compiled; the output says why and what to configure, and that there are no hints
+      patch  the configured probabilities are swept as well (the own setting stays, as 0 / 100), the window is found and hints are given;
+             a control compile without markers says when the function moves with the hit rate by itself
+      param  as before: the option itself, no own setting, no control."""
+    import sqlite3
+    t = next(iter(core.TARGETS)); fn = 'f'; ctx = _ctx(); text = '\n'.join(SAMPLE); calls = []
+    con = sqlite3.connect(':memory:'); con.execute('create table functions(target, cu, func, base, state)'); con.execute('insert into functions values(?,?,?,?,?)', (t, 'x', fn, fn, 'diff'))
+    class TC:
+        caps = dict(expect_prob=False, dumps={})
+        def __init__(self, mode): self.mode = mode
+        def expect_mode(self, T=None, cu=None): return (self.mode, 'no caps.expect_patch (test)' if self.mode == 'fixed' else None)
+        def expect_own(self, T, cu): return 99.96
+    def fake(job, drift=False):
+        tt, cu, mods, fns, extra, base = job[:6]; calls.append((bool(mods), extra))
+        m = re.search(r'builtin-expect-probability=(\d+)', extra); N = int(m.group(1)) if m else None
+        marks = re.findall(r'__builtin_expect\(!!\((.*?)\), (\d)\)', mods.get('x.c.src', '')); d = 40
+        for cond, way in marks:
+            if cond != 'a == -1': continue
+            pr = (N if way == '1' else 100 - N) if N is not None else (99.96 if way == '1' else 0.04)
+            d = 0 if 60 <= pr <= 80 else (30 if pr < 1 else 40)
+        if not marks and drift and N == 90: d = 38
+        return 'h', dict(match=5 + (d == 0), total=9, numgap=0, line=0, linebad=[], rows={}, funcs={fn: (64, 64, 'MATCH' if d == 0 else 'DIFF')}, fdiff={fn: (64, 64, d)})
+    keep = (probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe.predicted)
+    def go(mode, drift=False, **kw):
+        L = []; calls.clear(); probe.POOL[(t, 'x')] = [('call', 71.0), ('call', 29.0), ('early return', 39.0)]
+        core.tc = lambda _t: TC(mode); search.evaluate = lambda job: fake(job, drift); search.pool = lambda jobs, J: [fake(j, drift) for j in jobs]
+        return probe.run(t, fn, J=1, natural=False, save=False, out=L.append, **kw), '\n'.join(L)
+    try:
+        probe.db = lambda: con; search.resolve = lambda _t, f: f; core.base_dir = lambda _t: '/nonexistent/base'; search.read_src = lambda _t, d=None: {'x.c.src': text}; search.make_ctx = lambda _t, f, files: ctx
+        probe.predicted = lambda *a: {4: [dict(bb=2, comb=20.7, heur=[('early return', 39.0), ('call', 29.0)])]}
+        r, txt = go('fixed')
+        assert r['expect'] == 'fixed' and r['probs'] == [None] and r['verdict'] == 'probability-partial' and r['best']['p'] == [1] and r['hints'] is None, (r['verdict'], r['best'])
+        assert set(r['branches'][0]['cells']) == {'1', '99'} and all(x == '' for m_, x in calls), r['branches'][0]['cells']          # nothing but the compiler's own setting
+        assert 'only the compiler\'s own __builtin_expect setting is tried' in txt and 'expect_patch = [' in txt and 'no caps.expect_patch (test)' in txt and 'hints: not available' in txt, txt
+        r, txt = go('patch')
+        e = r['branches'][0]; assert r['expect'] == 'patch' and r['probs'] == list(C.probe_probs) + [None] and {'0', '100'} < set(e['cells']) and {str(x) for x in C.probe_probs} <= set(e['cells']), sorted(e['cells'])
+        assert r['verdict'] == 'probability-cause' and r['best']['ok'] and min(r['best']['p']) >= 60 and max(r['best']['p']) <= 80 and e['cells']['100']['diff'] == 40 and e['cells']['0']['diff'] == 30, r['best']
+        assert r['control'] and all(v == dict(ok=False, diff=40) for v in r['control'].values()) and '! control' not in txt and 'patched copy of the compiler proper' in txt
+        assert r['hints'] and r['hints']['window'][0] < 60 and r['hints']['window'][1] > 80 and any('call 71%' in h['how'] for h in r['hints']['found']), r['hints']       # early return 39 % with call 71 % instead of call 29 % = 61 %
+        assert '0 / 100 = the compiler\'s own __builtin_expect, 0.04 / 99.96 %' in txt and any(x == '' and m_ for m_, x in calls) and any('=65' in x for m_, x in calls)
+        r, txt = go('patch', drift=True); assert '! control: without any marker the function changes with the hit rate (90:38)' in txt and r['control']['90'] == dict(ok=False, diff=38), txt
+        r, txt = go('patch', probs=[0, 70, 100]); assert r['probs'] == [70, None] and r['best']['ok']                 # the copy takes 1..99; the ends are the own setting
+        r, txt = go('param')
+        e = r['branches'][0]; assert r['expect'] == 'param' and r['probs'] == list(C.probe_probs) and not ({'0', '100'} & set(e['cells'])) and 'control' not in r and r['best']['ok'] and r['hints'], (r['probs'], sorted(e['cells']))
+        assert all(x for m_, x in calls if m_) and 'probabilities %s' % ','.join(map(str, C.probe_probs)) in txt.split('\n')[0] and 'own' not in txt.split('\n')[0] and '! ' not in txt, txt.split('\n')[0]
+    finally: probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe.predicted = keep; probe.POOL.pop((t, 'x'), None)
 
 # ---------------------------------------------------------------- crossport
 BEF = ['int f(int a)', '{', '@20', '\tint i, n;', '\tfor (i = 0; i < a; i++) {', '\t\tn += i;', '\t}', '@30', '\tif (n) return 1;', '\treturn 0;', '}']
@@ -390,6 +514,64 @@ def h8_port_helpers():
     src = inspect.getsource(crossport.run); assert "'bundle'" in src and "'grow'" in src and 'precheck(' in src and 'pins_fail(' in src
     p = cli.build_parser().parse_args(['crossport', 'x', '--no-helpers', '--no-check', '--depth', '0']); assert p.no_helpers and p.no_check and p.depth == 0
     for k in ('helpers=', 'check=', 'depth='): assert k in inspect.getsource(cli.p_crossport), k
+
+def h12_line_rows():
+    """`line` counts the functions whose code matches and whose line table differs - a function that does not match yet is not in it, so a
+    candidate that joins two lines there ("call; compare" of this original written as one `if (call() != 0)`, as another variant has it)
+    passed as better with line +0. For every function the source lines that have line rows are compared with the original as a set
+    (file:line; addresses, row counts and discriminators follow the block layout and are left out); a candidate that leaves a line of the
+    original without code which the baseline had code for is mixed at best, and the lines are named."""
+    A = {'10', '11', 'inc.h:5', '12', '9'}; B = {'10', '11', 'inc.h:5', '13'}
+    assert core.row_diff(A, set(A)) is None and core.row_diff(A, B) == [2, 1, ['9', '12'], ['13']] and core.row_diff(B, A) == [1, 2, ['13'], ['9', '12']]
+    assert core.row_diff(A, B, named=False) == [2, 1, core.row_digest(['12', '9'])] and core.row_diff(set(), {str(i) for i in range(core.ROWS_KEEP + 1)}) == [0, core.ROWS_KEEP + 1, None, None]
+    R = [(0x100, 'm.c', 10, 0, 1), (0x104, 'm.c', 11, 0, 1), (0x108, 'inc.h', 5, 0, 1), (0x10c, 'm.c', 11, 2, 0), (0x110, 'm.c', 20, 0, 1)]; K = [r[0] for r in R]
+    assert core._rowset(R, K, 0x101, 0x10, ('m.c',)) == {'10', '11', 'inc.h:5'} and core._rowset(R, K, 0x110, 4, ()) == {'m.c:20'}     # (bit 0 of a Thumb symbol; the next function starts at 0x110; a second row of line 11 is the same line)
+    def res(d, rows, fn='pick.constprop.5', m=10, **kw):
+        return dict(dict(match=m, total=12, numgap=0, line=2, linebad=['u', 'v'], funcs={fn: (80, 80, 'DIFF'), 'caller': (40, 40, 'DIFF'), 'other': (8, 8, 'MATCH')}, fdiff={fn: (80, 80, d)}, rows=rows), **kw)
+    dg = core.row_digest
+    b = res(50, {'pick.constprop.5': [1, 1, ['30'], ['31']], 'caller': [1, 0, dg(['30'])], 'other': [3, 0, dg(['7', '8', '9'])]})
+    lose = {'caller': [3, 0, dg(['30', '61', '62'])], 'other': [3, 0, dg(['7', '8', '9'])]}; mine = [3, 2, ['30', '61', '62'], ['31', '63']]
+    one = res(39, dict(lose, **{'pick.constprop.5': mine})); ren = res(39, dict(lose, **{'pick.constprop.4': mine}), fn='pick.constprop.4')      # (ren: the clone number moved with the candidate)
+    two = res(39, dict(b['rows']))                                                                               # the same code with the line breaks of this original
+    rd = search.rows_delta(b, ren)
+    assert (rd['lost'], rd['back'], rd['new'], rd['gone']) == (4, 0, 1, 0) and rd['funcs'] == {'pick.constprop.4': dict(lost=['61', '62'], back=[], new=1, gone=0), 'caller': dict(lost=['?', '?'], back=[], new=0, gone=0)}, rd
+    assert search.rows_delta(b, one)['funcs']['pick.constprop.5'] == rd['funcs']['pick.constprop.4']
+    assert search.rows_text(rd) == 'caller 2 rows; pick 61, 62' and search.rows_delta(b, two)['funcs'] == {} and search.rows_text(search.rows_delta(b, two)) == ''
+    assert one['line'] == b['line'] and search.classify(b, one, 'pick.constprop.5') == ('mixed', 39) and search.classify(b, two, 'pick.constprop.5') == ('better', 39)      # line +0 both times
+    assert search.key(two, 'pick.constprop.5')[0] > search.key(one, 'pick.constprop.5')[0] > search.key(b, 'pick.constprop.5')[0] and search.row_dist(one) == 11
+    old = {k: v for k, v in one.items() if k != 'rows'}                                                          # a result without rows (no line tables, or stored before): judged as before
+    assert search.classify(b, old, 'pick.constprop.5') == ('better', 39) and search.rows_delta(b, old)['lost'] == 0 and search.rows_delta(old, one)['lost'] == 0
+    swap = res(50, {'pick.constprop.5': [1, 1, ['44'], ['31']], 'caller': [1, 0, dg(['44'])], 'other': [3, 0, dg(['7', '8', '9'])]}); rd = search.rows_delta(b, swap)
+    assert rd['funcs'] == {'pick.constprop.5': dict(lost=['44'], back=['30'], new=0, gone=0), 'caller': dict(lost=['?'], back=['?'], new=0, gone=0)} and search.classify(b, swap, 'pick.constprop.5') == ('same', 50), rd   # a row lost for a row regained is still a loss
+    back = res(50, {'caller': [1, 0, dg(['30'])], 'other': [3, 0, dg(['7', '8', '9'])]}, line=1); assert search.classify(b, back, 'pick.constprop.5') == ('better', 50)
+    assert search.classify(b, res(50, dict(b['rows'], other=[5, 0, dg(['5', '6', '7', '8', '9'])]), line=1), 'pick.constprop.5') == ('same', 50)       # fewer functions with a line difference, but two rows of the original gone
+    assert search.classify(b, res(60, dict(one['rows']), m=11), 'pick.constprop.5', ['x'])[0] == 'better'                              # a new match stays better - the rows are shown with it
+    full = lambda r: dict(rows={'cu': dict(rows=r['rows'], funcs=r['funcs'])})
+    assert search.rows_lost(full(b), full(one)) == (4, 'caller 2 rows; pick 61, 62') and search.rows_lost(full(b), full(two)) == (0, '') and search.rows_lost({}, {}) == (0, '')
+    src = inspect.getsource(crossport.run); ev = inspect.getsource(search.evaluate)
+    assert 'search.rows_delta(b, r)' in src and "'rows -%d/+%d '" in src and 'line rows of the original lost' in src and "[:4] == start[k]['key'][:4]" in src
+    assert "r.get('rowsv') == core.ROWS_VERSION" in ev and "rows=s['rows'], rowsv=core.ROWS_VERSION" in ev and 'rownames=True if lint else None' in inspect.getsource(search.fullbuild)      # results stored before are scored again under their key
+    for f in (cli.p_apply, cli.p_apply_patch): assert '_rows_warn(b, v)' in inspect.getsource(f), f.__name__
+    for c in ('crossport', 'apply', 'apply-patch'): assert 'rows_lost' in contracts.CONTRACTS[c][2], c
+
+def h13_line_rows_of_fixture():
+    """The rows of the packaged fixture (the unfinished CU against its original): find_slot is written with other returns - line 39 of the
+    original has no code there and line 38 has - which the count of line-table differences does not see, since its code does not match.
+    pick_entry differs in a discriminator only (block layout: not a row difference), and the other functions whose code differs have code
+    on the lines of the original."""
+    from ..tools import linetable as lt
+    from . import demo
+    if not demo.have_fixtures() or not shutil.which(C.readelf) or not shutil.which(C.nm): return
+    d_ = _tmp('rows_')
+    try:
+        o = d_ + '/codec.obj'; shutil.copyfile(demo.fix('codec.o'), o)                 # (not named .o: read as it is, no temporary link next to it)
+        Ro = sorted(lt.rows(demo.fix('demo.elf'))); Fo = lt.funcs(demo.fix('demo.elf')); Rx = sorted(lt.rows(o)); Fx = lt.funcs(o)
+        if not Fx or not Rx: return                                                    # binutils of this host do not read the object
+        bag = lambda R, F, f: core._rowset(R, [r[0] for r in R], F[f][0], F[f][1], ('codec.c',))
+        d = {f: core.row_diff(bag(Ro, Fo, f), bag(Rx, Fx, f)) for f in ('find_slot', 'pick_entry', 'kind_label', 'rate_limit', 'store_rec', 'gain_of', 'grow_len')}
+        assert d['find_slot'] == [1, 1, ['39'], ['38']] and bag(Ro, Fo, 'pick_entry') == {'43', '44', '46'}, d
+        assert d['pick_entry'] is d['kind_label'] is d['rate_limit'] is d['store_rec'] is d['gain_of'] is d['grow_len'] is None, d
+    finally: shutil.rmtree(d_, ignore_errors=True)
 
 # ---------------------------------------------------------------- running commands in parallel
 def k1_locks():
@@ -712,7 +894,7 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, k1_locks, h5_patch_names, l1_guard_relations,
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):

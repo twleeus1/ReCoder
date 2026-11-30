@@ -23,5 +23,5 @@ recoder apply-patch app <수정한 Main.src> main --dry-run
 * `X.src` 가 있으면 그것이 원본이고 `X.cpp` 는 생성물이다. 고칠 때는 `.src` 를 고친다(`@N` 줄은 그대로 둔다). 어느 쪽이든 반영은 apply-patch 로. [apply-only]
 * 클래스 멤버 함수는 `Class::method` 로 찾는다(`cxxnames = true`; 짧은 이름이 하나뿐이면 짧게도 된다).
 * 채점 범위(`features`): 원본에 디버그 정보가 없으면 **줄 표 비교가 없고**(line 지표 0), 번호 심볼 대신 **.o 안 함수 순서**를 num 지표로 쓴다(`numgap = "order"`). CU별 누락 함수는 scan 이 못 보고 `recoder status` 가 주소 범위로 추정한다. 약한 심볼(인라인·템플릿)은 다른 CU 사본이 일치하면 foreign.
-* GCC 4.6 에는 `--param builtin-expect-probability` 가 없다 → probe 는 0/1(고정 확률)만 본다. 진단 표기는 여기서도 사본에만. [no-diag-markers]
+* GCC 4.6 에는 `--param builtin-expect-probability` 가 없다 → 툴체인에 `caps.expect_patch`(컴파일러 본체 `cc1.exe`·`cc1plus.exe` 경로)를 적어 두면 probe 가 적중률만 바꾼 진단용 사본으로 중간 확률을 훑고, 없으면 컴파일러 자체 설정 둘만 본다(출력의 `!` 줄이 알려 준다). 진단 표기도 진단용 사본도 작업 폴더에만. [no-diag-markers]
 * 대상의 `flags` 는 전체 빌드 스크립트의 옵션과 같아야 한다 — scan 의 CU별 일치 수가 전체 빌드의 수치와 다르면 옵션이 어긋난 것이다. `recoder env verify <대상>` 으로 `.comment`·속성을 대조해 본다.

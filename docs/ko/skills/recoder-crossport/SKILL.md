@@ -23,12 +23,15 @@ recoder crossport <원천> --func f --any-state      # 원천에서 아직 일�
 result: better=105 na=64 same=62 worse=63
   not applicable 64 (not compiled): missing-identifier 27 (rx_main 25, …), drops-local 18 (name 18), missing-member 12 (opened 3, …)
   compile errors 3: type 2, syntax 1
-  app_v2   net_open   ← app_v1   [current net_open/h1.keep+set_params/all6.pin] match  CU 69→70 diff 49→0 num -1 line +0 better
+  app_v2   net_open   ← app_v1   [current net_open/h1.keep+set_params/all6.pin] match  CU 69→70 diff 49→0 num -1 line +0 rows -0/+0 better
+  app_v2   dev_probe  ← app_v1   [current h3.keep] better  CU 69→69 diff 50→39 num +0 line +0 rows -2/+0 mixed
+      ! line rows of the original lost: dev_init 1 row; dev_probe net.c:260  (2 lost, 0 regained; rows the original does not have: 0 new, 1 gone) - …
   app_v3   net_open   ← app_v1   no improvement (na=6 same=7 worse=19); missing-member 4 (opened 1, …)
 ```
 * `na` 는 컴파일하지 않고 거른 후보다: 대상 판에 그 이름(함수·전역·매크로·구조체 멤버)이 없거나, 지역 변수 선언이 따라오지 않거나, 중괄호·`@N` 이 맞지 않는다. **사유의 이름이 그 판에 정말 없는지**(다른 이름으로 있는지)를 보고, 있으면 그 이름으로 바꿔 손으로 옮긴다.
 * `no improvement` 줄은 그 판에 옮길 것이 없다는 뜻이 아니라 **글 그대로는 안 된다**는 뜻이다 — 사유가 `missing-*` 뿐이면 판 고유 차이, `worse` 만 있으면 그 판은 다른 꼴이 맞는 것.
 * `line +1` 로 나온 match 는 코드는 맞고 줄 표 한 곳이 다른 것 — 반영한 뒤 그 판의 원본 줄 표에 맞춰 줄 나눔만 손본다.
+* `line` 은 **일치 함수만** 센다. 아직 불일치인 함수의 줄 표는 `rows -L/+N` 으로 본다(행 = 줄 표에 코드가 있는 소스 줄 `파일:줄`): L = 원본에 있고 지금 소스에도 코드가 있던 줄 가운데 후보에서 코드가 없어지는 줄 수, N = 원본에 없는 줄에 코드가 새로 생긴 수. L 이 0 이 아니면 `!` 줄에 잃는 행(`파일:줄`)이 나오고 판정이 `mixed` 가 된다(`--apply` 는 넘어간다) — 원천 판은 한 줄(`if (f() != 0)`)인데 이 판 원본은 두 줄(호출·비교)인 경우다. 코드 꼴만 가져오고 **줄은 이 판 원본의 줄 표대로 다시 나눈다**(예: 호출 결과를 지역 변수에 받고 다음 줄에서 비교). apply-patch 도 같은 손실을 `warning: … line row(s) of the original lost` 로 알린다.
 * `--no-check`(전부 컴파일), `--no-helpers`, `--depth 0`(조합 끔)은 결과가 이상할 때 비교용.
 
 ## 결과 다루기

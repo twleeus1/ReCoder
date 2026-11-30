@@ -121,7 +121,7 @@ step-by-step walk-through to a byte-identical rebuild - is in [`examples/demo`](
 | `apply-patch` | apply a manual edit through the same gate; `--strict` adds the rules for unattended use (no `--force`, illusory gains and added calls rejected) |
 | `pat` | the pattern knowledge: `list`, `show`, `add`, and `search <word...>` (works without a project) |
 | `probe` | branch-probability diagnosis (`__builtin_expect` sweeps in a scratch copy) and natural source forms that reproduce the found layout |
-| `crossport` | port a change that produced a match in one target to the same function in sibling targets - together with the inlined helpers it calls, with line pins moved to the sibling's numbering; candidates the sibling cannot compile are reported as not applicable, with the reason, and candidates that drop something the sibling's original does (a call, a string, a constant argument) as risky |
+| `crossport` | port a change that produced a match in one target to the same function in sibling targets - together with the inlined helpers it calls, with line pins moved to the sibling's numbering; candidates the sibling cannot compile are reported as not applicable, with the reason, and candidates that drop something the sibling's original does (a call, a string, a constant argument) as risky; a candidate that loses line rows the sibling's original has (two statements joined on one line) is named with those rows and is not `better` |
 | `audit`, `prov` | re-check applied changes; label each function `confirmed / bytes-only / unverified` |
 | `export`, `import` | snapshot of the state database |
 | `scrub-list`, `scrub-check` | build a forbidden-word list from binaries and check a tree for leaks before publishing |
@@ -276,8 +276,16 @@ read-only call is stopped (`submit_patch` is never interrupted).
   differences that never pass through a register value (arithmetic structure, type widths) are
   invisible to it. Its path facts (which call always follows which, which comparison decides a call)
   see calls and block fills only, and react to the way the compiler merges or splits branches.
-- `probe` uses one probability per translation unit, and GCC 4.6 has no
-  `--param builtin-expect-probability` (only the fixed 0/1 settings are tried there).
+- `probe` uses one probability per translation unit. GCC before 4.9 has no
+  `--param builtin-expect-probability`: there only the compiler's own `__builtin_expect` setting
+  (practically never / always) is tried, unless `caps.expect_patch` of the toolchain names its
+  compiler proper (`cc1`, `cc1plus`) - then the same sweep runs with a diagnostic copy of it whose
+  `__builtin_expect` hit rate is changed (in the scratch copy; the toolchain is not written to).
+- The line-table count (`line`) covers functions whose code matches. For the others the source
+  lines that have line rows are compared with the original as a set (`rows -lost/+new`; addresses,
+  row counts and discriminators follow the block layout and are left out): a line of the original
+  that a candidate leaves without code is reported and keeps it from being judged `better`, but in
+  a function that still differs in code a line can also lose its code through that difference.
 - Comparing linked file against linked file (units without `.o` files) has no relocations to go by;
   address words are then masked by guess and reported as such.
 - The pattern library records where each effect was confirmed (`gcc`, `arch` in

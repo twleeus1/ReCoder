@@ -5,7 +5,10 @@ Keys read from the target dict (T): mount (absolute path inside the container), 
 
   tc = toolchain.get(name)
   tc.compile(T, w, cu, extra='')  -> (w/out/<cu>.o | None, error text | None)      work directory w = copy of the target root
-  tc.caps                         -> dict(expect_prob = --param builtin-expect-probability is supported, dumps = table of dump option names)
+  tc.caps                         -> dict(expect_prob = --param builtin-expect-probability is supported, dumps = table of dump option names,
+                                          expect_patch = [host paths of the compiler proper cc1 / cc1plus] for a compiler without that option:
+                                          the option is then carried out with a diagnostic copy whose __builtin_expect hit rate is patched)
+  tc.expect_mode(T, cu)           -> ('param' | 'patch' | 'fixed', why not) - how probe can set a branch probability with this compiler
   tc.describe()                   -> dict(name, kind, cc, cxx, image ...)  - attached verbatim to the evidence of a verdict
 New toolchain: derive from Toolchain, fill in command()/run() and add it to KINDS (or register an instance with register())."""
 from .base import Toolchain, REG, register, get, DUMPS_DEFAULT

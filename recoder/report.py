@@ -97,7 +97,9 @@ def target_feats(rep, t):
     if not core.feat(t, 'lines'): rep.lim('coverage', '%s: the original has no debug information, so there is no line-table comparison (the line metric is always 0)' % t)
     if core.feat(t, 'numgap') == 'order': rep.lim('coverage', '%s: the num metric is the function order inside the .o (%s) instead of numbered-symbol gaps' % (t, 'funcorder'))
     if not core.feat(t, 'dwarf'): rep.lim('coverage', '%s: scan cannot see functions missing from a CU - status estimates them from the address range of user code' % t)
-    if not core.tc(t).caps.get('expect_prob'): rep.lim('toolchain', '%s: this toolchain (%s) has no --param builtin-expect-probability, so probe cannot sweep probabilities (only the fixed __builtin_expect 0/1)' % (t, d['name']))
+    mode, why = core.tc(t).expect_mode()
+    if mode == 'fixed': rep.lim('toolchain', '%s: this toolchain (%s) has no --param builtin-expect-probability, so probe cannot sweep probabilities (only the fixed __builtin_expect 0/1; caps.expect_patch would allow the sweep with a patched copy of the compiler proper) - %s' % (t, d['name'], why))
+    elif mode == 'patch': rep.lim('toolchain', '%s: this toolchain (%s) has no --param builtin-expect-probability; probe sweeps probabilities with a diagnostic copy of the compiler proper whose __builtin_expect hit rate is patched (caps.expect_patch) - one hit rate per compile, every __builtin_expect of the CU moves with it' % (t, d['name']))
 
 # ---------------------------------------------------------------- evidence and limitations per command
 def attach(rep, a, ret=None):
@@ -156,6 +158,9 @@ def attach(rep, a, ret=None):
         ev_fcmp(rep); lim_fcmp(rep)
         rep.ev('diag', 'in a diagnostic copy __builtin_expect(!!(cond), 0|1) is put on each conditional branch and --param builtin-expect-probability=N swept; only that CU is compiled and the diff lines of the wanted function and the CU match count compared',
                probs=ret.get('probs'), jobs=ret.get('jobs'))
+        if ret.get('expect') == 'patch': rep.ev('diag', 'this compiler has no --param builtin-expect-probability: the option is carried out by a copy of the compiler proper in the work directory whose __builtin_expect hit rate (one number of its predictor table) is N per cent, put first with -B; the compiler\'s own setting is tried as well and shown as 0 / 100. The toolchain is not written to',
+                                                control=ret.get('control'))
+        if ret.get('expect') == 'fixed': rep.lim('toolchain', 'only the compiler\'s own __builtin_expect setting (shown as 1 / 99) was tried: %s' % ret.get('expect_why'))
         if ret.get('natural') is not None: rep.ev('diag', 'natural-form candidates are scored the same way without diagnostic markers (default options) - a match can go straight to apply / apply-patch')
         rep.lim('approx', 'the probability N is one per CU: combinations of different probabilities per branch are not seen (the combination search pairs two branches at the same N). __builtin_expect distributes over && and ||, so operand branches are tried separately')
         rep.lim('coverage', 'branches whose condition spans several lines or sits in a macro, the ternary operator and switch are not diagnosed. Diagnostic markers exist only in the copy and are rejected by the apply path')
@@ -167,6 +172,8 @@ def attach(rep, a, ret=None):
         rep.ev('source', 'applicability check before compiling: %d candidate(s) counted as na (a name, struct member or local declaration the destination does not have; unbalanced braces; a pin that cannot be honoured)' % (ret.get('na') or 0), reasons=(ret.get('reasons') or {}).get('na'))
         rep.ev('diag', 'only that CU is compiled from the carried-over copy and compared with the baseline; improvements (better) only are reported. Applying goes through apply-patch (full build in a copy, lint semantic check, marker check)')
         rep.ev('semantic', 'a candidate judged better / mixed is compared with the baseline by lint: when a function that does not match gains A/B items (a string or call of the original is gone, a new global) or stops passing a constant argument the original passes, it is reported as risky with those items (found[].semantic) and never applied')
+        rep.ev('bytes', 'line tables: `line` counts the functions whose code matches and whose line table differs; for every function the source lines that have line rows (file:line - addresses, row counts and discriminators left out) are compared with the original as a set, and a candidate that leaves a line of the original without code which the current sources have code for is mixed at best, with the lines named (found[].rows, found[].rows_lost)')
+        rep.lim('approx', 'in a function whose code differs a line can also lose its code through the code difference itself (a statement folded into another, two exits merged), not only through a line break; rows of other functions of the CU are compared by count and a digest, not by name')
         rep.lim('approx', 'text-level porting: a hunk lands only where the neighbouring lines are the same (white space ignored). The semantic check sees what lint sees in the one compiled CU (strings, calls, constants, globals, constant arguments) - a candidate it lets through is still checked by the lint gate of --apply / apply-patch on the full build')
         rep.lim('approx', 'the applicability check reads declarations by their shape, without preprocessing: it calls a candidate na only for names the source target declares in its own sources, so a candidate it lets through can still fail to compile (counted as error, by reason), and --no-check compiles everything')
         rep.lim('coverage', 'only functions of the same (base) name are paired, with the helpers found through their calls (three levels). Differences that come from the compiler version while the function text is already equal are not portable')

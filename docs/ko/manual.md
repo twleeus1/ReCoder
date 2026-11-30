@@ -93,6 +93,7 @@ recoder scrub-list <원본…> -o 목록 ; recoder scrub-check <폴더…> [--wo
 ### 채점과 판정
 채점은 CU 전체 일치 수(fcmp: match + align), 대상 함수의 정규화 diff 줄 수, 번호 심볼 간격 불일치(`tools/numsyms`), 줄 표 불일치 함수 수
 (`tools/linetable`)로 한다. CU 일치 수가 줄면 worse, 늘면 better, 같으면 함수 diff 감소 + 번호·줄 표 악화 없음 = better(악화 동반은 mixed).
+줄 표 불일치 함수 수는 코드가 일치하는 함수만 세므로, 불일치 함수까지 포함해 **원본에 코드가 있는 줄을 후보가 잃는지**(줄 표 행, 10절)도 악화로 본다.
 같은 소스(해시)는 `cache` 표로 재컴파일하지 않는다(캐시 키에 비교기 판이 들어간다).
 **illusory(착시)**: CU 일치만 +1 이고 '새로 일치한 함수' 중 변형이 본문을 바꾼 함수가 없으며 대상 diff 도 안 줄었으면 뒤 함수의 정렬 nop·리터럴 풀
 정렬 효과일 뿐이다 → 후보·빔에서 뺀다. 빔: 함수별 상위 후보 3개의 2개·3개 조합.
@@ -196,7 +197,16 @@ GOT 칸 순서는 diff(sym). 재배치 없는 워드는 그대로 비교한다. 
 5. 자연형 후보를 진단 표기 없이 채점: 가드·반환·비교·switch 계열 패턴 + 중첩 중복 가드 · 죽은 부정 가드(순수식만).
 판정: `probability-cause` / `probability-partial` / `not-probability`, 일치하는 자연형이 있으면 `+natural`.
 **진단 표기는 반영할 수 없다** — 반영 경로가 `[diag] markers` 가 새로 든 변경을 거부한다(`--force` 로도 통과 안 됨).
-한계: 확률 N 은 CU 전체에 하나, GCC 4.6 은 `--param` 이 없어 0/1 두 가지만, 여러 줄 조건·삼항·switch 는 대상 아님.
+`--param builtin-expect-probability` 가 없는 컴파일러(GCC 4.9 앞 — "invalid parameter" 로 거부한다)는 `__builtin_expect` 의 확률이 컴파일러 본체의 예측 표에
+든 적중률 하나(99.96 %)로 고정이다. 이때 probe 는 둘 중 하나로 돈다(출력 첫 줄의 `probabilities …`, JSON `expect`):
+* `patch` — 툴체인 `caps.expect_patch` 에 컴파일러 본체(`cc1`·`cc1plus`, 호스트 경로)를 적어 두면, 작업 폴더 사본에 **적중률 숫자 하나만 N % 로 바꾼 진단용 사본**을
+  만들어 `-B` 로 앞세워 같은 훑기를 한다(`tools/expectpatch` — 예측 표를 내용으로 찾는다: "__builtin_expect" 이름의 주소 뒤에 적중률·플래그가 오고 표가 "combined" 로
+  시작; 나머지 바이트는 그대로라 다른 코드 생성은 같다). 컴파일러 자체 설정도 함께 시험해 `0`·`100` 칸으로 보인다(GCC 4.6 은 0.04 %·99.96 % — 본체에서 읽은 값을 출력에 적는다; 1 %·99 % 와 결과가 다를 수 있다).
+  표기 없는 소스를 각 N 으로 컴파일한 대조(`control`)가 기준선과 다르면 `! control: …` 줄이 나온다 — 그 함수에 이미 `__builtin_expect`(매크로·인라인된 헤더 코드)가
+  있어 훑기가 그것까지 움직인다는 뜻이다. 툴체인 폴더는 읽기만 하고, 이 사본으로 만든 것은 결과물이 아니다.
+* `fixed` — `caps.expect_patch` 가 없거나 표를 못 찾으면 컴파일러 자체 설정 둘(`1`·`99` 칸)만 시험하고, 그 까닭과 설정 방법을 `!` 줄로 낸다. 확률 창이 없으므로
+  조합 힌트는 내지 않는다(`prediction-combination hints: not available`). 이때는 `--dump` 의 예측 확률과 자연형 후보로 판단한다.
+한계: 확률 N 은 CU 전체에 하나(그 CU 의 모든 `__builtin_expect` 가 같이 움직인다), 여러 줄 조건·삼항·switch 는 대상 아님.
 
 ## 10. crossport — 판 사이 이식
 한 대상에서 일치로 반영된 변경을 같은 묶음(`[families]`)의 다른 대상의 같은 이름 함수에 시험한다(예: `libnet_v1` → `libnet_v2`, 컴파일러 판이 달라도 됨).
@@ -227,12 +237,23 @@ GOT 칸 순서는 diff(sym). 재배치 없는 워드는 그대로 비교한다. 
   `line-pin`(`@N` 을 줄 생성기가 맞출 수 없음). 두 판 어디에도 선언이 없는 이름(라이브러리 함수·시스템 매크로)은 컴파일러에 맡긴다. `--no-check` 는 전부 컴파일.
   남은 컴파일 오류도 사유별로 요약한다(`undeclared` `no-member` `syntax` `type` `line-pin` …).
 * **조합**: 함수와 헬퍼 각각의 가장 좋은 후보를 합치고(bundle), 그 뒤 줄 묶음을 하나씩 더해 좋아지는 동안 계속한다(`--depth` 단계, 0 = 끔).
+* **줄 표 행**: `line +N` 은 **코드가 일치하는 함수** 가운데 줄 표가 다른 것의 수라, 아직 일치하지 않는 함수의 줄 표는 거기 잡히지 않는다(후보가 두 줄을 한 줄로
+  합쳐 원본의 행을 잃어도 `line +0`). 그래서 함수마다 **줄 표에 행이 있는 소스 줄**(`파일:줄` — 주소·줄마다의 행 수·판별자는 블록 배치를 따라 달라지므로 뺀다)의
+  집합을 원본과 견준다: `rows -L/+N` 의 L 은 원본에 있고 지금 소스에도 코드가 있던 줄 가운데 후보에서 코드가 없어지는 줄 수, N 은 원본에 없는 줄에 코드가 새로 생긴 수.
+  L 이 0 이 아니면 `! line rows of the original lost: 함수 행, …` 줄에 행을 적고, 판정은
+  better 가 아니라 **mixed** 다(`--apply` 는 넘어간다). 묻는 함수는 행 이름까지, 그 함수를 인라인한 호출자 같은 다른 함수는 수만(`함수 2 rows`) 보인다.
+  이런 후보는 원천 판과 이 판의 줄 나눔이 다른 것이다(원천은 `if (f() != 0)` 한 줄, 이 판 원본은 호출 줄·비교 줄 둘) — 코드 꼴은 가져오되 이 판 원본의 줄 표에 맞춰
+  줄을 다시 나눈다. `apply`·`apply-patch` 도 전체 빌드 전후를 같은 방법으로 견줘 `warning: N line row(s) of the original lost - …` 를 낸다(거부는 아님, JSON `rows_lost`).
+  같은 점수면 행이 원본에 가까운 후보가 앞선다. JSON 은 `found[].rows{lost, back, new, gone, funcs}`·`found[].rows_lost`. `run` 의 후보 줄에도 잃는 행이 붙는다.
+  한계: 코드가 다른 함수에서는 줄 나눔이 아니라 코드 차이 때문에(문장이 다른 줄 코드에 합쳐짐, 두 출구가 하나로 합쳐짐) 줄의 코드가 없어질 수도 있다 — 행 이름을 보고 판단한다.
 * 개선이 없는 (대상, 함수)는 `no improvement (na=… same=… worse=…); 사유` 한 줄로 왜 못 옮겼는지 보인다. JSON 은 `stats` `na` `reasons` `unported`.
 
 ## 11. 툴체인 플러그인
 `recoder/toolchain/` 은 로컬·Docker·Wine 공통 인터페이스(`compile(T, w, cu, extra)` · `command()` · `caps` · `describe()`)만 갖고 프로젝트 값이 없다.
 `docker` 는 작업 폴더를 원본 절대 경로(`mount`)에 붙여 디버그 정보의 경로를 재현하고, `wine` 은 Windows 용 크로스 컴파일러를 Docker 안 Wine 으로 돌린다
-(`script` 는 이미 있는 래퍼를 부른다). `caps.expect_prob` 가 false 인 툴체인(GCC 4.6)은 probe 가 확률을 훑지 못한다.
+(`script` 는 이미 있는 래퍼를 부른다). `caps.expect_prob` 가 false 인 툴체인(GCC 4.9 앞)은 `--param` 으로 확률을 훑지 못한다 — `caps.expect_patch` 에 컴파일러 본체를
+적어 두면 플러그인이 `--param builtin-expect-probability=N` 을 "적중률 N 인 진단용 사본을 작업 폴더에 쓰고 `-B` 로 앞세움"으로 바꿔 실행한다(`expect_mode()` 가
+`param`·`patch`·`fixed` 중 무엇인지와 안 되는 까닭을 알려 준다, 9절).
 
 ## 12. 근거·한계, 스냅샷, 계약, 금지어 검사
 * 모든 판정·보고 명령은 근거(어떤 바이트/명령/심볼/빌드/기록 비교로 판정했는지)와 한계(가림·근사·범위·툴체인)를 붙인다. 실제 값에서 만든다.
@@ -260,4 +281,4 @@ GOT 칸 순서는 diff(sym). 재배치 없는 워드는 그대로 비교한다. 
 `cli.py`(명령), `config.py`(설정 로더), `core.py`(어댑터·컴파일·채점·함수 위치), `fcmp.py`(비교기), `lint.py`(의미 대조), `search.py`(실행기·기준선·
 전체 빌드·백업), `patterns.py` + `knowledge/patterns.toml`(변형과 지식), `probe.py`, `crossport.py`, `audit.py`, `prov.py`, `status.py`,
 `guards.py`(진단 표기 검사·엄격 규칙), `report.py`(근거·한계·JSON), `snapshot.py`, `contracts.py`, `env.py`(빌드 환경 파악), `scrub.py` + `knowledge/scrub_allow.toml`,
-`toolchain/`(플러그인), `tools/`(linepad·linetable·numsyms·funcorder), `mcp/`(MCP 서버), `selftest.py` + `tests/`(+ `tests/fixtures/demo`). 예제 프로젝트는 저장소의 `examples/demo`.
+`toolchain/`(플러그인), `tools/`(linepad·linetable·numsyms·funcorder·expectpatch), `mcp/`(MCP 서버), `selftest.py` + `tests/`(+ `tests/fixtures/demo`). 예제 프로젝트는 저장소의 `examples/demo`.

@@ -36,7 +36,7 @@
 | `image` | docker·wine: 이미지 이름 |
 | `exe`, `mount`, `volumes`, `env` | wine: 도구 경로 틀(`{tool}` 자리), 작업 폴더를 붙일 경로, 추가 볼륨, 환경 변수 |
 | `script` | script: `<script> <도구> <인자…>` 로 부를 래퍼 |
-| `caps` | `expect_prob`(`--param builtin-expect-probability` 지원 여부), `dumps`(덤프 옵션 이름: fnsplit·inline·ira·profile) |
+| `caps` | `expect_prob`(`--param builtin-expect-probability` 지원 여부 — GCC 4.9 부터 있다), `expect_patch`(그 옵션이 없는 컴파일러의 본체 `cc1`·`cc1plus` 의 호스트 경로 목록: probe 가 작업 폴더에 `__builtin_expect` 적중률만 바꾼 진단용 사본을 만들어 `-B` 로 앞세운다 — 툴체인 폴더는 읽기만), `dumps`(덤프 옵션 이름: fnsplit·inline·ira·profile) |
 | `note` | 판정 근거에 붙는 설명 |
 
 ## [template.<이름>]

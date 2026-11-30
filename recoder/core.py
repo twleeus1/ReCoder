@@ -127,18 +127,67 @@ def _orig_lines(t):
         pickle.dump(R, open(c + '.tmp%d' % os.getpid(), 'wb')); os.replace(c + '.tmp%d' % os.getpid(), c)
     _LRD[t] = R; return R
 
-def _linebad(t, o, fns):
+ROWS_KEEP = 48          # per function: the lines that differ are kept by name up to this many, beyond that only counted
+ROWS_VERSION = 1        # form of the `rows` of a compile result (search.evaluate scores a cached result of another form again)
+
+def _rowset(R, K, a, s, main):
+    """The source lines that function [a, a+s) has line rows for, as a set of '[file:]line' (the name of a file listed in main is
+    omitted, as in linetable.fmt). Addresses, the number of rows per line and the discriminators are left out: they follow the block
+    layout, so they differ wherever the code differs - which lines have code at all does not, it follows the line breaks of the source."""
+    import bisect
+    out = set(); a &= ~1; i = bisect.bisect_left(K, a)                 # (a Thumb symbol carries bit 0)
+    while i < len(R) and R[i][0] < a + s:
+        ad, f, ln, dd, st = R[i]; i += 1; out.add('%s%d' % ('' if f in main else f + ':', ln))
+    return out
+
+def _rowsort(rows):
+    """Row names in the order of file and line number."""
+    return sorted(rows, key=lambda x: (x.rpartition(':')[0], int(x.rpartition(':')[2])))
+
+def row_digest(miss):
+    """Short digest of a list of row names (what the short form of row_diff keeps of the missing rows)."""
+    return hashlib.sha1('\n'.join(_rowsort(miss)).encode()).hexdigest()[:8]
+
+def row_diff(A, B, named=True):
+    """Two row sets (original, rebuilt) -> None when they agree, else
+      named:  [rows missing in the rebuild, rows the original does not have, [missing row...] | None, [surplus row...] | None]
+              (the rows by name while they are few - ROWS_KEEP - else only the counts)
+      else:   [rows missing, rows the original does not have, digest of the missing rows]  (the short form kept for the functions nobody asked about)."""
+    miss = _rowsort(set(A) - set(B)); extra = _rowsort(set(B) - set(A))
+    if not miss and not extra: return None
+    if not named: return [len(miss), len(extra), row_digest(miss)]
+    few = len(miss) <= ROWS_KEEP and len(extra) <= ROWS_KEEP
+    return [len(miss), len(extra), miss if few else None, extra if few else None]
+
+def _linestate(t, o, ok, pairs=None, named=()):
+    """Line table of a rebuilt .o against the original -> (bad, rows).
+    bad  = the functions of ok (code matches) whose rows differ - compared row by row with the offsets (linetable.fmt).
+    rows = {function: row_diff} of every paired function whose row set (_rowset: the lines that have code) differs from the original's,
+           whether its code matches or not: the offsets of a function that differs cannot be compared, the lines it has rows for can -
+           a change that leaves a line of the original without code (two statements joined on one line) shows there.
+           pairs = {rebuilt symbol: (symbol in the original, its address, size)} from the comparer (a clone may carry another number
+           in the original); without it the functions of ok under their own names.
+           named = the functions whose rows are kept by name (True: all; clone numbers ignored), the others in the short form."""
+    from . import fcmp
     ds = tuple(TARGETS[t].get('line_defsym', ())); main = _line_main(t); thumb = feat(t, 'thumb_lines', False)
     Ro, Fo = _orig_lines(t); Ko = [r[0] for r in Ro]
     Rx = sorted(_lt.rows(o, ds), key=lambda r: r[0]); Fx = _lt.funcs(o, ds); Kx = [r[0] for r in Rx]
     bad = []
-    for f in fns:
+    for f in ok:
         if f not in Fo or f not in Fx: continue
         A = _lt.fmt(Ro, Ko, *Fo[f], main=main); B = _lt.fmt(Rx, Kx, *Fx[f], main=main)
         if thumb:   # Thumb odd addresses: drop the row where the end of a function (first row of the next one) shows up as s-1
             A = [x for x in A if not x.startswith('%d:' % (Fo[f][1] - 1))]; B = [x for x in B if not x.startswith('%d:' % (Fx[f][1] - 1))]
         if A != B: bad.append(f)
-    return bad
+    rows = {}; want = named if named is True else {fcmp.nclone(x) for x in named}
+    for f, (on, oa, osz) in (pairs if pairs is not None else {f: (f, None, None) for f in ok}).items():
+        if f not in Fx: continue
+        if on in Fo and (oa is None or (Fo[on][0] & ~1) == oa): a, s = Fo[on]
+        elif oa is not None and osz: a, s = oa, osz                   # a name several units define: the body the comparer paired
+        else: continue
+        d = row_diff(_rowset(Ro, Ko, a, s, main), _rowset(Rx, Kx, Fx[f][0], Fx[f][1], main), want is True or fcmp.nclone(f) in want)
+        if d: rows[f] = d
+    return bad, rows
 
 def fullname(names, short):
     """Turn a truncated name (prefix) back into the full symbol."""
@@ -154,22 +203,27 @@ def is_ok(state):
     """Is the function verdict 'code matches' (MATCH = same bytes, ALIGN = only alignment / padding differs)."""
     return state in ('MATCH', 'ALIGN')
 
-def score(t, o, cu, fns=(), lines=True):
-    """Whole CU: matches/total, per function (orig, rec, state), numgap, functions with line-table differences, diff of the wanted functions.
+def score(t, o, cu, fns=(), lines=True, rownames=None):
+    """Whole CU: matches/total, per function (orig, rec, state), numgap, functions with line-table differences (linebad: matching
+    functions, row by row; rows: every function, the rows it lacks / has too many - _linestate; by name for the wanted functions fns, or
+    for rownames when given - True = all), diff of the wanted functions.
     The verdict comes from fcmp (the one comparer). state: MATCH / ALIGN (alignment only - counted as match) / DIFF / RENUM (same code, only the clone number differs - not counted as match).
     'Copies of another CU' of weak symbols (foreign) and functions absent from the original are left out. match = MATCH + ALIGN, exact = MATCH only."""
     from . import fcmp
     r = fcmp.compare_obj(orig(t), o)
-    funcs = {}; grades = {}
+    funcs = {}; grades = {}; pairs = {}
     for x in r['funcs']:
         if x['grade'] in ('missing', 'extra') or x.get('foreign'): continue
         st = 'RENUM' if x['renum'] else {'match': 'MATCH', 'align': 'ALIGN', 'diff': 'DIFF'}[x['grade']]
-        funcs[x['name']] = (x['osize'], x['rsize'], st); grades[x['name']] = x.get('note') or ''
+        funcs[x['name']] = (x['osize'], x['rsize'], st); grades[x['name']] = x.get('note') or ''; pairs[x['name']] = (x['oname'], x.get('oaddr'), x['osize'])
     ok = [k for k, v in funcs.items() if is_ok(v[2])]
     res = dict(match=len(ok), total=len(funcs), funcs=funcs, numgap=_numgap(t, o, cu),
                exact=sum(1 for v in funcs.values() if v[2] == 'MATCH'), align=sum(1 for v in funcs.values() if v[2] == 'ALIGN'),
                notes={k: v for k, v in grades.items() if v}, unver=r['unver'])
-    res['linebad'] = _linebad(t, o, ok) if (lines and feat(t, 'lines')) else []
+    if lines and feat(t, 'lines'):
+        rel = fcmp.load(orig(t)).rel                     # a relocatable original: its addresses are those of the temporary link of linetable, not the comparer's
+        res['linebad'], res['rows'] = _linestate(t, o, ok, {k: (on, None if rel else oa, osz) for k, (on, oa, osz) in pairs.items()}, fns if rownames is None else rownames)
+    else: res['linebad'] = []; res['rows'] = {}
     if feat(t, 'weakpass', False):          # names of weak symbols (inline / template copies) - used when the target is looked at as a whole (search.baseline)
         R = fcmp.load(o); res['weak'] = sorted({x['name'] for x in r['funcs'] if 'si' in x and R.syms[x['si']][5] == 'STB_WEAK'})
     res['fdiff'] = {}

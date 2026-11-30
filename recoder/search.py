@@ -63,7 +63,9 @@ def evaluate(job):
         from . import lint; h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|lint%d' % (fcmp.VERSION, lint.VERSION))
     c = core.db().execute('select result from cache where hash=?', (h,)).fetchone()
     if c:
-        r = json.loads(c[0]); r['cached'] = True; return h, r
+        r = json.loads(c[0])
+        if 'error' in r or r.get('rowsv') == core.ROWS_VERSION or not core.feat(t, 'lines'): r['cached'] = True; return h, r
+        # (a result stored before the line rows were kept, or with another form of them: scored again and stored under the same key)
     w = '%s/work/%s/v_%s_%d' % (SP, t, h, os.getpid())
     shutil.rmtree(w, ignore_errors=True)
     subprocess.run(['cp', '-al', base, w], check=True)
@@ -82,7 +84,7 @@ def evaluate(job):
         else:
             s = core.score(t, o, cu, fns)
             r = dict(match=s['match'], total=s['total'], numgap=s['numgap'], line=len(s['linebad']),
-                     linebad=s['linebad'], fdiff=s['fdiff'], exact=s['exact'], align=s['align'], notes=s['notes'],
+                     linebad=s['linebad'], rows=s['rows'], rowsv=core.ROWS_VERSION, fdiff=s['fdiff'], exact=s['exact'], align=s['align'], notes=s['notes'],
                      funcs={k: v for k, v in s['funcs'].items()})
             if 'weak' in s: r['weak'] = s['weak']
             if sem:
@@ -212,9 +214,52 @@ def fill_diff_lines(t, J=8):
 
 # ---------------------------------------------------------------- search
 def key(r, fn):
+    """(rank of a compile result - larger is better, diff lines of function fn). The rank: CU matches, diff of fn, numbered-symbol gaps,
+    functions with a line-table difference, and last the line rows that differ from the original over all functions (row_dist)."""
     fd = r.get('fdiff', {}).get(fn); d = fd[2] if fd else 10 ** 6
-    st = r.get('funcs', {}).get(fn); m = 1 if (st and core.is_ok(st[2])) else 0
-    return (r['match'], -d, -r['numgap'], -r['line']), d
+    return (r['match'], -d, -r['numgap'], -r['line'], -row_dist(r)), d
+
+def row_dist(r):
+    """Line rows of a compile result that differ from the original: rows missing + rows the original does not have, over all functions."""
+    return sum(v[0] + v[1] for v in (r.get('rows') or {}).values())
+
+def rows_delta(b, r):
+    """What a candidate r does to the line rows against the baseline b, per function. A row here is a source line that has code
+    ('[file:]line', core._rowset - no addresses), so functions whose code differs are covered, which the count of line-table
+    differences `line` is not.
+    -> dict(lost = rows of the original that the baseline has and the candidate has not, back = rows of the original the candidate
+    regains, new / gone = rows the original does not have that appear / disappear, funcs = {function: dict(lost=[row...], back=[row...],
+    new=n, gone=n)} for the functions that changed). The rows are named where both results keep them by name (the wanted functions);
+    elsewhere the counts are compared and a row is written '?' (equal counts with another digest = at least one lost and one regained).
+    Empty counts when either result carries no rows."""
+    out = dict(lost=0, back=0, new=0, gone=0, funcs={})
+    rb, rr = b.get('rows'), r.get('rows')
+    if rb is None or rr is None or 'funcs' not in r: return out
+    link = relink(b.get('funcs') or {}, r['funcs'])
+    nm = lambda v, i: v[i] if (len(v) == 4 and v[i] is not None) else None
+    dg = lambda v: v[2] if len(v) == 3 else (core.row_digest(v[2]) if v[2] is not None else None)
+    for fb in sorted(k for k, v in link.items() if k in rb or v in rr):
+        fr = link[fb]; x = rb.get(fb) or [0, 0, [], []]; y = rr.get(fr) or [0, 0, [], []]; d = dict(lost=[], back=[], new=0, gone=0)
+        if nm(x, 2) is not None and nm(y, 2) is not None:
+            d['lost'] = [k for k in y[2] if k not in x[2]]; d['back'] = [k for k in x[2] if k not in y[2]]
+        else:
+            n = y[0] - x[0]; d['lost' if n > 0 else 'back'] += ['?'] * abs(n)
+            if n == 0 and y[0] and dg(x) is not None and dg(y) is not None and dg(x) != dg(y): d['lost'].append('?'); d['back'].append('?')
+        if nm(x, 3) is not None and nm(y, 3) is not None:
+            d['new'] = len([k for k in y[3] if k not in x[3]]); d['gone'] = len([k for k in x[3] if k not in y[3]])
+        else: n = y[1] - x[1]; d['new' if n > 0 else 'gone'] += abs(n)
+        if d['lost'] or d['back'] or d['new'] or d['gone']:
+            out['funcs'][fr] = d; out['lost'] += len(d['lost']); out['back'] += len(d['back']); out['new'] += d['new']; out['gone'] += d['gone']
+    return out
+
+def rows_text(rd, n=3):
+    """rows_delta -> one line naming the rows of the original that are lost, per function (the first n functions); '' when none is lost."""
+    fs = [(f, d) for f, d in rd['funcs'].items() if d['lost']]
+    if not fs: return ''
+    def one(f, d):
+        named = [x for x in d['lost'] if x != '?']
+        return '%s %s' % (core.base_name(f), (', '.join(named[:8]) + (' …' if len(named) > 8 else '')) if named else '%d row%s' % (len(d['lost']), 's' if len(d['lost']) > 1 else ''))
+    return '; '.join(one(f, d) for f, d in fs[:n]) + (' … (+%d functions)' % (len(fs) - n) if len(fs) > n else '')
 
 def new_matches(b, r):
     """Functions that did not match in the baseline and are MATCH after the variant (symbol names; .part/.constprop numbers ignored)."""
@@ -235,16 +280,19 @@ def touched_funcs(t, files, F, names):
 def classify(b, r, fn, touched=None):
     """touched: newly matching functions that the variant edited (None = the old rule). When only the CU match count rises and no edited
     function newly matches (and the function diff did not shrink either) the result is 'illusory' - an effect of alignment nops /
-    literal-pool alignment of the functions that follow."""
+    literal-pool alignment of the functions that follow.
+    A smaller diff is 'better' only when nothing else moves away from the original - the numbered-symbol gaps, the line tables of the
+    matching functions, and the line rows of any function (rows_delta: a row of the original that is lost) - else 'mixed'."""
     if 'error' in r: return 'error', None
     kb, db_ = key(b, fn); kr, dr = key(r, fn)
     if r['match'] < b['match']: return 'worse', dr
     if r['match'] > b['match']:
         if touched is None or touched or dr < db_: return 'better', dr
         return 'illusory', dr
+    lost = rows_delta(b, r)['lost']                  # lines of the original the candidate leaves without code (also in functions that do not match: `line` counts matching functions only)
     if dr < db_:
-        return ('better' if (r['numgap'] <= b['numgap'] and r['line'] <= b['line']) else 'mixed'), dr
-    if dr == db_ and (r['numgap'] < b['numgap'] or r['line'] < b['line']) and r['numgap'] <= b['numgap'] and r['line'] <= b['line']:
+        return ('better' if (r['numgap'] <= b['numgap'] and r['line'] <= b['line'] and not lost) else 'mixed'), dr
+    if dr == db_ and (r['numgap'] < b['numgap'] or r['line'] < b['line']) and r['numgap'] <= b['numgap'] and r['line'] <= b['line'] and not lost:
         return 'better', dr
     return 'same' if dr == db_ else 'worse', dr
 
@@ -357,9 +405,11 @@ def run(t, fns=None, J=12, beam=3, pats=None, quiet=False, combos=True):
         b = B[byf[fn][0]]; bd = key(b, fn)[1]
         L.sort(key=lambda x: x[0], reverse=True)
         for k, v, r, c in L[:5]:
-            print('  %-28s %-48s CU %d→%d  diff %d→%d  num %+d line %+d %s%s' % (
+            rd = rows_delta(b, r)
+            print('  %-28s %-48s CU %d→%d  diff %d→%d  num %+d line %+d %s%s%s' % (
                 core.base_name(fn)[:28], v.name[:48], b['match'], r['match'], bd, key(r, fn)[1],
-                r['numgap'] - b['numgap'], r['line'] - b['line'], c, ' (risky)' if getattr(v, 'risky', False) else ''))
+                r['numgap'] - b['numgap'], r['line'] - b['line'], c, ' (risky)' if getattr(v, 'risky', False) else '',
+                (' · line rows of the original lost: ' + rows_text(rd)) if rd['lost'] else ''))
     return good, stats, dt, len(jobs)
 
 def combine(t, files, fn, names):
@@ -384,7 +434,8 @@ def resolve(t, f):
 # ---------------------------------------------------------------- full-build check and adoption
 def fullbuild(t, root, lint=False):
     """Run the build script in root (the target directory or a copy; build settings of the target) -> matches per CU, link size, IDENTICAL.
-    With lint=True the semantic state per function (audit.state_of: grade + lint A/B items) is put into res['lint'] (for the apply gate audit.gate)."""
+    With lint=True the semantic state per function (audit.state_of: grade + lint A/B items) is put into res['lint'] (for the apply gate audit.gate)
+    and the line rows per CU that differ from the original into res['rows'] ({CU: dict(rows, funcs)} - rows_lost)."""
     bd = core.C.build_dir; out = root + '/' + bd; shutil.rmtree(out, ignore_errors=True)
     B = TARGETS[t]['build']; env = core.build_env()
     fm = dict(root=root, out=bd if B['out'] == 'rel' else out)            # out='rel': a toolchain whose wrapper mounts only the current directory -> relative path
@@ -395,12 +446,14 @@ def fullbuild(t, root, lint=False):
     lib = out + '/' + core.product(t)
     if not os.path.exists(lib): return dict(error=(r.stdout + r.stderr)[-400:])
     res = dict(size=os.path.getsize(lib), identical=open(lib, 'rb').read() == open(core.orig(t), 'rb').read(), cu={})
-    tot = 0; lines = 0; num = 0
+    tot = 0; lines = 0; num = 0; rows = {}
     for cu in TARGETS[t]['cus']:
         o = out + '/%s.o' % cu
-        s = core.score(t, o, cu)
+        s = core.score(t, o, cu, rownames=True if lint else None)
         res['cu'][cu] = (s['match'], s['total'], s['numgap'], len(s['linebad'])); tot += s['match']; lines += len(s['linebad']); num += s['numgap']
+        rows[cu] = dict(rows=s['rows'], funcs=s['funcs'])
     res['match'] = tot; res['line'] = lines; res['numgap'] = num
+    if lint: res['rows'] = rows                      # (for the apply path - rows_lost; left out of the plain result that `verify` prints)
     if lint:
         try:
             from . import audit; res['lint'] = audit.state_of(t, {cu: out + '/%s.o' % cu for cu in TARGETS[t]['cus']})
@@ -423,6 +476,17 @@ def verify_copy(t, F=None, lint=False):
             for f, s in F.items(): open(core.srcroot(t, root) + '/' + f, 'w').write(s)
         status.copy_aux(V, TARGETS[t].get('aux', ()))
         return fullbuild(t, root, lint=lint)
+
+def rows_lost(b, v):
+    """Line rows of the original that a full build v loses against the full build b (fullbuild results) -> (number, text naming them per
+    function) - (0, '') when none. For the apply path: `line` counts functions whose code matches, the rows also cover the others."""
+    n = 0; txt = []
+    for cu, x in (b.get('rows') or {}).items():
+        y = (v.get('rows') or {}).get(cu)
+        if not y: continue
+        rd = rows_delta(x, y)
+        if rd['lost']: n += rd['lost']; txt.append(rows_text(rd))
+    return n, '; '.join(txt)
 
 def lint_gate(b, v):
     """Compare the semantic state of the full builds before (b) and after (v) -> (functions that moved away [(function, new items)], number that came closer, JSON for attempts).

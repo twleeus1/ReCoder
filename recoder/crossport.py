@@ -29,6 +29,12 @@ Combination: the best candidates of the wanted function and of its helpers are j
 while the result gets better (`--depth` steps).
 Scoring is search.evaluate (compile only that CU in a copy) + search.judge. Only improvements are reported, nothing is applied - a
 command is printed. `--apply` goes through the regular apply-patch path (full build in a copy, lint semantic check, marker check, backup, re-verification).
+Line tables: `line +N` counts the functions whose code matches and whose line table differs, so it says nothing about a function that
+does not match yet. `rows -L/+N` does: per function the source lines that have line rows (file:line - addresses, the number of rows
+and the discriminators left out, they follow the block layout) are compared with those of the original as sets, L = lines of the
+original that have code in the current sources and none in the candidate, N = lines with code that the original has none for. A
+candidate that loses rows is `mixed` at best (never `better`, so --apply skips it) and names them: the source variant breaks its
+lines differently there (one statement on one line where this original has two).
 Semantic check: a candidate judged better / mixed is compiled once more with the lint facts taken and compared with the baseline
 (lint.moved_away). When a function that does not match gains lint A/B items - a string or call of the original is gone, a global
 the original does not have appears - or stops passing a constant argument that the original passes, the candidate is `risky`
@@ -657,7 +663,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
             ncomb += len(batch); score(batch)
             batch = []
             for k, es in grow.items():                              # hunks that change nothing on their own (line breaks, declarations): all of them together
-                same = [e['atom'] for e in es if e.get('key') == start[k]['key']]
+                same = [e['atom'] for e in es if (e.get('key') or ())[:4] == start[k]['key'][:4]]     # (the code-level part of the rank: line rows may move with a line break)
                 if len(same) < 2: continue
                 have = {it['en']: (it, set(ks), form) for it, ks, form in start[k]['parts']}
                 for it, h in same:
@@ -673,9 +679,12 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     for e in E:
         if not good(e): continue
         T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; r = e['r']; c = e['c']; st = verdict_in(r, fnT, b)[1]
+        rd = search.rows_delta(b, r)                             # line rows against the baseline, also of functions that do not match (`line` counts matching functions only)
         found.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), cu=cu, src=c['src'], via=e['via'], when=c['when'], label=c['label'], hunk=e['lab'], preview=e['pv'],
                           judge=e['cls'], ok=core.is_ok(st), cu_before=b['match'], cu_after=r['match'], diff_before=search.key(b, fnT)[1], diff_after=e['dr'],
                           num_d=r['numgap'] - b['numgap'], line_d=r['line'] - b['line'], newmatch=[core.src_name(T, k) for k in e['nm']], helpers=sorted({it['en'] for it, ks, form in e['parts'] if it['c'].get('hname')}),
+                          rows=dict(lost=rd['lost'], back=rd['back'], new=rd['new'], gone=rd['gone'], known='rows' in r and 'rows' in b and core.feat(T, 'lines'),
+                                    funcs={core.base_name(f): d for f, d in rd['funcs'].items()}), rows_lost=search.rows_text(rd),
                           semantic=e.get('sem') or [], _mods=e['mods'], _key=e['key'], hash=e['h']))
     found.sort(key=lambda x: (x['judge'] != 'better', bool(x['semantic']), not x['ok'], x['target'], x['name'], tuple(-v for v in x['_key'])))
     # for the same (target, function) the best one gets the command, the others are counted as 'more'
@@ -695,10 +704,13 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     if nar: out('  not applicable %d (not compiled): %s' % (sum(nar.values()), _reasons(nar)))
     if err: out('  compile errors %d: %s' % (sum(err.values()), _reasons(err)))
     for x in res:
-        out('  %-16s %-30s ← %-16s [%s %s] %s  CU %d→%d diff %d→%d num %+d line %+d %s%s' % (
+        rw = x['rows']
+        out('  %-16s %-30s ← %-16s [%s %s] %s  CU %d→%d diff %d→%d num %+d line %+d %s%s%s' % (
             x['target'], x['name'][:30], x['src'], x['via'], x['hunk'], 'match' if x['ok'] else 'better', x['cu_before'], x['cu_after'], x['diff_before'], x['diff_after'],
-            x['num_d'], x['line_d'], x['judge'], ' (+%d more candidates)' % x['others'] if x['others'] else ''))
+            x['num_d'], x['line_d'], ('rows -%d/+%d ' % (rw['lost'], rw['new'])) if rw['known'] else '', x['judge'], ' (+%d more candidates)' % x['others'] if x['others'] else ''))
         out('      change: %s' % x['preview'][:200]); out('      from: %s %s' % (x['when'], x['label']))
+        if rw['lost']: out('      ! line rows of the original lost: %s  (%d lost, %d regained; rows the original does not have: %d new, %d gone) - the line breaks of the source variant differ here: check them against the line table of this original' % (
+            x['rows_lost'], rw['lost'], rw['back'], rw['new'], rw['gone']))
         for fn, ks in x['semantic'][:4]: out('      moves away from the original: %s - %s' % (core.base_name(fn), audit.fmt_keys([tuple(k) for k in ks])))
         out('      %s' % x['cmd'])
     unported = []

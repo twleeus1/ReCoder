@@ -161,26 +161,34 @@ def p_apply(a):
     S_ = lambda x: {k: x.get(k) for k in ('match', 'line', 'numgap', 'size', 'identical')}
     print('now match %d line %d num %d size %d -> variant match %d line %d num %d size %d%s' % (
         b['match'], b['line'], b['numgap'], b['size'], v['match'], v['line'], v['numgap'], v['size'], ' IDENTICAL' if v['identical'] else ''))
+    RL = dict(rows_lost=_rows_warn(b, v))
     lw, lb, lj = search.lint_gate(b, v)
-    if not _lint_ok(t, fn, a.variant, b, v, lw, lb, lj, a.force): return dict(applied=False, reason='lint-rejected', before=S_(b), after=S_(v))
+    if not _lint_ok(t, fn, a.variant, b, v, lw, lb, lj, a.force): return dict(applied=False, reason='lint-rejected', before=S_(b), after=S_(v), **RL)
     osz = os.path.getsize(core.orig(t))
     better = v['identical'] or v['match'] > b['match'] or (v['match'] == b['match'] and (
         (v['line'] <= b['line'] and v['numgap'] <= b['numgap'] and (v['line'], v['numgap']) != (b['line'], b['numgap'])) or
         ((v['line'], v['numgap']) == (b['line'], b['numgap']) and abs(v['size'] - osz) < abs(b['size'] - osz))))
     ca = search.call_added(F0, F)
-    if ca and not a.force: print('not applied: function calls were added (%s) - behaviour may change (risky). Check, then --force' % ','.join(ca)); return dict(applied=False, reason='call-added', before=S_(b), after=S_(v))
+    if ca and not a.force: print('not applied: function calls were added (%s) - behaviour may change (risky). Check, then --force' % ','.join(ca)); return dict(applied=False, reason='call-added', before=S_(b), after=S_(v), **RL)
     if v['match'] < b['match'] or not (better or a.force):
-        print('not applied (no improvement)'); return dict(applied=False, reason='no-improvement', before=S_(b), after=S_(v))
+        print('not applied (no improvement)'); return dict(applied=False, reason='no-improvement', before=S_(b), after=S_(v), **RL)
     bak = search.backup(t); print('backup', bak)
     for f, s in mods.items(): open(core.srcroot(t) + '/' + f, 'w').write(s)
     r = search.fullbuild(t, core.tdir(t))
     if 'error' in r or r['match'] < b['match']:
         _revert(t, bak, mods)
-        print('reverted', r.get('error', r.get('match'))); return dict(applied=False, reason='reverted', before=S_(b), after=S_(v))
+        print('reverted', r.get('error', r.get('match'))); return dict(applied=False, reason='reverted', before=S_(b), after=S_(v), **RL)
     db().execute('insert into attempts(target,func,pattern,src_hash,cu_before,cu_after,result,at,lint) values(?,?,?,?,?,?,?,?,?)',
                  (t, fn, a.variant, '', b['match'], r['match'], 'applied' + (':lint-forced' if lw else ''), core.now(), lj)); db().commit()
     print('applied: total match %d->%d, line %d->%d, num %d->%d, size %d' % (b['match'], r['match'], b['line'], r['line'], b['numgap'], r['numgap'], r['size']))
-    return dict(applied=True, reason='applied', backup=bak, before=S_(b), after=S_(r))
+    return dict(applied=True, reason='applied', backup=bak, before=S_(b), after=S_(r), **RL)
+
+def _rows_warn(b, v):
+    """Apply path: say so when the edit loses line rows the original has (also in functions that do not match, which `line` does not count). A warning, not a rejection."""
+    from . import search
+    n, txt = search.rows_lost(b, v)
+    if n: print('warning: %d line row(s) of the original lost - %s (the edit is not rejected for it: check the line breaks against the line table of the original)' % (n, txt))
+    return n
 
 def _log_diag(t, fn, what):
     """Record an apply that was rejected for diagnostic markers in attempts as 'diag-rejected'."""
@@ -278,9 +286,11 @@ def p_apply_patch(a):
     if 'error' in v or 'error' in b:
         print('build error', v.get('error') or b.get('error')); return dict(applied=False, reason='build-error', files=sorted(mods), error=(v.get('error') or b.get('error'))[-400:], broken='edit' if 'error' not in b else 'current sources')
     S_ = lambda x: {k: x.get(k) for k in ('match', 'line', 'numgap', 'size', 'identical')}; G = {}
-    R_ = lambda ok, why, aft=None, **kw: dict(dict(applied=ok, reason=why, files=sorted(mods), before=S_(b), after=S_(aft or v), **kw), **({'gates': G} if strict else {}))
+    RL = {}
+    R_ = lambda ok, why, aft=None, **kw: dict(dict(applied=ok, reason=why, files=sorted(mods), before=S_(b), after=S_(aft or v), **RL, **kw), **({'gates': G} if strict else {}))
     print('now match %d line %d num %d size %d -> edit match %d line %d num %d size %d%s' % (
         b['match'], b['line'], b['numgap'], b['size'], v['match'], v['line'], v['numgap'], v['size'], ' IDENTICAL' if v['identical'] else ''))
+    RL['rows_lost'] = _rows_warn(b, v)
     fn = resolve(t, a.func) if a.func else '(manual)'
     lw, lb, lj = search.lint_gate(b, v)
     def log(res):

@@ -5,7 +5,7 @@ without it they are skipped. The example directory itself is never written to. r
 import os, hashlib
 from . import demo
 
-TITLE = 'example project end to end (env verify · status · semantic state of a candidate · run · apply · apply-patch · revert · byte-identical finish)'
+TITLE = 'example project end to end (env verify · status · semantic state and line rows of a candidate · run · apply · apply-patch · revert · byte-identical finish)'
 P = {}                       # the scratch project shared by the steps (they run in order)
 SINGLE = 'single_return@goto'; SPLIT = 'cond_split@and:if_(idx_>=_0_&&_idx_<_n)_return_'
 
@@ -59,6 +59,29 @@ def x3b_candidate_semantic_state():
     assert d['fix'] == [] and d['match'][2] == d['match'][0] + 1 and d['match'][1] == d['match'][0], (d['fix'], d['match'])       # kind_label matches after the string fix
     assert demo.src_state(_p()) == P['base']
 
+ROWS = r"""import json
+from recoder import core, search
+b = core.base_dir('demo'); F = search.read_src('demo'); src = F['codec.c.src']; fn = 'store_rec'
+job = lambda text: search.evaluate(('demo', 'codec', {'codec.c.src': text} if text != src else {}, (fn,), '', b))[1]
+two = src.replace('r->flags = clamp_to(n, 0, 255) & 0xff;', 'r->flags = (int)fold16(p, 0) & 0xff;')        # closer to the original: the right callee, one argument still off
+one = two.replace('\tr->buf = p;\n\tr->len = n;\n', '\tr->buf = p; r->len = n;\n\n')                    # the same code with two statements of the original on one line
+base = job(src); r2 = job(two); r1 = job(one); c = lambda r: list(search.classify(base, r, fn)); rd = search.rows_delta(base, r1)
+print(json.dumps(dict(ok=two != src and one != two, base=[base['line'], base['fdiff'][fn][2], base['rows'].get(fn)], two=[r2['line'], c(r2), r2['rows'].get(fn)], one=[r1['line'], c(r1), r1['rows'].get(fn)],
+                      delta=[rd['lost'], rd['back'], rd['new'], rd['gone'], rd['funcs']], text=search.rows_text(rd), short=base['rows'].get('find_slot'), rank=search.key(r2, fn)[0] > search.key(r1, fn)[0], again=job(one).get('cached', False))))
+"""
+
+def x3c_candidate_line_rows():
+    """A candidate that brings a function closer but puts two statements of the original on one line: the function does not match, so the
+    count of line-table differences stays (line +0) - the rows of the function show the lost row, and the candidate is mixed, not better."""
+    import sys, json, subprocess
+    r = subprocess.run([sys.executable, '-c', ROWS], cwd=_p(), env=demo.child_env(_p()), capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stderr[-600:]
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert d['ok'] and d['base'] == [0, 6, None] and d['two'] == [0, ['better', 1], None], (d['base'], d['two'])                 # the rows of store_rec are those of the original
+    assert d['one'] == [0, ['mixed', 1], [1, 0, ['77'], []]] and d['delta'] == [1, 0, 0, 0, {'store_rec': dict(lost=['77'], back=[], new=0, gone=0)}] and d['text'] == 'store_rec 77', (d['one'], d['delta'])
+    assert d['short'] and len(d['short']) == 3 and d['short'][:2] == [1, 1] and d['rank'] and d['again'], d                      # other functions: counts and a digest; the result is cached with its rows
+    assert demo.src_state(_p()) == P['base']
+
 def x4_forced_regression_is_reverted():
     """A forced edit that lowers the match count is written, rebuilt in place, found worse and reverted from the backup: sources are byte-identical afterwards."""
     p = _p(); patch = p + '/regress.patch'
@@ -107,7 +130,7 @@ def x8_identical_finish():
     d = demo.cli(p, 'cmp', 'demo', 'find_slot', 'reset_all'); assert d['result']['count']['match'] == 2 and {x['cu'] for x in d['result']['funcs']} == {'codec'}, d['result']
     d = demo.cli(p, 'log', 'demo', '(manual)'); assert d['exit'] == 0
 
-TESTS = [x1_env_verify, x2_status_baseline, x3_scan_todo_lint, x3b_candidate_semantic_state, x4_forced_regression_is_reverted, x5_run_finds_variants, x6_apply_variants, x7_patches_to_identical, x8_identical_finish]
+TESTS = [x1_env_verify, x2_status_baseline, x3_scan_todo_lint, x3b_candidate_semantic_state, x3c_candidate_line_rows, x4_forced_regression_is_reverted, x5_run_finds_variants, x6_apply_variants, x7_patches_to_identical, x8_identical_finish]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.example_dir():
