@@ -54,16 +54,14 @@ def code(L):
     """Lines -> [(original index, line with white space normalised)] - @N lines and blank lines skipped."""
     return [(i, re.sub(r'\s+', ' ', l.strip())) for i, l in enumerate(L) if l.strip() and not l.startswith('@')]
 
-def linenos(L):
-    """Line number each line of a .src text gets in the generated source (None for the '@N' pin lines themselves)."""
-    out = []; n = 0
-    for l in L:
-        if l.startswith('@'):
-            try: n = int(l[1:].split()[0]) - 1
-            except (ValueError, IndexError): pass
-            out.append(None)
-        else: n += 1; out.append(n)
-    return out
+def linenos(L, t=None, f=None):
+    """Line number each line of a source text gets in the generated source (None for the '@N' pin lines themselves, and for a blank
+    line the line generator deletes). With the target t and the file name f the text is numbered by the line generator of that target
+    (core.line_map): in a stretch that overflows, lines move up behind the blank lines it deletes and the lines it joins. Without
+    them - a text that belongs to no file - by the pins alone: the line after '@N' is line N."""
+    if t is not None and f is not None: return core.line_map(t, f, L).gen
+    from .tools import linepad
+    return linepad.approx(L)
 
 # ---------------------------------------------------------------- what a target declares (for helpers and the applicability check)
 _INFO = {}
@@ -215,7 +213,7 @@ def backup_changes(S, only=None, any_state=False, helpers=False, ok=None):
             for name, (a, b) in _funcs_at(LB, changed, names).items():
                 ra = core.find_func(LA, name)
                 if not ra or LA[ra[0]:ra[1] + 1] == LB[a:b + 1]: continue
-                after = LB[a:b + 1]; nob = nob or linenos(LB)
+                after = LB[a:b + 1]; nob = nob or linenos(LB, S, f)
                 rc = core.find_func(cur.get(f, '').split('\n'), name) if f in cur else None
                 live = bool(rc) and [x[1] for x in code(cur[f].split('\n')[rc[0]:rc[1] + 1])] == [x[1] for x in code(after)]
                 for fn in ([name] if name in ok else []) + callers.get(name, []):
@@ -242,14 +240,14 @@ def current_changes(S, T, only=None, any_state=False, helpers=False, ok=None, ba
         a_ = [x[1] for x in code(cs.L)]; b_ = [x[1] for x in code(ct.L)]; name = core.src_name(S, ok[basen])
         if a_ != b_ and difflib.SequenceMatcher(None, b_, a_, autojunk=False).ratio() < SIM: continue      # a different function that merely shares the name (e.g. the main of each program)
         if a_ != b_:                                         # (when the text is already the same the difference comes from the compiler, the surrounding code - or a helper)
-            out.append(dict(src=S, name=name, file=cs.fname, before=ct.L, after=cs.L, after_no=linenos(cs.all)[cs.a:cs.b + 1], when='now', via='current', label=lab, live=True))
+            out.append(dict(src=S, name=name, file=cs.fname, before=ct.L, after=cs.L, after_no=linenos(cs.all, S, cs.fname)[cs.a:cs.b + 1], when='now', via='current', label=lab, live=True))
         if not helpers: continue
         for h in helpers_of(name, si, own):
             ps = _locate(si, h); pt = _locate(ti, h)
             if not ps or not pt: continue
             A = ps[1][ps[2]:ps[3] + 1]; B = pt[1][pt[2]:pt[3] + 1]
             if [x[1] for x in code(A)] == [x[1] for x in code(B)]: continue
-            out.append(dict(src=S, name=name, hname=h, file=ps[0], before=B, after=A, after_no=linenos(ps[1])[ps[2]:ps[3] + 1], when='now', via='current', label=lab + ' (helper)', live=True))
+            out.append(dict(src=S, name=name, hname=h, file=ps[0], before=B, after=A, after_no=linenos(ps[1], S, ps[0])[ps[2]:ps[3] + 1], when='now', via='current', label=lab + ' (helper)', live=True))
     return out
 
 # ---------------------------------------------------------------- carrying over
@@ -530,7 +528,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
                 if not pos: continue
                 fname, all_lines, a, b = pos; L = all_lines[a:b + 1]
                 chk = (lambda N, L=L, c=c, ti=ti, si=si: precheck(L, N, c['after'], ti, si)) if check else None
-                cands, H = candidates(L, c['before'], c['after'], maxc, linenos(all_lines)[a:b + 1], c.get('after_no'), chk)
+                cands, H = candidates(L, c['before'], c['after'], maxc, linenos(all_lines, T, fname)[a:b + 1], c.get('after_no'), chk)
                 if cands:
                     form0 = FORMS[max(FORMS.index(x['form']) for x in cands)]          # the form closest to the source that this change has
                     dead = {x['ks'][0] for x in cands if len(x['ks']) == 1 and (x['na'] or '').split(':')[0] in ('missing-identifier', 'missing-member')}       # hunks no combination makes applicable

@@ -47,6 +47,8 @@ recoder audit / prov                    반영 이력 재검사 / 출처 표시(
 * 기본 배치(`layout = "src"`): `<소스>/<대상>/src/` 에 편집본을 두고(줄 고정 표시 `@N` 이 든 `.src` 포함), 생성물은 `dest` 규칙이 정한 폴더로 간다.
 * flat 배치(`layout = "flat"`): 소스가 대상 폴더에 바로 있다.
 * `.src` 파일의 `@N` 줄은 "다음 내용이 생성물의 N번째 줄에 온다"는 표시다 — 디버그 정보의 줄 번호를 원본에 맞춘다(linepad 방식은 config.md).
+  그래서 `.src` 의 줄 번호와 컴파일러가 세는 줄 번호는 다르다. 도구가 대는 줄(probe 의 `L<n>`·`--dump` 의 `line`, lint 의 로그 줄 번호, crossport·run 의 `rows`)은 모두
+  컴파일러가 세는 줄이고, probe 는 `.src` 줄이 다르면 `(src N)` 을 함께 적는다(manual.md 9장 "줄 번호").
 
 ## 판정 등급(fcmp)
 `match` 바이트 일치(재배치 자리는 가리킨 대상이 같아야 함) · `align` 정렬 nop·리터럴 풀 패딩만 다름 · `diff` 명령이 다름 ·

@@ -1,5 +1,6 @@
 """Package tests - they run without fixtures: probe (finding branches, inserting markers, natural forms, prediction combination, dump
-reading, the three ways a probability reaches a compiler and the patched copy of a compiler proper), rejection of diagnostic markers on
+reading, the three ways a probability reaches a compiler and the patched copy of a compiler proper, the line numbers of a source with
+'@N' pins and #line directives), rejection of diagnostic markers on
 apply, crossport porting rules (pins, applicability, helpers), line rows per function, locks between processes, finding class member functions, toolchain plug-ins (a real
 compile with local, command assembly for docker / wine), linepad methods, the configuration loader, the forbidden-word check with its
 allow list, environment detection helpers, evidence / limitations / JSON, the contract document.
@@ -59,8 +60,11 @@ def g3_natural_forms():
     v = list(probe.nat_dup_nested(ctx, B[1])); assert v and v[0].lines[6].endswith('{ if (a > 3 && p != NULL) {') and v[0].lines[8].strip() == '} }'
     v = list(probe.nat_dead_neg(ctx, B[0])); assert v and v[0].lines[5] == '\tif (a != -1) r = g(a);', v and v[0].lines[5]
     assert not list(probe.nat_dup_nested(ctx, B[5]))                       # a condition with a call is not duplicated
-    for nm, var, kind in probe.natural_variants(ctx, B):
+    probe.locate(ctx, B, core.line_map(None, ctx.fname, ctx.all, 'pad')); V = probe.natural_variants(ctx, B)
+    for nm, var, kind in V:
         assert not any(m in '\n'.join(var.lines or []) for m in C.diag_markers), nm
+    own = sorted(nm for nm, var, kind in V if kind == 'probe')            # named after the line of the branch as the compiler counts it (@12: `if (a == -1)` is line 13)
+    assert own and all(re.search(r'#L(13|15)$', nm) for nm in own) and any(nm.startswith('nat_dead_neg@') and nm.endswith('#L13') for nm in own), own
 
 def g4_ds_hints():
     """Prediction combination (DS) and combination hints: 28, 71 and 4 percent combine to 3.8 percent; a one-step change that lands in the 18-22 percent window is found."""
@@ -70,7 +74,7 @@ def g4_ds_hints():
     assert any(abs(v - 20.8) < 0.1 for v, how, c in hs) and all(18 < v < 22 for v, how, c in hs), hs
 
 def g5_profile_parse():
-    """Per-bb predictions and condition line numbers are read from a profile_estimate dump and mapped to src lines through the @N pins."""
+    """Per-bb predictions and condition line numbers are read from a profile_estimate dump and attached to the lines of the function by the (file, line) the compiler counts for them."""
     txt = ''';; Function f (f, funcdef_no=1)
 Predictions for bb 2
   DS theory heuristics: 3.8%
@@ -92,7 +96,11 @@ Predictions for bb 2
 '''
     info = probe.profile_info(txt, 'f', 'f')
     assert list(info) == [2] and info[2]['comb'] == 3.8 and info[2]['line'] == 13 and info[2]['heur'] == [('opcode values nonequal', 28.0), ('call', 71.0)], info
-    gl = probe.gen_lineno(SAMPLE); assert gl[3] == 12 and gl[4] == 13 and gl[0] == 1 and 2 not in gl, gl
+    gl = linepad.linemap('pad', '\n'.join(SAMPLE)); assert gl[3] == 12 and gl[4] == 13 and gl[0] == 1 and gl[2] is None, gl
+    ctx = _ctx(); lm = core.line_map(None, ctx.fname, ctx.all, 'pad')
+    assert probe.attach(ctx, lm, probe.by_line(info, lm)) == {}                                           # line 13 of another file (y.c) is not line 13 of x.c
+    info = probe.profile_info(txt.replace('/x/y.c', '/w/x.c'), 'f', 'f')
+    assert probe.attach(ctx, lm, probe.by_line(info, lm)) == {4: [dict(bb=2, comb=3.8, heur=[('opcode values nonequal', 28.0), ('call', 71.0)])]}      # index 4 of the function = line 5 of x.c.src = line 13 for the compiler
 
 def g6_diag_gate():
     """The apply path rejects diagnostic markers (no override): guards + the wiring in apply / apply-patch / crossport --apply."""
@@ -272,7 +280,7 @@ def g9_probe_two_branches():
         P = r['pairs']; assert P['stop'] == 'match' and P['tried'] < P['limit'] <= C.probe_max_combo and P['tried'] < P['of'] and P['tier'] == 0, P
         assert c['sets'][0]['hints']['window'] == [50, 64] and c['sets'][1]['hints']['window'] == [36, 50], (c['sets'][0]['hints'], c['sets'][1]['hints'])   # a marker keeps its side of 50 %
         assert any(h['how'] == 'replace loop exit 97% -> pointer 60%' for h in c['sets'][0]['hints']['found']) and any(h['how'] == 'replace loop exit 3% -> pointer 40%' for h in c['sets'][1]['hints']['found'])
-        assert 'two-branch combination: #%d L4 `a == -1` true 51~63%% + #%d L9 `r < a` true 37~49%% -> match, diff 0' % (ka, kf) in txt and 'markers #%d=1, #%d=0 at hit rate N=51~63' % (ka, kf) in txt, txt
+        assert 'two-branch combination: #%d L13 (src 5) `a == -1` true 51~63%% + #%d L18 (src 10) `r < a` true 37~49%% -> match, diff 0' % (ka, kf) in txt and 'markers #%d=1, #%d=0 at hit rate N=51~63' % (ka, kf) in txt, txt
         assert 'stopped at a match' in txt and 'hints for #%d of the combination (both branches at once) (window 50-64%%' % ka in txt and 'at true-probability 51~63% + ' in txt, txt
         both = [x for x in calls if len(x[0]) == 2]; assert both and all(len(x[0]) <= 2 for x in calls) and len(both) == P['tried'] + len(c['cells']) - sum(1 for x in both[:P['tried']] if dict(x[0]).keys() == {'a == -1', 'r < a'} and dict(x[0])['a == -1'] > 50 > dict(x[0])['r < a'])
         r, txt = go(combos=0); assert r['combo'] is None and r['pairs'] == dict(tried=0, of=r['pairs']['of'], limit=0, stop='limit', tier=None) and r['verdict'] == 'probability-partial' and 'limit 0' in txt, (r['pairs'], r['verdict'])
@@ -297,6 +305,176 @@ def g9_probe_two_branches():
         assert not any(N == 99 and (kq, 1) in (a, b) for _, a, b, N in plan2) and len(plan2) == len(plan) - 2 * (len({p_ for p_ in pairs if kq in p_}))
         assert probe._ptrue(1, 70, None) == 70 and probe._ptrue(0, 70, None) == 30 and probe._ptrue(1, None, (100, 0)) == 100 and probe._ptrue(0, None, (99, 1)) == 1
     finally: probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe.predicted = keep; probe.POOL.pop((t, 'x'), None)
+
+# A source with '@N' pins whose first stretch overflows: four blank lines too many in front of '@5', which the line generator deletes.
+# Every line behind them is four lines further up in the generated file than a count through the edited file says.
+PINNED = """/* dev.c - synthetic */
+#include "dev.h"
+static int limit = 8;
+static int count;
+
+
+
+
+@5
+int dev_cmd(unsigned int n, char **v, struct dev *d)
+{
+	if (d->type == 0)
+		return 0;
+	trace(n, v);
+	if (n == 0) return -1;
+@12
+	int on = 0;
+	int ch = parse(v[0]);
+	if (n > 2)
+		on = parse(v[2]);
+
+@20
+	if (ch <= limit)
+		dev_set(ch, on);
+	else {
+		report(d, "channel over\\n");
+		return -1;
+	}
+	return 0;
+}
+""".split('\n')
+# What the compiler says about it (profile_estimate dump): the conditional of each bb with the line it counts.
+PINNED_DUMP = """;; Function dev_cmd (dev_cmd, funcdef_no=3, decl_uid=4100, symbol_order=3)
+Predictions for bb 2
+  DS theory heuristics: 61.0%
+  combined heuristics: 61.0%
+  call heuristics: 71.0%
+  early return (on trees) heuristics: 39.0%
+Predictions for bb 3
+  DS theory heuristics: 61.0%
+  combined heuristics: 61.0%
+  call heuristics: 71.0%
+  early return (on trees) heuristics: 39.0%
+Predictions for bb 4
+  call heuristics: 29.0%
+  combined heuristics: 29.0%
+Predictions for bb 6
+  early return (on trees) heuristics: 39.0%
+  combined heuristics: 39.0%
+
+dev_cmd (unsigned int n, char * * v, struct dev * d)
+{
+  <bb 2>:
+  [%(b2)s:5] if (_3 == 0)
+    goto <bb 9>;
+  else
+    goto <bb 3>;
+
+  <bb 3>:
+  [%(b3)s:5] if (n_5(D) == 0)
+    goto <bb 9>;
+  else
+    goto <bb 4>;
+
+  <bb 4>:
+  [%(b4)s:5] if (n_5(D) > 2)
+    goto <bb 5>;
+  else
+    goto <bb 6>;
+
+  <bb 6>:
+  [%(b6)s:5] if (ch_9 <= limit.0_10)
+    goto <bb 7>;
+  else
+    goto <bb 8>;
+}
+"""
+def _pinned_dump(*where):
+    """The dump with the conditionals of bb 2, 3, 4 and 6 at the given lines (a number = that line of /w/dev/dev.c, or 'path : line')."""
+    s = PINNED_DUMP
+    for b, w in zip((2, 3, 4, 6), where): s = s.replace('%%(b%d)s' % b, w if isinstance(w, str) else '/w/dev/dev.c : %d' % w)
+    return s
+
+def g10_line_numbers():
+    """One numbering for every line probe names: the line as the compiler counts it. A branch gets the prediction of its own bb also behind
+    a stretch of '@N' pins that overflows and behind a #line directive; the line of the edited file is given next to it where it differs."""
+    L = PINNED; text = '\n'.join(L); r = core.find_func(L, 'dev_cmd'); idx = lambda frag: next(i for i, l in enumerate(L) if frag in l)
+    i_type, i_n0, i_n2, i_ch = idx('d->type == 0'), idx('n == 0'), idx('n > 2'), idx('ch <= limit')
+    # ---- the map is the generator: each line of the edited file is where the generated text has it, for every method that accepts the text
+    for m in ('trim', 'fit', 'fit-tail'):
+        G = linepad.METHODS[m](text).split('\n'); gl = linepad.linemap(m, text)
+        assert [gl[i] for i in (r[0], i_type, i_n0, i_n2, i_ch)] == [5, 7, 10, 14, 20] and gl[8] is None and gl[4:8] == [None] * 4, (m, gl)
+        assert all(g is None or g > len(G) or G[g - 1] == L[i] for i, g in enumerate(gl)), m
+    assert (i_n0 + 1, i_n2 + 1) == (15, 19)                                   # the lines of the edited file: not the numbers the compiler has for them
+    try: linepad.linemap('pad', text); raise AssertionError('pad accepted a passed line')
+    except linepad.LinepadError: pass
+    lm = core.line_map(None, 'dev.c.src', L, 'fit-tail')
+    assert lm.exact and not lm.same and lm.name == 'dev.c' and lm.cc[i_n0] == ('dev.c', 10) and lm.gen[i_n0] == 10 and lm.cc[8] is None
+    assert lm.label(i_n0) == 'L10' and lm.where(i_n0) == 'L10 (src 15)' and lm.where(0) == 'L1' and lm.back()[('dev.c', 14)] == [i_n2] and 'L = line of dev.c as compiled' in lm.legend() and '(src N) = its line in dev.c.src' in lm.legend()
+    lp = core.line_map(None, 'dev.c.src', L, 'pad')                           # a text the generator rejects: numbered by the pins alone, and said so
+    assert not lp.exact and 'already passed' in lp.why and lp.cc[i_n0] == ('dev.c', 10) and 'approximate' in lp.legend(), (lp.exact, lp.why)
+    # lines the generator joins share a line (fit: no blank line left to delete in front of '@4', so the two shortest neighbours are joined)
+    J = ['static int pick_one_of_two(int a)', '{ int nothing_to_see_here = 0;', '\tif (a) x();', '\tif (!a) y();', '@4', '\treturn 0;', '}']; jl = linepad.linemap('fit', '\n'.join(J))
+    assert jl == [1, 2, 3, 3, None, 4, 5] and linepad.fit('\n'.join(J)).split('\n')[2] == '\tif (a) x(); if (!a) y();' and linepad.approx(J) == [1, 2, 3, 4, None, 4, 5], jl
+    cj = PT.Ctx('demo', 'g', 'pick_one_of_two', 'j.c.src', J, 0, 6, {'j.c.src': '\n'.join(J)}, False); lj = core.line_map(None, 'j.c.src', J, 'fit')
+    aj = probe.attach(cj, lj, {('j.c', 3): [dict(bb=2, comb=50.0, heur=[]), dict(bb=3, comb=40.0, heur=[])], ('j.c', 4): [dict(bb=9, comb=1.0, heur=[])]})
+    assert {i: [q['bb'] for q in v] for i, v in aj.items()} == {2: [2, 3], 3: [2, 3], 5: [9]} and lj.back()[('j.c', 3)] == [2, 3], aj      # two branches on one line of the compiler: both get both (no telling them apart, so no hint)
+    t0 = next(iter(core.TARGETS)); assert crossport.linenos(J) == linepad.approx(J) and crossport.linenos(L, t0, 'dev.c.src')[i_n0] == core.line_map(t0, 'dev.c.src', L).gen[i_n0] == 10
+    assert crossport.linenos(L, t0, 'dev.c')[i_n0] == i_n0 + 1                # not a .src: the file is compiled as it is
+    # ---- #line: the compiler counts on from the directive, under the name it gives
+    P = ['int a;', '#line 300 "gen/table.y"', 'int b;', '/*', '#line 7', '*/', 'int c;', '# 40 "other.c" 2', 'int d;', '#line 90', 'int e;']
+    assert srctext.presumed(P) == [(None, 1), (None, 2), ('table.y', 300), ('table.y', 301), ('table.y', 302), ('table.y', 303), ('table.y', 304), ('table.y', 305), ('other.c', 40), ('other.c', 41), ('other.c', 90)], srctext.presumed(P)
+    assert srctext.presumed(['a', 'b', 'c'], [3, None, 4]) == [(None, 3), None, (None, 4)]
+    pl = core.line_map(None, 'p.c', P); assert not pl.same and pl.label(0) == 'L1' and pl.where(2) == 'table.y:300 (src 3)' and pl.back()[('other.c', 90)] == [10] and '#line directives applied' in pl.legend()
+    assert core.line_map(None, 'q.c', ['int a;', 'int b;']).same and core.line_map(None, 'q.c', ['int a;']).legend() == 'L = line of q.c'
+    # ---- the prediction of a branch is that of its own bb
+    ctx = PT.Ctx('demo', 'dev_cmd', 'dev_cmd', 'dev.c.src', L, r[0], r[1], {'dev.c.src': text}, False)
+    info = probe.profile_info(_pinned_dump(7, 10, 14, 20), 'dev_cmd', 'dev_cmd'); assert {b: d['line'] for b, d in info.items()} == {2: 7, 3: 10, 4: 14, 6: 20}, info
+    at = probe.attach(ctx, lm, probe.by_line(info, lm)); bbs = {i + ctx.a: [q['bb'] for q in v] for i, v in at.items()}
+    assert bbs == {i_type: [2], i_n0: [3], i_n2: [4], i_ch: [6]} and at[i_n0 - ctx.a] == [dict(bb=3, comb=61.0, heur=[('call', 71.0), ('early return', 39.0)])], bbs   # (counted through the edited file without going back at '@5', `n == 0` is on 14 - the line of `n > 2`, bb 4, 29 %)
+    B = probe.locate(ctx, probe.branches(ctx.L, ctx.ob), lm)
+    assert [(b['cond'], b['line'], b['src'], b['at'], b['file']) for b in B] == [('d->type == 0', 7, 12, 'L7 (src 12)', 'dev.c'), ('n == 0', 10, 15, 'L10 (src 15)', 'dev.c'), ('n > 2', 14, 19, 'L14 (src 19)', 'dev.c'), ('ch <= limit', 20, 23, 'L20 (src 23)', 'dev.c')], B
+    assert probe._dump_line(info[3], lm, lm.back()) == '10 (src 15)' and probe._dump_line(info[3], None, {}) == '10' and probe._dump_line(dict(line=None, file=None), lm, {}) == '?'
+    # the same function without pins (a plain .c): one numbering, nothing in brackets
+    N = [l for l in L if not l.startswith('@')]; rn = core.find_func(N, 'dev_cmd'); cn = PT.Ctx('demo', 'dev_cmd', 'dev_cmd', 'dev.c', N, rn[0], rn[1], {'dev.c': '\n'.join(N)}, False); ln = core.line_map(None, 'dev.c', N)
+    Bn = probe.locate(cn, probe.branches(cn.L, cn.ob), ln); assert [(b['line'], b['src'], b['at']) for b in Bn] == [(11, 11, 'L11'), (14, 14, 'L14'), (17, 17, 'L17'), (20, 20, 'L20')], Bn
+    an = probe.attach(cn, ln, probe.by_line(probe.profile_info(_pinned_dump(11, 14, 17, 20), 'dev_cmd', 'dev_cmd'), ln))
+    assert {i + cn.a + 1: [q['bb'] for q in v] for i, v in an.items()} == {11: [2], 14: [3], 17: [4], 20: [6]}, an
+    # behind a #line the dump names the other file: the branch is found there, not at the same number of this file
+    Q = N[:rn[0] + 5] + ['#line 500 "gen/rules.y"'] + N[rn[0] + 5:]; rq = core.find_func(Q, 'dev_cmd'); cq = PT.Ctx('demo', 'dev_cmd', 'dev_cmd', 'dev.c', Q, rq[0], rq[1], {'dev.c': '\n'.join(Q)}, False); lq = core.line_map(None, 'dev.c', Q)
+    Bq = probe.locate(cq, probe.branches(cq.L, cq.ob), lq); assert [(b['file'], b['line'], b['at']) for b in Bq][:2] == [('dev.c', 11, 'L11'), ('rules.y', 500, 'rules.y:500 (src 15)')] and Bq[2]['at'] == 'rules.y:503 (src 18)', Bq
+    dq = _pinned_dump(11, '/w/dev/gen/rules.y : 500', '/w/dev/dev.c : 503', 20)                                # bb 4 on line 503 of dev.c itself: not the branch on rules.y:503
+    aq = probe.attach(cq, lq, probe.by_line(probe.profile_info(dq, 'dev_cmd', 'dev_cmd'), lq)); assert [q['bb'] for q in aq[Bq[1]['i']]] == [3] and Bq[0]['i'] in aq and Bq[2]['i'] not in aq, aq
+    # ---- probe.run: the branch list, the verdict and the hints speak of that line and that prediction
+    import sqlite3
+    t = t0; fn = 'dev_cmd'; d_ = _tmp('ln_')
+    con = sqlite3.connect(':memory:'); con.execute('create table functions(target, cu, func, base, state)'); con.execute('insert into functions values(?,?,?,?,?)', (t, 'x', fn, fn, 'diff'))
+    class TC:
+        caps = dict(expect_prob=True, dumps=dict(profile='-fdump-tree-profile_estimate-details-lineno'))
+        def expect_mode(self, T=None, cu=None): return ('param', None)
+        def expect_own(self, T, cu): return None
+    def fake(job):
+        tt, cu, mods, fns, extra, base = job[:6]
+        m = re.search(r'builtin-expect-probability=(\d+)', extra); N_ = int(m.group(1)) if m else None
+        pr = {cond: (N_ if way == '1' else 100 - N_) for cond, way in re.findall(r'__builtin_expect\(!!\((.*?)\), (\d)\)', mods.get('dev.c.src', ''))}
+        d = 0 if 39 <= pr.get('n == 0', 61) <= 48 else 13                                # the function matches when the early return is taken a little less than half of the time
+        return 'h', dict(match=5 + (d == 0), total=9, numgap=0, line=0, linebad=[], rows={}, funcs={fn: (64, 64, 'MATCH' if d == 0 else 'DIFF')}, fdiff={fn: (64, 64, d)})
+    def dumped(tt, cu, flags, tag):
+        w = d_ + '/dump'; os.makedirs(w, exist_ok=True); open(w + '/dev.c.033t.profile_estimate', 'w').write(_pinned_dump(7, 10, 14, 20)); return w, dict(profile=w + '/dev.c.033t.profile_estimate'), None
+    keep = (probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe._dump_compile, core.src_name, probe._src_lines, core.line_map)
+    try:
+        probe.db = lambda: con; search.resolve = lambda _t, f: f; core.base_dir = lambda _t: '/nonexistent/base'; search.read_src = lambda _t, d=None: {'dev.c.src': text}; search.make_ctx = lambda _t, f, files: ctx
+        core.tc = lambda _t: TC(); search.evaluate = fake; search.pool = lambda jobs, J: [fake(j) for j in jobs]; probe._dump_compile = dumped; core.src_name = lambda _t, s: s
+        core.line_map = lambda _t, f, lines, method=None: keep[-1](None, f, lines, 'fit-tail')                 # (the method of the synthetic source, whatever the configured targets use)
+        out = []; res = probe.run(t, fn, J=1, natural=False, save=False, out=out.append); txt = '\n'.join(out)
+        e = {x['cond']: x for x in res['branches']}; b = res['best']
+        assert res['gen_file'] == 'dev.c' and res['file'] == 'dev.c.src' and res['lines'] == 'exact' and (b['cond'], b['line'], b['src_line'], b['file'], b['at']) == ('n == 0', 10, 15, 'dev.c', 'L10 (src 15)'), b
+        assert [(x['line'], x['src_line'], [q['bb'] for q in x['pred']]) for x in res['branches']] == [(7, 12, [2]), (10, 15, [3]), (14, 19, [4]), (20, 23, [6])], res['branches']
+        assert b['pred'] == [dict(bb=3, comb=61.0, heur=[('call', 71.0), ('early return', 39.0)])] and res['verdict'] == 'probability-cause' and min(b['p']) >= 39 and max(b['p']) <= 48, b
+        assert 'L10 (src 15) if     n == 0' in txt and 'prediction for the current source (bb 3): true 61%  <- call 71%, early return 39%' in txt and 'L = line of dev.c as compiled' in txt, txt
+        assert '`n == 0` at true-probability 39~48%, diff 13->0 (prediction for the current source 61%)' in txt, txt
+        h = res['hints']; assert h and h['current']['comb'] == 61.0 and any(x['how'] == 'remove call 71%' and x['p'] == 39.0 for x in h['found']) and 'now 61% = call 71% + early return 39%' in txt, h
+        probe._src_lines = lambda _t, _f: (lm, lm.back()); r2 = probe.dump(t, fn, out=lambda x: None)           # --dump names the same two numbers
+        assert r2['profile'][:2] == ['bb 2   line 7 (src 12) predicted true  61.0%  <- call 71%, early return 39%', 'bb 3   line 10 (src 15) predicted true  61.0%  <- call 71%, early return 39%'] and len(r2['profile']) == 4 and r2['line_note'].startswith('line = line of dev.c as compiled'), r2['profile']
+    finally:
+        probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe._dump_compile, core.src_name, probe._src_lines, core.line_map = keep
+        probe.POOL.pop((t, 'x'), None); shutil.rmtree(d_, ignore_errors=True)
 
 # ---------------------------------------------------------------- crossport
 BEF = ['int f(int a)', '{', '@20', '\tint i, n;', '\tfor (i = 0; i < a; i++) {', '\t\tn += i;', '\t}', '@30', '\tif (n) return 1;', '\treturn 0;', '}']
@@ -775,13 +953,15 @@ def i4_plugin_interface():
         finally: shutil.rmtree(d_, ignore_errors=True)
 
 def i6_linepad():
-    """Line pinning: the text after '@N' lands on line N. pad only fills, trim removes blank lines before, fit removes all blank lines and then joins lines, fit-tail starts with the blank lines at the end."""
+    """Line pinning: the text after '@N' lands on line N. pad only fills, trim removes blank lines before, fit removes all blank lines and then joins lines, fit-tail starts with the blank lines at the end; linemap says where each line went."""
     assert linepad.pad('a\n@4\nb\n') == 'a\n\n\nb\n'
     try: linepad.pad('a\nb\nc\n@2\nd\n'); raise AssertionError('a passed line was accepted')
     except linepad.LinepadError: pass
     assert linepad.trim('a\n\n\n@2\nb\n') == 'a\nb\n'
     assert linepad.fit('a\n\nb\n\nc\n@4\nd\n') == 'a\nb\nc\nd\n' and linepad.fit_tail('a\n\nb\n\nc\n@5\nd\n') == 'a\n\nb\nc\nd\n'
     assert linepad.fit('x = 1;\ny = 2;\n#if A\nz;\n@4\nd\n') == 'x = 1; y = 2;\n#if A\nz;\nd\n'            # preprocessor lines are not joined
+    assert linepad.linemap('fit-tail', 'a\n\nb\n\nc\n@5\nd\n') == [1, 2, 3, None, 4, None, 5, 6] and linepad.linemap('fit', 'x = 1;\ny = 2;\n#if A\nz;\n@4\nd\n') == [1, 1, 2, 3, None, 4, 5]   # where each line of the .src went: a deleted blank line nowhere, joined lines to one line
+    assert linepad.linemap('pad', 'a\n@4\nb\n') == [1, None, 4, 5] and linepad.approx(['a', '@4', 'b', '@x', 'c']) == [1, None, 4, None, 5]
     d_ = _tmp('lp_')
     try:
         open(d_ + '/a.src', 'w').write('a\n@3\nb\n')
@@ -973,7 +1153,7 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g10_line_numbers, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):

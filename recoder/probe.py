@@ -20,6 +20,11 @@
      duplicate guard and dead negated guard defined here) are scored without diagnostic markers, and the natural form that matches
      or gets as close is offered.
   --dump: summarise the part of the fnsplit / ipa-inline / IRA / profile_estimate dumps that concerns this function.
+Line numbers: every line named in the output (the branch list `#k L<n>`, the combination, the natural forms `...#L<n>`, the bb lines
+of --dump) is the line as the compiler counts it - the line of the generated file with its #line directives applied, which is the
+number in the dumps, in __LINE__ and in the line table of the original. Where the edited file has another number for that line (a
+.src with '@N' pins) it is given behind it as `(src N)`. core.line_map makes the map with the line generator of the target itself;
+the prediction of a branch is read from the dump through it (locate / predicted).
 Diagnostic markers are written to copies in the work directory only. The source tree is read only, and guards.check rejects the markers in the apply path."""
 import os, re, sys, json, glob, shutil, subprocess
 from . import core, search
@@ -52,7 +57,8 @@ def _const_cond(c):
 
 def branches(L, ob=0, limit=None):
     """Function lines L (@N lines included) -> [dict(k, i=index into L, a, b=column range of the condition, kind, cond, sub)].
-    Only if/while/for conditions that close on the same line (multi-line conditions, the ternary operator and switch are not covered)."""
+    Only if/while/for conditions that close on the same line (multi-line conditions, the ternary operator and switch are not covered).
+    i is a position in the text, not a line number anybody else uses: locate gives the branches their line numbers."""
     out = []
     for i in range(ob, len(L)):
         l = L[i]
@@ -83,6 +89,17 @@ def branches(L, ob=0, limit=None):
                 if y > x: out.append(dict(i=i, a=a + x, b=a + y, kind=kind + op, cond=l[a + x:a + y], sub=op))
     for k, br in enumerate(out): br['k'] = k
     return out[:limit] if limit else out
+
+def locate(ctx, brs, lm=None):
+    """Give the branches their line numbers (lm = core.line_map of the file of ctx) -> brs. Per branch:
+      line, file  the line as the compiler counts it and the name it has for the file (the generated file, or what a #line says)
+      src         the line in the edited file ctx.fname (1-based)
+      at          the label used in the output: 'L<line>', with ' (src <src>)' behind it where the two numbers differ"""
+    lm = lm or core.line_map(ctx.t, ctx.fname, ctx.all)
+    for b in brs:
+        i = ctx.a + b['i']; c = lm.cc[i] or (lm.name, i + 1)
+        b['file'], b['line'] = c; b['src'] = i + 1; b['at'] = lm.where(i)
+    return brs
 
 def inject(L, sets):
     """Apply sets = [(branch, direction 0|1)] to a copy of L (right to left within a line; of overlapping ranges the inner first). None when they cannot be combined."""
@@ -131,17 +148,19 @@ def nat_dead_neg(ctx, br):
 NATURAL = dict(nat_dup_nested=nat_dup_nested, nat_dead_neg=nat_dead_neg)
 
 def natural_variants(ctx, brs, pats=None):
-    """List of (name, Variant, kind='pattern'|'probe'): all existing patterns (NAT_PATTERNS) + the probe-only natural forms at the branch sites."""
+    """List of (name, Variant, kind='pattern'|'probe'): all existing patterns (NAT_PATTERNS) + the probe-only natural forms at the branch sites.
+    A probe-only form is named after the line of its branch as the compiler counts it (`...#L<line>`, the L of the branch list)."""
     out = []
+    if any('line' not in b for b in brs): locate(ctx, brs)
     for v in search.gen_variants(ctx, [p for p in (pats or NAT_PATTERNS) if p in PT.PATTERNS]): out.append((v.name, v, 'pattern'))
     seen = set()
     for br in brs:
         for nm, g in NATURAL.items():
             try:
                 for v in g(ctx, br) or ():
-                    name = '%s#L%d' % (v.name, br['i'])
+                    name = '%s#L%d' % (v.name, br['line'])
                     if name in seen: continue
-                    seen.add(name); v.site = '%s#L%d' % (v.site, br['i']); out.append((v.name, v, 'probe'))
+                    seen.add(name); v.site = '%s#L%d' % (v.site, br['line']); out.append((v.name, v, 'probe'))
             except Exception as e:
                 print('  ! natural %s: %r' % (nm, e), file=sys.stderr)
     return out
@@ -232,13 +251,14 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
     probs = sweep + ([None] if mode != 'param' else [])        # None = the compiler's own __builtin_expect setting (the only one in fixed mode, one more in patch mode)
     own = {'patch': (100, 0), 'fixed': (99, 1)}.get(mode)       # how that setting is written as a true-probability (99.96 % rounds to 100 next to a swept 99)
     ownp = (core.tc(t).expect_own(core.TARGETS[t], cu) if mode == 'patch' else None) or 99.96
-    brs = branches(ctx.L, ctx.ob, core.C.probe_max_branch)
+    lm = core.line_map(t, ctx.fname, ctx.all)                # line numbers: edited file -> generated file -> as the compiler counts
+    brs = locate(ctx, branches(ctx.L, ctx.ob, core.C.probe_max_branch), lm)
     if only: brs = [b for b in brs if b['k'] in only]
     brmap = {b['k']: b for b in brs}
     def extra(N): return ('--param builtin-expect-probability=%d' % N) if N is not None else ''         # (patch mode: the plug-in carries the option out with the patched copy)
     b0 = search.evaluate((t, cu, {}, (fn,), '', base))[1]; m0 = _metric(b0, fn)
     if m0 is None: raise SystemExit('baseline compile failed: %s' % b0.get('error'))
-    res = dict(target=t, func=fn, name=core.src_name(t, fn), cu=cu, file=ctx.fname, base=dict(ok=m0[0], diff=m0[1], cu_match=m0[2], cu_total=b0['total']),
+    res = dict(target=t, func=fn, name=core.src_name(t, fn), cu=cu, file=ctx.fname, gen_file=lm.name, lines='exact' if lm.exact else 'approximate: %s' % lm.why, base=dict(ok=m0[0], diff=m0[1], cu_match=m0[2], cu_total=b0['total']),
                probs=probs, expect=mode, toolchain=core.tc_name(t), nbranch=len(brs), branches=[], jobs=0)
     out('%s %s [%s] baseline: %s, diff %d lines, CU matches %d/%d · %d branches · probabilities %s' % (t, res['name'], cu, 'match' if m0[0] else 'differs', m0[1], m0[2], b0['total'], len(brs),
         {'param': ','.join(map(str, sweep)), 'patch': ','.join(map(str, sweep)) + ' + the compiler\'s own setting (patched copy of the compiler proper: no --param in this GCC)',
@@ -258,7 +278,8 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
         if err and all(m is None for m in ctl.values()): raise SystemExit('the diagnostic copy of the compiler proper does not compile this CU: %s' % err)
         if bad: out('  ! control: without any marker the function changes with the hit rate (%s) - it carries a __builtin_expect of its own (macro, inlined header code) that the sweep moves too; read the rows below against these' % (
             ' '.join('%d:%s' % (N, 'error' if m is None else ('M' if m[0] else m[1])) for N, m in sorted(bad.items()))))
-    try: pred = predicted(t, fn, cu, ctx)                 # the prediction the compiler gives each branch of the current source (profile_estimate dump)
+    if not lm.exact: out('  ! the line generator rejects %s (%s): the line numbers below are read from the pins alone and may be off behind a stretch that overflows' % (ctx.fname, lm.why))
+    try: pred = predicted(t, fn, cu, ctx, lm)             # the prediction the compiler gives each branch of the current source (profile_estimate dump)
     except Exception as e: pred = {}; out('  (baseline prediction probabilities unavailable: %r)' % (e,))
     # ---- 1) one branch at a time
     jobs = []; meta = []
@@ -281,7 +302,7 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
                 cells[p] = dict(ok=m[0], diff=m[1], cu=m[2], dir=d, N=N)
                 if _better(m, bb): bb = (not m[0], m[1], -m[2]); bk = (d, N)
         ps = [p for p, c in cells.items() if bb and (not c['ok'], c['diff'], -c['cu']) == bb]
-        e = dict(k=k, line=br['i'], kind=br['kind'], cond=br['cond'][:80], cells={str(p): cells[p] for p in sorted(cells)}, err=nerr, pred=pred.get(br['i']),
+        e = dict(k=k, line=br['line'], file=br['file'], src_line=br['src'], at=br['at'], kind=br['kind'], cond=br['cond'][:80], cells={str(p): cells[p] for p in sorted(cells)}, err=nerr, pred=pred.get(br['i']),
                  best=dict(ok=not bb[0], diff=bb[1], cu=-bb[2], dir=bk[0], N=bk[1], p=sorted(ps)) if bb else None)
         res['branches'].append(e)
         if bb and (best_all is None or bb < best_all): best_all = bb; best_key = (k, bk[0], bk[1])
@@ -307,18 +328,19 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
             if best_all is None or k_ < best_all: best_all = k_; best_key = (e['k'], d, N)
         rank = sorted([e for e in res['branches'] if e['best']], key=lambda e: (not e['best']['ok'], e['best']['diff'], -e['best']['cu']))
         if jobs: out('  fine sweep: %d settings (around the best probability of the top branches)' % len(jobs))
-    out('  best per branch (p = probability that the condition is true; baseline diff %d%s):' % (m0[1], "; 0 / 100 = the compiler's own __builtin_expect, %g / %g %%" % (round(100 - ownp, 2), ownp) if mode == 'patch' else ''))
+    out('  best per branch (p = probability that the condition is true; %s; baseline diff %d%s):' % (lm.legend(), m0[1], "; 0 / 100 = the compiler's own __builtin_expect, %g / %g %%" % (round(100 - ownp, 2), ownp) if mode == 'patch' else ''))
+    wat = max([len(e['at']) for e in rank[:top]] or [0])
     for e in rank[:top]:
         b_ = e['best']; mark = 'match' if b_['ok'] else ('better' if b_['diff'] < m0[1] else ('same' if b_['diff'] == m0[1] else 'worse'))
         row_ = ' '.join('%s:%s' % (p, 'M' if c['ok'] else c['diff']) for p, c in sorted(e['cells'].items(), key=lambda x: int(x[0])))
-        out('   #%-2d L%-3d %-6s %-44s → %s diff %d (p=%s)   [p:diff %s]' % (e['k'], e['line'], e['kind'], e['cond'][:44], mark, b_['diff'], _prange(b_['p']), row_))
+        out('   #%-2d %-*s %-6s %-44s → %s diff %d (p=%s)   [p:diff %s]' % (e['k'], wat, e['at'], e['kind'], e['cond'][:44], mark, b_['diff'], _prange(b_['p']), row_))
         if e.get('pred') and (b_['diff'] < m0[1] or b_['ok']):
             for q in e['pred']: out('        prediction for the current source (bb %d%s): true %g%%  <- %s' % (q['bb'], ', line +-1 approximation' if q.get('approx') else '', q['comb'], ', '.join('%s %g%%' % tuple(h) for h in q['heur']) or '-'))
     if len(rank) > top: out('   ... %d more (--top)' % (len(rank) - top))
     res['best'] = None
     if best_key:
         e = next(x for x in res['branches'] if x['k'] == best_key[0])
-        res['best'] = dict(k=e['k'], line=e['line'], cond=e['cond'], kind=e['kind'], pred=e.get('pred'), **e['best'])
+        res['best'] = dict(k=e['k'], line=e['line'], file=e['file'], src_line=e['src_line'], at=e['at'], cond=e['cond'], kind=e['kind'], pred=e.get('pred'), **e['best'])
     # ---- 2) two branches together: direction and probability per branch (one hit rate N per compile: each is true N % or 100 - N %)
     res['combo'] = None; res['pairs'] = None
     if depth >= 2 and res['best'] and not res['best']['ok'] and len(brs) > 1:
@@ -363,11 +385,11 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
             sets = []
             for k, d in ((k1, d1), (k2, d2)):
                 sets.append(dict(k=k, dir=d, p=_ptrue(d, N1, own), ps=sorted(_ptrue(d, N, own) for N in win), tried=sorted(_ptrue(d, N, own) for N, m in row.items() if m is not None),
-                                 line=bk_[k]['i'], cond=bk_[k]['cond'][:80], pred=pred.get(bk_[k]['i'])))
+                                 line=bk_[k]['line'], file=bk_[k]['file'], src_line=bk_[k]['src'], at=bk_[k]['at'], cond=bk_[k]['cond'][:80], pred=pred.get(bk_[k]['i'])))
             res['combo'] = dict(ok=not cb[0], diff=cb[1], cu=-cb[2], N=N1, window=win, sets=sets,
                                 cells={('own' if N is None else str(N)): (None if m is None else dict(ok=m[0], diff=m[1], cu=m[2])) for N, m in row.items()})
             nw = [N for N in win if N is not None]
-            out('  two-branch combination: %s -> %s, diff %d' % (' + '.join('#%d L%d `%s` true %s' % (x['k'], x['line'], x['cond'][:32], _prange(x['ps'])) for x in sets), 'match' if not cb[0] else 'differs', cb[1]))
+            out('  two-branch combination: %s -> %s, diff %d' % (' + '.join('#%d %s `%s` true %s' % (x['k'], x['at'], x['cond'][:32], _prange(x['ps'])) for x in sets), 'match' if not cb[0] else 'differs', cb[1]))
             out('      markers %s at hit rate %s   [N:diff %s]' % (', '.join('#%d=%d' % (x['k'], x['dir']) for x in sets),
                 ' and '.join(([('N=%d' % nw[0]) if len(nw) == 1 else 'N=%d~%d' % (nw[0], nw[-1])] if nw else []) + (["the compiler's own setting"] if None in win else [])),
                 ' '.join('%s:%s' % ('own' if N is None else N, 'error' if m is None else ('M' if m[0] else m[1])) for N, m in sorted(row.items(), key=lambda x: (x[0] is None, x[0] or 0)))))
@@ -392,7 +414,8 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
             if m is None: continue
             c, dr, nm, tc_ = search.judge(t, files, F, b0, r, fn)
             pn = ('probe:' if kind == 'probe' else '') + name
-            if save and not con.execute('select 1 from attempts where target=? and func=? and pattern=? and src_hash=?', (t, fn, pn, h)).fetchone():
+            if save and not con.execute('select 1 from attempts where target=? and func=? and src_hash=? and (pattern=? or (? and pattern like ?))',
+                                        (t, fn, h, pn, kind == 'probe', 'probe:%s@%%' % v.pat)).fetchone():      # (a probe-only form carries a line number in its name: the same source under an older numbering is the same attempt)
                 search.record(t, fn, pn, h, b0, r, c, dr, nm, tc_)        # an attempt already recorded for the same source is not written again (keeps the attempt count honest)
             if m[0] or m[1] < m0[1] or r['match'] > b0['match']:
                 nat.append(dict(name=name, kind=kind, ok=m[0], diff=m[1], cu=m[2], judge=c, risky=bool(getattr(v, 'risky', False)) or c == 'risky',
@@ -425,9 +448,9 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
     msg = {'no-branch': 'no branch to diagnose', 'probability-cause': 'branch probability is the cause (matches with diagnostic markers)', 'probability-partial': 'branch probability reduces the diff but does not give a match (another cause is involved)',
            'not-probability': 'changing branch probabilities does not help - the cause is elsewhere (expression structure, types, inlining, register allocation)'}[v.split('+')[0]]
     if bst is not None and bst is res['combo']:
-        msg += ': %s, diff %d->%d' % (' + '.join('#%d L%d `%s` at true-probability %s' % (x['k'], x['line'], x['cond'][:40], _prange(x['ps'])) for x in bst['sets']), m0[1], bst['diff'])
+        msg += ': %s, diff %d->%d' % (' + '.join('#%d %s `%s` at true-probability %s' % (x['k'], x['at'], x['cond'][:40], _prange(x['ps'])) for x in bst['sets']), m0[1], bst['diff'])
     elif res['best'] and res['best']['diff'] < m0[1] or (res['best'] and res['best']['ok']):
-        b_ = res['best']; msg += ': #%d L%d `%s` at true-probability %s, diff %d->%d' % (b_['k'], b_['line'], b_['cond'][:40], _prange(b_['p']), m0[1], b_['diff'])
+        b_ = res['best']; msg += ': #%d %s `%s` at true-probability %s, diff %d->%d' % (b_['k'], b_['at'], b_['cond'][:40], _prange(b_['p']), m0[1], b_['diff'])
         if b_.get('pred') and len(b_['pred']) == 1: msg += ' (prediction for the current source %g%%)' % b_['pred'][0]['comb']
     out('  verdict: %s%s' % (msg, ' · a natural form matches' if nat_ok else ''))
     res['hints'] = None
@@ -474,17 +497,6 @@ def _mine(h, fn, short):
     """Does the ';; Function ...' header line of a dump belong to this function (by word boundary - rejects a name that is a prefix of another function)."""
     return any(re.search(r'(?<![\w.])%s(?![\w])' % re.escape(x), h) for x in {short, fn})
 
-def gen_lineno(lines):
-    """src lines (@N lines included) -> {src index: line number in the generated file} (linepad rule: the line after @N is line N). Approximate where overflowing lines are joined."""
-    out = {}; n = 0
-    for i, l in enumerate(lines):
-        if l.startswith('@'):
-            m = re.match(r'@(\d+)', l)
-            if m: n = max(n, int(m.group(1)) - 1)
-            continue
-        n += 1; out[i] = n
-    return out
-
 def profile_info(txt, fn, short):
     """profile_estimate dump -> {bb: dict(comb=predicted probability in % that the condition is true, heur=[(name, %)], line=line number of the conditional, file)} (this function only)."""
     bbs = {}
@@ -521,7 +533,27 @@ def _dump_compile(t, cu, flags, tag):
                 if f.endswith(ext): found[kind] = os.path.join(root, f)
     return w, found, e
 
-def predicted(t, fn, cu, ctx):
+def by_line(info, lm):
+    """profile_info -> {(file, line) as the compiler counts: [dict(bb, comb, heur)]} (lm.name stands for a bb without a file name)."""
+    out = {}
+    for bb, d in sorted(info.items()):
+        if d['line'] is not None and d['comb'] is not None: out.setdefault((d['file'] or lm.name, d['line']), []).append(dict(bb=bb, comb=d['comb'], heur=d['heur']))
+    return out
+
+def attach(ctx, lm, byline):
+    """The predictions of the dump at the lines of the function -> {index into ctx.L: [dict(bb, comb, heur)]}. A line of the edited file
+    is looked up by the (file, line) the compiler counts for it (lm.cc) - never by its position in the edited file, which '@N' pins and
+    #line directives make another number. Lines the generator joined share a line and get the same list."""
+    at = lambda i: lm.cc[ctx.a + i]
+    out = {i: byline[at(i)] for i in range(len(ctx.L)) if at(i) in byline}
+    # the conditional may sit one line off the if line (expression starts on the previous line): attached as 'approximate' only when the branch line has no prediction and the neighbouring line's prediction does not belong to another branch line
+    brl = {b['i'] for b in branches(ctx.L, ctx.ob)}; used = {at(i) for i in brl if at(i)}
+    for i in sorted(brl - set(out)):
+        g = at(i); c = [x for x in ((g[0], g[1] - 1), (g[0], g[1] + 1)) if x in byline and x not in used] if g else []
+        if len(c) == 1: out[i] = [dict(q, approx=True) for q in byline[c[0]]]; used.add(c[0])
+    return out
+
+def predicted(t, fn, cu, ctx, lm=None):
     """Prediction probabilities the compiler gives each branch of the baseline source -> {src line index (into ctx.L): [dict(bb, comb, heur)]}. {} on failure."""
     fl = core.tc(t).caps.get('dumps', {}).get('profile')
     if not fl: return {}
@@ -533,18 +565,8 @@ def predicted(t, fn, cu, ctx):
         POOL[(t, cu)] = sorted({(m.group(1).replace(' (on trees)', ''), float(m.group(2))) for m in re.finditer(r'^\s+(.*?) heuristics: ([\d.]+)%', txt, re.M)
                                 if m.group(1) not in ('DS theory', 'first match', 'combined')})
     finally: shutil.rmtree(w, ignore_errors=True)
-    gl = gen_lineno(ctx.all) if ctx.fname.endswith('.src') else {i: i + 1 for i in range(len(ctx.all))}
-    want = os.path.basename(core.gen_name(t, ctx.fname)); byline = {}
-    for bb, d in sorted(info.items()):
-        if d['line'] is None or d['comb'] is None or (d['file'] and d['file'] != want): continue
-        byline.setdefault(d['line'], []).append(dict(bb=bb, comb=d['comb'], heur=d['heur']))
-    out = {i - ctx.a: byline[gl[i]] for i in range(ctx.a, ctx.b + 1) if i in gl and gl[i] in byline}
-    # the conditional may sit one line off the if line (expression starts on the previous line, joined lines): attached as 'approximate' only when the branch line has no prediction and the neighbouring line's prediction does not belong to another branch line
-    brl = {b['i'] for b in branches(ctx.L, ctx.ob)}; used = {gl[ctx.a + i] for i in brl if ctx.a + i in gl}
-    for i in sorted(brl - set(out)):
-        g = gl.get(ctx.a + i); c = [x for x in (g - 1, g + 1) if x in byline and x not in used] if g else []
-        if len(c) == 1: out[i] = [dict(q, approx=True) for q in byline[c[0]]]; used.add(c[0])
-    return out
+    lm = lm or core.line_map(t, ctx.fname, ctx.all)
+    return attach(ctx, lm, by_line(info, lm))
 
 POOL = {}        # (target, CU) -> heuristics (name, probability in % that the condition is true) observed in the profile_estimate dump of that CU
 
@@ -575,6 +597,22 @@ def hints(cur, pool, lo, hi, n=6):
     mid = (lo + hi) / 2.0
     return sorted(out, key=lambda x: (len(x[2]) != len(cur), abs(x[0] - mid)))[:n]
 
+def _src_lines(t, fn):
+    """(line map of the file that holds the function, {(file, line) as the compiler counts: [indices into that file]}) - (None, {}) when the function is not found."""
+    try:
+        ctx = search.make_ctx(t, fn, search.read_src(t, core.base_dir(t) + '/src'))
+        if ctx is None: return None, {}
+        lm = core.line_map(t, ctx.fname, ctx.all); return lm, lm.back()
+    except (OSError, KeyError): return None, {}
+
+def _dump_line(d, lm, back):
+    """The line of a bb in the --dump summary: the compiler's number (with the file when it is not the file of the function) and, where
+    the edited file numbers that line differently, `(src N)` - the same two numbers as in the branch list."""
+    if d['line'] is None: return '?'
+    if lm is None: return str(d['line'])
+    f = d['file'] or lm.name; src = back.get((f, d['line']), [])
+    return ('' if f == lm.name else f + ':') + str(d['line']) + (' (src %s)' % '/'.join(str(i + 1) for i in src) if src and (f != lm.name or src != [d['line'] - 1]) else '')
+
 def dump(t, fn, out=print, keep=False):
     """Compile the baseline CU once with dump options (in a copy) -> summary dict of the function's part (kind -> lines)."""
     fn = search.resolve(t, fn); row = db().execute('select cu from functions where target=? and func=?', (t, fn)).fetchone()
@@ -587,7 +625,7 @@ def dump(t, fn, out=print, keep=False):
     for kind in ('profile', 'fnsplit', 'inline', 'ira'):
         p = found.get(kind)
         if not p: res[kind] = None; out('  [%s] no dump file (%s)' % (kind, flags.get(kind, '-'))); continue
-        txt = open(p, errors='replace').read(); res['files'][kind] = os.path.basename(p); L = []
+        txt = open(p, errors='replace').read(); res['files'][kind] = os.path.basename(p); L = []; note = ''
         if kind == 'inline':
             for l in txt.split('\n'):
                 if (short in l or fn in l) and re.search(r'Inlin|inline|not inlinable|Considering|will not|Deciding|growth|Accounting size', l) and 'function body not available' not in l:
@@ -595,9 +633,10 @@ def dump(t, fn, out=print, keep=False):
                     if x not in L: L.append(x)
             L = L[:40]
         elif kind == 'profile':
-            info = profile_info(txt, fn, short)
+            info = profile_info(txt, fn, short); lm, back = _src_lines(t, fn)
             for bb, d in sorted(info.items()):
-                L.append('bb %-3d line %-5s predicted true %5s%%  <- %s' % (bb, d['line'] if d['line'] is not None else '?', d['comb'], ', '.join('%s %g%%' % h for h in d['heur']) or '-'))
+                L.append('bb %-3d line %-5s predicted true %5s%%  <- %s' % (bb, _dump_line(d, lm, back), d['comb'], ', '.join('%s %g%%' % h for h in d['heur']) or '-'))
+            if lm is not None and not lm.same and L: note = ' (%s)' % lm.legend('line'); res['line_note'] = note[2:-1]
         else:
             for h, b in [(h, b) for h, b in _sections(txt) if _mine(h, fn, short)]:
                 L.append(h.strip()[:160])
@@ -611,7 +650,7 @@ def dump(t, fn, out=print, keep=False):
                         mem = [c for c in cells if c[3] == 'mem']
                         L.append('  allocation: %d pseudo registers, %d of them in memory (spill)%s' % (len(cells), len(mem), (' — r' + ',r'.join(c[1] for c in mem[:12])) if mem else ''))
         res[kind] = L
-        out('  [%s] %s - %d lines' % (kind, os.path.basename(p), len(L)))
+        out('  [%s] %s - %d lines%s' % (kind, os.path.basename(p), len(L), note))
         for l in L[:40]: out('    ' + l)
     if not keep: shutil.rmtree(w, ignore_errors=True)
     else: res['workdir'] = w

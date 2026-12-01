@@ -317,3 +317,57 @@ def closes_early(lines):
             d -= 1
             if d < 0 or (d == 0 and i != end): return True
     return d != 0 or not opened
+
+# ---------------------------------------------------------------- line numbers: of the edited file, of the generated file, as the compiler counts
+_LINE_DIR = re.compile(r'\s*#\s*(?:line\s+)?(\d+)(?:\s+"((?:\\.|[^"\\])*)")?\s*(?:\d+\s*)*$')
+
+def presumed(lines, phys=None):
+    """The name and number the compiler gives each line -> [(file | None, line) | None]. phys = the number each line has in the file the
+    compiler reads (default: its position; None = the line is not in that file, it stays None). `#line N ["file"]` - and the
+    `# N "file"` form of a preprocessed text - renumbers the lines behind it: the next line is line N of that file (None = the file
+    itself, as long as no directive names one). This is the number of __LINE__, of the line table and of the compiler dumps."""
+    S = _nocomment(lines); out = []; d = 0; f = None
+    for i, l in enumerate(lines):
+        g = (i + 1) if phys is None else phys[i]
+        if g is None: out.append(None); continue
+        out.append((f, g + d))
+        m = _LINE_DIR.match(l) if S[i].lstrip().startswith('#') else None           # (not inside a block comment)
+        if m:
+            d = int(m.group(1)) - (g + 1)
+            if m.group(2) is not None: f = m.group(2).replace('\\', '/').split('/')[-1]
+    return out
+
+class LineMap:
+    """The line numbers of one source file. Three numberings exist and they must not be mixed:
+      src   the line in the file that is edited (1-based) - with '@N' pins this is not a line number the compiler ever sees
+      gen   the line in the generated file (gen[i], None for a pin line and for a blank line the generator deletes)
+      cc    (file, line) as the compiler counts it (cc[i]): gen with the `#line` directives applied - the number in the compiler
+            dumps, in __LINE__ and in the line table, and therefore the number the original has for the line
+    name = the name of the generated file (what the compiler calls it), src = the name of the edited file, exact = False when the
+    generator rejects the text and the numbers are read from the pins alone (why says what it said)."""
+    def __init__(self, name, src, lines, gen=None, exact=True, why=None):
+        self.name = name; self.src = src; self.exact = exact; self.why = why
+        self.gen = list(gen) if gen is not None else list(range(1, len(lines) + 1))
+        self.cc = [None if c is None else (c[0] or name, c[1]) for c in presumed(lines, self.gen)]
+        self.same = all(c is None or c == (name, i + 1) for i, c in enumerate(self.cc))      # no pin and no #line moves a line: one numbering
+    def label(self, i):
+        """Line i (0-based index into the edited file) as the compiler counts it: 'L257', or 'file:257' when a #line names another file."""
+        c = self.cc[i] if 0 <= i < len(self.cc) else None
+        if c is None: return 'src %d' % (i + 1)
+        return 'L%d' % c[1] if c[0] == self.name else '%s:%d' % c
+    def where(self, i):
+        """label(i), with the line of the edited file behind it where that is another number: 'L257 (src 266)'."""
+        c = self.cc[i] if 0 <= i < len(self.cc) else None
+        return self.label(i) + (' (src %d)' % (i + 1) if c is not None and c != (self.name, i + 1) else '')
+    def back(self):
+        """{(file, line) as the compiler counts: [indices into the edited file]} - several for lines the generator joined."""
+        out = {}
+        for i, c in enumerate(self.cc):
+            if c is not None: out.setdefault(c, []).append(i)
+        return out
+    def legend(self, key='L'):
+        """One clause saying what the line labels mean (for the head of an output that names lines)."""
+        if self.same: return '%s = line of %s' % (key, self.src)
+        moved = any(c is not None and c != (self.name, g) for c, g in zip(self.cc, self.gen))
+        return '%s = line of %s as compiled%s - the number in --dump, __LINE__ and the line table; (src N) = its line in %s%s' % (
+            key, self.name, ' (#line directives applied)' if moved else '', self.src, '' if self.exact else ' [approximate: the line generator rejects this text - %s]' % self.why)

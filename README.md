@@ -23,6 +23,7 @@ GCC's output, and guards every change you accept.
 | gate | the checks every source change passes before it is written: full build in a copy, semantic check, backup, re-verification, automatic revert |
 | provenance | per function: `confirmed` (bytes match, nothing guessed), `bytes-only` (bytes match but part of the form is a guess), `unverified` |
 | evidence / limitations | what a verdict rests on and what it could not see; attached to every command's output |
+| line | a line as the compiler counts it - the number in the line table of the original. A source kept as `.src` has `@N` pins (the text after `@N` is generated onto line N), so its own line numbers are other numbers, and `#line` renumbers again. Every line the tools name (`L<n>` and `--dump` `line` of `probe`, the log line numbers of `lint`, the `rows` of `crossport` / `run`) is the compiler's; `probe` adds `(src N)` where the edited file differs. The map is the line generator itself, so lines behind a stretch that overflows (blank lines deleted, lines joined) are numbered as they are generated |
 
 ## Scope
 

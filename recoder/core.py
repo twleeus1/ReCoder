@@ -2,7 +2,7 @@
 All project values (paths, toolchains, targets, diagnostic markers, crossport groups) come from recoder.toml (config.py); the toolchain interface is in toolchain/."""
 import os, re, sys, json, sqlite3, hashlib, shutil, subprocess, time, fnmatch, threading, contextlib
 from . import config, toolchain
-from .srctext import cxx_parts, base_name, _strip, find_func
+from .srctext import cxx_parts, base_name, _strip, find_func, LineMap
 from .tools import linepad as _linepad, linetable as _lt, numsyms as _numsyms, funcorder as _funcorder
 
 C = config.get()
@@ -78,6 +78,18 @@ def gen_one(t, srcpath, dstpath, name):
     if not name.endswith('.src'):
         shutil.copyfile(srcpath, dstpath); return None
     return _linepad.generate(TARGETS[t]['linepad'](n), srcpath, dstpath)
+
+def line_map(t, f, lines, method=None):
+    """The line numbers of source file f (name in src) of target t whose text is lines -> srctext.LineMap: for every line its number in
+    the generated file and the (file, line) the compiler counts. A .src goes through the line generator of the target itself (the
+    method of linepad / linepad_rules, or method), so a stretch that overflows - blank lines deleted, lines joined - is numbered as
+    it is generated; when the generator rejects the text the numbers are read from the pins alone and the map says so (exact = False)."""
+    name = os.path.basename(gen_name(t, f)) if t in TARGETS else (f[:-4] if f.endswith('.src') else f)
+    if not f.endswith('.src'): return LineMap(name, f, lines)
+    method = method or TARGETS[t]['linepad'](gen_name(t, f))
+    try: return LineMap(name, f, lines, _linepad.linemap(method, '\n'.join(lines), f))
+    except (_linepad.LinepadError, ValueError, IndexError) as e:
+        return LineMap(name, f, lines, _linepad.approx(lines), False, (str(e) or type(e).__name__)[-200:])
 
 def base_dir(t):
     """Baseline work directory made from the current state of the target's src (reused while the source hash is the same)."""

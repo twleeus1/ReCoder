@@ -207,14 +207,22 @@ GOT 칸 순서는 diff(sym). 재배치 없는 워드는 그대로 비교한다. 
    나빠지는 것 ③ 혼자서는 어느 확률에서도 아무것도 바꾸지 않는 분기가 낀 것 — 같은 등급 안에서는 두 설정의 diff 합이 작은 것, 소스 줄이 가까운 것 먼저.
    컴파일 수는 분기 하나씩 훑은 횟수까지(최소 64, 최대 `[probe] max_combo` = 240; `--combos N` 으로 지정, 0 이면 건너뜀)이고 일치가 나오면 멈춘다.
    가장 좋은 조합은 같은 방향으로 나머지 N 과 그 둘레(1 % 간격)를 더 훑어 창을 낸다:
-   `two-branch combination: #0 L4 … true 51~63% + #1 L5 … true 37~49% -> match` / `markers #0=1, #1=0 at hit rate N=51~63 [N:diff …]`.
+   `two-branch combination: #0 L57 (src 61) … true 51~63% + #1 L58 (src 62) … true 37~49% -> match` / `markers #0=1, #1=0 at hit rate N=51~63 [N:diff …]`.
    출력 `N of M settings compiled` 의 M 이 전체, N 이 실제 컴파일 수다(한도에 걸렸으면 `limit …`). JSON `pairs{tried, of, limit, stop, tier}`,
-   `combo{ok, diff, N, window, cells, sets[{k, dir, p, ps, line, cond, hints}]}`.
-4. `-fdump-tree-profile_estimate-details-lineno` 덤프로 **지금 소스에 컴파일러가 매긴 예측 확률과 근거 휴리스틱**을 분기 줄에 붙이고,
+   `combo{ok, diff, N, window, cells, sets[{k, dir, p, ps, line, file, src_line, at, cond, hints}]}`.
+4. `-fdump-tree-profile_estimate-details-lineno` 덤프로 **지금 소스에 컴파일러가 매긴 예측 확률과 근거 휴리스틱**을 분기 줄에 붙이고
+   (덤프의 `[파일 : 줄]` 과 분기의 **컴파일러가 세는 줄**을 맞춘다 — 아래 "줄 번호"),
    목표 창에 드는 한 단계 변경(휴리스틱 하나 빼기·더하기·바꾸기 — 이 CU 덤프에서 관측된 값만)을 힌트로 낸다. 조합이 최선이면 그 두 분기
    각각에 창과 힌트를 낸다(`hints for #k of the combination (both branches at once)` — 두 창은 함께 맞아야 하고, 표기의 방향이 50 % 의 어느 쪽인지를 정한다).
 5. 자연형 후보를 진단 표기 없이 채점: 가드·반환·비교·switch 계열 패턴 + 중첩 중복 가드 · 죽은 부정 가드(순수식만).
 판정: `probability-cause` / `probability-partial` / `not-probability`, 일치하는 자연형이 있으면 `+natural`.
+**줄 번호.** 줄을 세는 방법은 셋이고 섞으면 안 된다: ① 고치는 파일(`.src`)의 줄 ② 생성 파일의 줄(`@N` 줄 고정을 적용한 것) ③ 컴파일러가 세는 줄(②에 `#line` 을 적용한 것 —
+덤프, `__LINE__`, 줄 표의 수이고 원본의 줄 번호와 견주는 수). probe 가 대는 줄은 전부 ③이다: 분기 목록·조합·판정의 `#k L<n>`, 자연형 후보 이름 끝의 `#L<n>`,
+`--dump` 의 `bb … line <n>`. ①이 다르면 `(src N)` 을 붙인다(`#4 L133 (src 141) if fd == -1`, `bb 7 line 133 (src 141)`), `#line` 이 다른 파일을 가리키면 `파일:줄`.
+JSON 은 `branches[]`·`best`·`combo.sets[]` 에 `line`·`file`(③), `src_line`(①), `at`(표기)를 주고, `gen_file`(생성 파일 이름)과 `lines`(`exact` | `approximate: …`)를 둔다.
+①→② 는 대상의 줄 생성기 그 자체로 구한다(`core.line_map` → `tools/linepad.linemap`: 생성기가 내는 줄마다 어느 `.src` 줄에서 왔는지 들고 있다). "`@N` 뒤 줄은 N, 그 뒤는 하나씩"으로
+세면 틀린다 — `fit`·`fit-tail`·`trim` 은 앞 구간이 넘치면 빈 줄을 지우거나 줄을 합쳐 `@N` 을 지키므로 그 뒤 줄이 당겨진다(합친 줄은 같은 번호). 생성기가 거부하는 글(지나간
+줄을 가리키는 `@N` 등)은 줄 고정만으로 세고 `lines` 와 출력의 `!` 줄이 어림임을 알린다. crossport 의 `pin` 꼴이 두 판의 줄 번호 차이를 잴 때도 같은 지도를 쓴다.
 **진단 표기는 반영할 수 없다** — 반영 경로가 `[diag] markers` 가 새로 든 변경을 거부한다(`--force` 로도 통과 안 됨).
 `--param builtin-expect-probability` 가 없는 컴파일러(GCC 4.9 앞 — "invalid parameter" 로 거부한다)는 `__builtin_expect` 의 확률이 컴파일러 본체의 예측 표에
 든 적중률 하나(99.96 %)로 고정이다. 이때 probe 는 둘 중 하나로 돈다(출력 첫 줄의 `probabilities …`, JSON `expect`):
