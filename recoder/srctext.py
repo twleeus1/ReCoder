@@ -132,7 +132,7 @@ def call_added(files, F):
 _STMT_KW = {'return', 'goto', 'else', 'case', 'do', 'sizeof', 'break', 'continue', 'if', 'while', 'for', 'switch', 'default', 'delete', 'new', 'throw', 'using', 'namespace'}
 _TYPE_KW = {'int', 'long', 'char', 'short', 'unsigned', 'signed', 'void', 'const', 'volatile', 'static', 'inline', 'struct', 'union', 'enum', 'float', 'double', 'extern', 'register',
             'auto', 'class', 'typedef', 'bool', '_Bool', 'restrict', '__restrict', '__inline', '__inline__', '__attribute__', '__extension__', 'virtual', 'explicit', 'friend', 'constexpr', 'mutable'}
-_USE = re.compile(r'(?:(\.|->)\s*)?(?<![\w.])([A-Za-z_]\w*)')
+_USE = re.compile(r'(?:(\.|->)\s*)?(?<!\w)([A-Za-z_]\w*)')          # (the look-behind must not refuse the dot the first group has just taken: `a.b` names the member b)
 _REC = re.compile(r'\b(struct|union|class)\b[^;{}()=]*$')
 _ENUM = re.compile(r'\benum\b[^;{}()=]*$')
 _LOCAL = re.compile(r'^(?:[A-Za-z_][\w:]*(?:\s*<[^<>]*>)?[\s\*&]+)+([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*$')
@@ -163,6 +163,51 @@ def _split_top(s, sep=','):
         else: cur += ch
     out.append(cur); return out
 
+def param_count(head):
+    """Number of parameters a function header or prototype declares (`int f(int a, char *b)` -> 2, `f(void)` -> 0), or None when a call
+    may pass another number or the text does not say: `...`, a default argument, empty brackets (unspecified in C), a template type
+    (its commas are not told apart here), no bracket group at the end."""
+    t = re.sub(r'__attribute__\s*\(\(.*?\)\)', ' ', head).strip()
+    while True:
+        t2 = re.sub(r'\b(const|override|noexcept|final)\s*$', '', t).rstrip()
+        if t2 == t: break
+        t = t2
+    if not t.endswith(')'): return None
+    d = 0
+    for i in range(len(t) - 1, -1, -1):
+        if t[i] == ')': d += 1
+        elif t[i] == '(':
+            d -= 1
+            if d == 0:
+                inner = t[i + 1:-1].strip()
+                if not inner or '...' in inner or '<' in inner: return None
+                if inner == 'void': return 0
+                parts = _split_top(inner)
+                return None if any('=' in x or not x.strip() for x in parts) else len(parts)
+    return None
+
+def call_args(lines, body=False):
+    """Calls written as `name(...)` in the code of lines -> [(line of the name, line of the closing bracket, name, number of arguments)]
+    (0-based lines; keywords, `x.name(` / `x->name(` and preprocessor lines left out; a call whose brackets do not close, or whose
+    arguments hold a template argument list, is left out too - its count is not known). body: only what follows the first `{`
+    (the header of a function definition is a declaration, not a call)."""
+    S = ['' if s.lstrip().startswith('#') else s for s in _nocomment(lines)]; text = '\n'.join(S); out = []
+    start = text.find('{') + 1 if body else 0
+    for m in re.finditer(r'(?<![\w.>])([A-Za-z_]\w*)\s*\(', text):
+        if m.start() < start or m.group(1) in _KW or text[:m.start(1)].rstrip().endswith(('.', '->')): continue
+        d = 0; j = m.end() - 1
+        while j < len(text):
+            if text[j] in '([{': d += 1
+            elif text[j] in ')]}':
+                d -= 1
+                if d == 0: break
+            j += 1
+        if j >= len(text) or text[j] != ')': continue
+        inner = text[m.end():j]
+        if re.search(r'<[^<>()]*,[^<>()]*>', inner): continue
+        out.append((text.count('\n', 0, m.start(1)), text.count('\n', 0, j), m.group(1), len(_split_top(inner)) if inner.strip() else 0))
+    return out
+
 def _declarator(part):
     """The name one declarator declares: `*p`, `a[3]`, `(*cb)(int)`, `f(int x)`, `unsigned long n = 0` -> p, a, cb, f, n. None when there is none."""
     part = re.sub(r'__attribute__\s*\(\(.*?\)\)', ' ', _split_top(part, '=')[0])
@@ -180,18 +225,20 @@ def decl_names(stmt):
 OPEN = '#'               # marker in a field set of scope(): the struct body has preprocessor lines, so the set may be incomplete
 
 def scope(lines):
-    """What a file declares outside function bodies -> dict(top, members, types, vars, alias).
+    """What a file declares outside function bodies -> dict(top, members, types, vars, alias, macros, sigs).
     top: functions (defined or declared), globals, typedef names, struct / union / enum tags, enum constants and #define names;
     members: fields (and methods) declared in struct / union / class bodies; types: {struct tag or typedef name: its fields} - with
     OPEN among them when the body holds a preprocessor line (#include / #if: fields this reading cannot see);
-    vars: {global: name of its type}; alias: {typedef name: the type it names}. Function bodies and initialisers are skipped.
+    vars: {global: name of its type}; alias: {typedef name: the type it names}; macros: the #define names;
+    sigs: {function: the parameter counts of its definitions and prototypes} (param_count - None among them when one of them takes
+    a variable number or does not say; methods under their plain name). Function bodies and initialisers are skipped.
     It tells whether a name of one variant of the sources exists in another."""
-    top = set(); members = set(); types = {}; var = {}; alias = {}; text = []; cont = False
+    top = set(); members = set(); types = {}; var = {}; alias = {}; macros = set(); sigs = {}; text = []; cont = False
     for s in _nocomment(lines):
         if cont or s.lstrip().startswith('#'):
             if not cont:
                 m = re.match(r'\s*#\s*define\s+([A-Za-z_]\w*)', s)
-                if m: top.add(m.group(1))
+                if m: top.add(m.group(1)); macros.add(m.group(1))
             cont = s.rstrip().endswith('\\'); text.append('\0'); continue
         text.append(s)
     stack = []; stmt = ''; skip = 0; resume = ''; last = [None]          # stack: [kind, statement to go on with after the block, fields]; kind rec | enum | ns (namespace, extern "C": transparent)
@@ -200,6 +247,10 @@ def scope(lines):
         s = re.sub(r'^\s*(public|private|protected)\s*:', '', s).strip(); body = last[0]; last[0] = None
         if not s: return
         names = decl_names(re.sub(r':\s*\d+\s*$', '', s) if k == 'rec' else s)
+        if k != 'enum' and not re.match(r'typedef\b', s):
+            for part in _split_top(s):                                           # prototypes (and pointers to functions): how many arguments a call passes
+                part = _split_top(part, '=')[0]; n = _declarator(part)
+                if n and '(' in part: sigs.setdefault(n, set()).add(param_count(part))
         if k == 'rec':
             own = next(x for x in reversed(stack) if x[0] == 'rec')[2]; members.update(names); own.update(names)
             if body is not None and not names: own.update(body)                 # an unnamed struct / union inside: its fields are fields of this one
@@ -238,6 +289,7 @@ def scope(lines):
                 stack.append(['rec' if rx is _REC else 'enum', rx.sub(' int ', h), fields])
             elif '=' not in pre and re.search(r'\)\s*(const|override|noexcept)?\s*$', re.sub(r'\)\s*:[^{}]*$', ')', h)):       # a function body
                 n = _head_name(re.sub(r'\)\s*:[^{}]*$', ')', h))
+                if n: sigs.setdefault(n.split('::')[-1], set()).add(param_count(re.sub(r'\)\s*:[^{}]*$', ')', h)))
                 if n and k is None: top.update((n, n.split('::')[-1]))
                 elif n and k == 'rec': members.add(n); stack[-1][2].add(n)
                 skip = 1; resume = ''
@@ -250,7 +302,7 @@ def scope(lines):
             continue
         if ch == ';': flush(stmt, kind()); stmt = ''; continue
         stmt += ch
-    return dict(top=top, members=members, types=types, vars=var, alias=alias)
+    return dict(top=top, members=members, types=types, vars=var, alias=alias, macros=macros, sigs=sigs)
 
 def scope_names(lines):
     """(top, members) of scope(): the names a file declares at file scope and the fields its structs declare."""

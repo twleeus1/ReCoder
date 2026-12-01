@@ -22,13 +22,16 @@ recoder crossport <원천> --func f --any-state      # 원천에서 아직 일�
 ```
 result: better=105 na=64 same=62 worse=63
   not applicable 64 (not compiled): missing-identifier 27 (rx_main 25, …), drops-local 18 (name 18), missing-member 12 (opened 3, …)
-  compile errors 3: type 2, syntax 1
+  compile errors 3: too-many-args 2 (put_var 2), syntax 1 ('else' without a previous 'if' 1)
+      too-many-args:put_var ×2: io.c:31:61: too many arguments to function 'int put_var(const char*, const char*, void*, int)'  [app_v2 read_all ← app_v1 current h3.keep]
+      syntax:'else' without a previous 'if' ×1: io.c:40:2: 'else' without a previous 'if'  [app_v2 read_all ← app_v1 current h5.keep]
   app_v2   net_open   ← app_v1   [current net_open/h1.keep+set_params/all6.pin] match  CU 69→70 diff 49→0 num -1 line +0 rows -0/+0 better
   app_v2   dev_probe  ← app_v1   [current h3.keep] better  CU 69→69 diff 50→39 num +0 line +0 rows -2/+0 mixed
       ! line rows of the original lost: dev_init 1 row; dev_probe net.c:260  (2 lost, 0 regained; rows the original does not have: 0 new, 1 gone) - …
   app_v3   net_open   ← app_v1   no improvement (na=6 same=7 worse=19); missing-member 4 (opened 1, …)
 ```
-* `na` 는 컴파일하지 않고 거른 후보다: 대상 판에 그 이름(함수·전역·매크로·구조체 멤버)이 없거나, 지역 변수 선언이 따라오지 않거나, 중괄호·`@N` 이 맞지 않는다. **사유의 이름이 그 판에 정말 없는지**(다른 이름으로 있는지)를 보고, 있으면 그 이름으로 바꿔 손으로 옮긴다.
+* `na` 는 컴파일하지 않고 거른 후보다: 대상 판에 그 이름(함수·전역·매크로·구조체 멤버)이 없거나, 호출의 인자 수가 대상 판의 선언과 다르거나(`arg-count:함수` — 두 판이 그 함수를 다르게 선언한다), 지역 변수 선언이 따라오지 않거나, 중괄호·`@N` 이 맞지 않는다. **사유의 이름이 그 판에 정말 없는지**(다른 이름으로 있는지)를 보고, 있으면 그 이름으로 바꿔 손으로 옮긴다.
+* `compile errors` 는 검사를 통과했지만 컴파일러가 거부한 후보다. 사유는 `종류:내용` 이고 내용은 비지 않는다(이름, 이름이 없으면 진단 메시지). 아래 줄에 사유마다 예 하나 — 컴파일러가 댄 `파일:줄:열`(생성된 소스의 줄), 메시지, `[대상 함수 ← 원천 출처 후보]` — 가 붙고, 전부는 `--json` 의 `errors[]` 에 있다. 대부분 줄 묶음 하나만으로는 문장이 완성되지 않는 경우(`syntax`)나 판 고유 선언(`no-member` `conflicting` `too-*-args`)이라 정당한 탈락이다 — 메시지를 읽고 그 판의 이름·선언에 맞춰 손으로 옮길지 정한다.
 * `no improvement` 줄은 그 판에 옮길 것이 없다는 뜻이 아니라 **글 그대로는 안 된다**는 뜻이다 — 사유가 `missing-*` 뿐이면 판 고유 차이, `worse` 만 있으면 그 판은 다른 꼴이 맞는 것.
 * `line +1` 로 나온 match 는 코드는 맞고 줄 표 한 곳이 다른 것 — 반영한 뒤 그 판의 원본 줄 표에 맞춰 줄 나눔만 손본다.
 * `line` 은 **일치 함수만** 센다. 아직 불일치인 함수의 줄 표는 `rows -L/+N` 으로 본다(행 = 줄 표에 코드가 있는 소스 줄 `파일:줄`): L = 원본에 있고 지금 소스에도 코드가 있던 줄 가운데 후보에서 코드가 없어지는 줄 수, N = 원본에 없는 줄에 코드가 새로 생긴 수. L 이 0 이 아니면 `!` 줄에 잃는 행(`파일:줄`)이 나오고 판정이 `mixed` 가 된다(`--apply` 는 넘어간다) — 원천 판은 한 줄(`if (f() != 0)`)인데 이 판 원본은 두 줄(호출·비교)인 경우다. 코드 꼴만 가져오고 **줄은 이 판 원본의 줄 표대로 다시 나눈다**(예: 호출 결과를 지역 변수에 받고 다음 줄에서 비교). apply-patch 도 같은 손실을 `warning: … line row(s) of the original lost` 로 알린다.

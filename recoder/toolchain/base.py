@@ -1,5 +1,6 @@
 """Shared part of the toolchain plug-ins: the registry and the assembly of the compile command."""
 import os, re
+from .. import exc_text
 
 REG = {}
 
@@ -94,11 +95,13 @@ class Toolchain:
         o = w + '/out/' + cu + '.o'
         if os.path.exists(o): os.unlink(o)
         try: extra = self.expect(T, w, cu, extra)
-        except Exception as e: return None, 'expect-patch: %s' % e
+        except Exception as e:                           # (the message of an error this step raises itself; of anything else the class and the place - str() of a KeyError is a bare value, of an assert nothing)
+            from ..tools import expectpatch
+            return None, 'expect-patch: %s' % (str(e) if isinstance(e, (OSError, expectpatch.ExpectPatchError)) and str(e).strip() else exc_text(e))
         r = self.run(T, w, self.command(T, cu, extra))
         if r.returncode or not os.path.exists(o):
             err = r.stderr or ''
-            return None, ' / '.join([l for l in err.splitlines() if 'error' in l][:2])[:300] or err[-300:] or 'compile fail rc=%s' % r.returncode
+            return None, ' / '.join([l for l in err.splitlines() if 'error' in l][:2])[:300] or err.strip()[-300:] or 'compile fail rc=%s (no compiler output)' % r.returncode
         return o, None
 
     def describe(self):

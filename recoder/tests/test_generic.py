@@ -658,18 +658,157 @@ def h7_port_precheck():
     assert sum(1 for x in cands if x['na']) == len({x['tag'].split('.')[0] for x in cands if x['na']})          # one record per hunk set that is not applicable
     assert chk(T[:3] + ['\tint fd;'] + T[3:]) == 'redeclares-local:fd' and chk(T[:-2] + ['\tlog_it(fd);'] + T[-2:]) is None           # log_it is declared by neither variant: left to the compiler
     assert chk(T[:-2] + ['\tports[n].stamp = 0;'] + T[-2:]) is None and chk(T[:-2] + ['\tports[n].fd = ports[n].late;'] + T[-2:]) == 'missing-member:late'
+    assert srctext.uses(['a.b = c->d; p->q[i].r = x . y; z = 1.5e3;']) == ({'a', 'c', 'p', 'i', 'x', 'z'}, {'b', 'd', 'q', 'r', 'y'})                  # a member is read after `.` as after `->`
+    assert chk(T[:-2] + ['\tfd = hub->slot[n].opened;'] + T[-2:]) == 'missing-member:opened' and chk(T[:-2] + ['\tfd = hub->slot[n].stamp;'] + T[-2:]) is None   # a base that is no local or global: the member the source variant declares and this one never writes
     op = srctext.scope('struct big {\n#include "part.h"\n\tint a;\n};\nstruct big g;'.split('\n')); assert srctext.OPEN in op['types']['big'] and op['vars']['g'] == 'big'     # fields behind #include: not relied on
     sc = srctext.scope('typedef struct node { int v; union { int i; float f; }; struct node *next; } node_t;\nenum mode { M_A, M_B = 4 };\n#define LIMIT 9\nextern node_t *head, pool[8];\nstatic int cmp(const node_t *a) { return a->v; }\nvoid (*hook)(int);'.split('\n'))
     assert sc['types']['node_t'] == {'v', 'i', 'f', 'next'} and {'node', 'node_t', 'mode', 'M_A', 'M_B', 'LIMIT', 'head', 'pool', 'cmp', 'hook'} <= sc['top'] and sc['vars']['head'] == 'node_t', sc
     ls = srctext.local_scan(['int f(int a, const char *s)', '{', '\tunsigned long n = 0, *p;', '\tif (a) { int inner = 1; n += inner; }', '\tn += inner;', '\treturn n + g(s);', '}'])
     assert set(ls['decls']) == {'a', 's', 'n', 'p', 'inner'} and 'inner' in ls['unseen'] and 'n' not in ls['unseen'] and 'g' in ls['unseen'] and not ls['dup'], ls
     for e, want in (("x.c:3:5: error: 'dev' undeclared (first use in this function)", 'undeclared:dev'), ("error: 'port_t' has no member named 'opened'", 'no-member:opened'),
-                    ("gen: @537 unreachable (already 540 lines)", 'line-pin:@537'), ("error: expected ';' before '}' token", 'syntax:'), ("error: too few arguments to function 'f'", 'type:')):
+                    ("gen: @537 unreachable (already 540 lines)", 'line-pin:@537'), ("error: expected ';' before '}' token", "syntax:expected ';' before '}' token"), ("error: too few arguments to function 'f'", 'too-few-args:f')):
         assert crossport.err_reason(e) == want, (e, crossport.err_reason(e))
     assert crossport._reasons(__import__('collections').Counter({'missing-member:a': 2, 'missing-member:b': 1, 'unbalanced:braces': 1})).startswith('missing-member 3 (a 2, b 1)')
     t = next(iter(core.TARGETS)); T0 = core.TARGETS[t]; f = 'x.c.src'
     if T0['linepad'](core.gen_name(t, f)) == 'pad':
         assert crossport.pins_fail(t, {f: 'a\n@5\nb\n@5\nc\n'}) == 'line-pin:@5' and crossport.pins_fail(t, {f: 'a\n@5\nb\n@9\nc\n'}) is None
+
+# two variants of a shared header that declare one function with another number of parameters (and a caller of it)
+W1 = {'var.h': 'int put_var(const char *lib, const char *name, void *data, int count, int type);\nint say(const char *fmt, ...);\nint tune(int a, int b);\n#define CLAMP(a, lo, hi) ((a) < (lo) ? (lo) : (a))\n',
+      'io.c.src': """#include "var.h"
+@20
+int read_all(unsigned int n, int *buf)
+{
+	int got = 0;
+@23
+	got = fetch(n, buf);
+	if (put_var("io", "last", buf,
+	            got, 8) != 0)
+		return -1;
+	say("read %d\\n", got, n);
+	tune(got, 2);
+	return CLAMP(got, 0, 9);
+}
+"""}
+W2 = {'var.h': 'int put_var(const char *lib, const char *name, void *data, int count);\nint say(const char *fmt, ...);\nint tune(int a, int b = 0);\n#define CLAMP(a, hi) ((a) > (hi) ? (hi) : (a))\n',
+      'io.c.src': """#include "var.h"
+@40
+int read_all(unsigned int n, int *buf)
+{
+	int got = 0;
+@43
+	got = fetch(n, buf);
+	if (put_var("io", "last", buf, got) != 0)
+		return -1;
+	say("read %d\\n", got);
+	tune(got);
+	return CLAMP(got, 9);
+}
+"""}
+
+def h14_error_reasons():
+    """A candidate that does not compile is counted under a reason that says what happened: kind and what are never empty (the name
+    concerned, or the message itself), the report names the place and the candidate, and an exception without a message still shows
+    its class and where it was raised."""
+    for e, want in (("cc: /m/d/io.c:31:61: error: too many arguments to function ‘int put_var(const char*, const char*, void*, int)’ / /m/d/var.h:1:5: note: declared here", 'too-many-args:put_var'),
+                    ("cc: /m/d/io.c:9:3: error: too few arguments to function 'dev_t* find_dev(unsigned ch", 'too-few-args:find_dev'),          # cut off behind the name
+                    ("cc: /m/d/io.c:9:3: error: too few arguments to function 'in", "type:too few arguments to function 'in"),              # cut off inside it: no name is made up
+                    ("cc: x.c:1:2: error: conflicting types for 'g'", 'conflicting:g'), ("cc: a.cpp:6:9: error: conflicting declaration 'run(unsigned int, char**)::<anonymous struct> cfg'", 'conflicting:cfg'),
+                    ("cc: a.cpp:8:42: error: cannot convert 'dev_t {aka struct dev}' to 'const void*' for argument '2' to 'int put(int, const void*)'", 'conversion:dev_t to const void*'),
+                    ("cc: a.cpp:8:42: error: invalid conversion from 'unsigned char' to 'dev_t*' [-fpermissive]", 'conversion:unsigned char to dev_t*'),
+                    ("cc: a.c:14:2: error: 'else' without a previous 'if'", "syntax:'else' without a previous 'if'"), ("cc: a.c:14:2: error: duplicate case value / a.c:9:2: error: previously used here", 'syntax:duplicate case value'),
+                    ("cc: a.cpp:20:1: error: a function-definition is not allowed here before '{' token", "syntax:a function-definition is not allowed here before '{' token"),
+                    ("cc: a.c:5:9: error: incompatible types when assigning to type 'int[4]' from type 'int'", "type:incompatible types when assigning to type 'int[4]' from type 'i…"),            # a message is cut at 64 characters
+                    ("cc: a.c:5:9: error: subscripted value is neither array nor pointer nor vector", 'other:subscripted value is neither array nor pointer nor vector'),
+                    ("cc: a.c:3:5: error: 'dev' undeclared (first use in this function) / a.c:1:1: error: expected ';' before 'int'", 'undeclared:dev'),      # a name before a message
+                    ('gen: line 12 already passed (at 14)', 'line-pin:@12'), ('gen: io2.c.src:7: line 30 already passed (at 31)', 'line-pin:@30'), ('gen: cannot fit at @88', 'line-pin:@88'),
+                    ("gen: invalid literal for int() with base 10: 'x'", "line-pin:invalid literal for int() with base 10: 'x'"),            # no pin in the text: not the first number in it
+                    ('cc: compile fail rc=1 (no compiler output)', 'other:compile fail rc=1 (no compiler output)'), ('cc: docker: Error response from daemon: no such image', 'other:docker: Error response from daemon: no such image'),
+                    ('', 'other:no error text'), (None, 'other:no error text'), ('cc: ', 'other:no error text'), ('cc:  \n ', 'other:no error text'), ('gen: ', 'line-pin:no message from the line generator')):
+        got = crossport.err_reason(e); assert got == want, (e, got)
+        kind, _, what = got.partition(':'); assert kind and what.strip(), (e, got)
+    assert crossport.err_where("cc: /m/d/io.c:31:61: error: too many arguments to function ‘int put_var(int)’ / /m/d/var.h:1:5: error: declared here") == "io.c:31:61: too many arguments to function 'int put_var(int)'"
+    assert crossport.err_where('cc: c:\\w\\src\\a.cpp:12:3: error: stray @ in program') == 'a.cpp:12:3: stray @ in program' and crossport.err_where('cc: no such image') == 'no such image' and crossport.err_where('') == ''
+    assert crossport.err_diags('cc: a.c:1:2: error: one / b.h:3: fatal error: two') == [('a.c:1:2', 'one'), ('b.h:3', 'two')]
+    # the report: every error with its place, message and candidate; in the text one example per reason
+    who = dict(target='v2', func='read_all', name='read_all', src='v1', via='current', hunk='h1.keep', preview='- a  + b')
+    errs = [crossport.err_record("cc: /m/d/io.c:31:61: error: too many arguments to function 'int put_var(const char*, const char*, void*, int)'", **who),
+            crossport.err_record("cc: /m/d/io.c:40:2: error: 'else' without a previous 'if'", **dict(who, hunk='h3.keep')), crossport.err_record("cc: /m/d/io.c:41:2: error: 'else' without a previous 'if'", **dict(who, hunk='h3.lines')), crossport.err_record('', **who)]
+    assert errs[0]['reason'] == 'too-many-args:put_var' and errs[0]['at'].startswith('io.c:31:61: too many arguments') and errs[0]['message'].startswith('cc: /m/d/io.c:31:61') and errs[0]['hunk'] == 'h1.keep'
+    L = crossport.error_lines(errs)
+    assert L[0] == "  compile errors 4: syntax 2 ('else' without a previous 'if' 2), too-many-args 1 (put_var 1), other 1 (no error text 1)", L[0]
+    assert len(L) == 4 and "syntax:'else' without a previous 'if' ×2: io.c:40:2: 'else' without a previous 'if'  [v2 read_all ← v1 current h3.keep]" in L[1] and 'too-many-args:put_var ×1: io.c:31:61:' in L[2], L
+    assert crossport.error_lines(errs, 1)[-1].lstrip().startswith('… 2 more reason(s)') and crossport.error_lines([]) == []
+    assert all(x['reason'].partition(':')[2] and x['at'] is not None for x in errs)
+    # exceptions: str() of an exception may be empty or a bare value - the text built from one names the class and the place
+    from .. import exc_text
+    def boom(text, where=''): raise KeyError('')
+    def hush(text, where=''): raise AssertionError()
+    for ex in (KeyError(''), AssertionError(), ValueError()): assert str(ex) in ('', "''") and exc_text(ex).startswith(type(ex).__name__ + '(')
+    try: boom('')
+    except KeyError as ex: assert exc_text(ex) == "KeyError('') at test_generic.py:%d (boom)" % ex.__traceback__.tb_next.tb_lineno, exc_text(ex)
+    t = next(iter(core.TARGETS)); f = 'x.c.src'; m = core.TARGETS[t]['linepad'](core.gen_name(t, f)); keep = linepad.METHODS[m]
+    try:
+        r = crossport.pins_fail(t, {f: 'a\n@x9\nb\n'}); assert r.startswith('line-pin:ValueError(') and 'linepad.py:' in r and '@10' not in r, r     # a pin that is no number: "base 10" of the message is no pin
+        linepad.METHODS[m] = boom; r = crossport.pins_fail(t, {f: 'a\n@5\nb\n'}); assert r.startswith("line-pin:KeyError('') at test_generic.py:"), r
+        linepad.METHODS[m] = hush; d_ = _tmp('ex_'); open(d_ + '/a.src', 'w').write('a\n@3\nb\n')
+        r = linepad.generate(m, d_ + '/a.src', d_ + '/a.c'); assert r.startswith('linepad fail: AssertionError() at test_generic.py:') and crossport.err_reason('gen: ' + r).startswith('line-pin:linepad fail: AssertionError()'), r
+    finally: linepad.METHODS[m] = keep; shutil.rmtree(locals().get('d_', ''), ignore_errors=True)
+    class Quiet(toolchain.Toolchain):
+        name = 'quiet'; kind = 'local'; cc = cxx = 'cc'; c_flags = cxx_flags = ''; caps = {}; note = ''
+        def __init__(self, err, exc=None): self.err = err; self.exc = exc
+        def run(self, T, w, cmd): return type('R', (), dict(returncode=3, stderr=self.err))()
+        def expect(self, T, w, cu, extra):
+            if self.exc: raise self.exc
+            return extra
+    d_ = _tmp('tq_')
+    try:
+        T = dict(cus={'a': 'a.c'}, inc='')
+        assert Quiet('  \n')
+        o, e = Quiet(' \n ').compile(T, d_, 'a'); assert o is None and e == 'compile fail rc=3 (no compiler output)' and crossport.err_reason('cc: ' + e) == 'other:' + e, e
+        o, e = Quiet('', KeyError('')).compile(T, d_, 'a'); assert o is None and e.startswith("expect-patch: KeyError('') at test_generic.py:"), e
+        o, e = Quiet('', OSError('no room')).compile(T, d_, 'a'); assert e == 'expect-patch: no room', e
+    finally: shutil.rmtree(d_, ignore_errors=True)
+    old = search.baseline                                        # a target that cannot be built here: the verdicts fall back to the functions table - and the run says why
+    try:
+        def gone(*a, **k): raise SystemExit('base gen fail x.c.src: @5 unreachable (already 9 lines)')
+        def bare(*a, **k): raise KeyError('')
+        search.baseline = gone; n = crossport.states_now(t); assert n == {} and n.err.startswith("SystemExit('base gen fail x.c.src: @5 unreachable") and 'test_generic.py:' in n.err, n.err
+        search.baseline = bare; n = crossport.states_now(t); assert n.err.startswith("KeyError('') at test_generic.py:"), n.err
+        search.baseline = lambda *a, **k: {}; assert crossport.states_now(t).err is None
+    finally: search.baseline = old
+    src = inspect.getsource(crossport.run)
+    assert 'err_record(' in src and 'error_lines(errs)' in src and 'errors=errs' in src and 'nobase=nobase' in src and "do not compile" in src and 'if n.err: out(' in src
+    for k in ('errors[', 'nobase[', 'reason, at, message'): assert k in contracts.CONTRACTS['crossport'][2], k
+
+def h15_port_arg_count():
+    """A call carried from a variant that declares the function with another number of parameters is not applicable (arg-count),
+    told before compiling - only where the declarations of the destination fix the number: variadic functions, default arguments,
+    macros and locals are left to the compiler."""
+    si = crossport.info('w1', W1); ti = crossport.info('w2', W2)
+    assert si['sigs']['put_var'] == {5} and ti['sigs']['put_var'] == {4} and ti['sigs']['say'] == {None} and ti['sigs']['tune'] == {None} and si['sigs']['tune'] == {2} and 'CLAMP' in ti['macros'] and ti['sigs']['read_all'] == {2}
+    LS, a, b = _fn(W1, 'read_all', 'io.c.src'); LT, c, d = _fn(W2, 'read_all', 'io.c.src'); S = LS[a:b + 1]; T = LT[c:d + 1]
+    chk = lambda N: crossport.precheck(T, N, S, ti, si)
+    cands, H = crossport.candidates(T, T, S, 32, crossport.linenos(LT)[c:d + 1], crossport.linenos(LS)[a:b + 1], chk)
+    by = {}
+    for x in cands: by.setdefault(H.preview(x['ks']).split('  + ')[1][:12], set()).add(x['na'])
+    assert {k: v for k, v in by.items() if 'put_var' in k} and all(v == {'arg-count:put_var'} for k, v in by.items() if 'put_var' in k), by          # the call that spans two lines, five arguments against four
+    one = lambda l: chk(T[:-2] + [l] + T[-2:])
+    assert one('\tput_var("io", "n", buf, got, 8);') == 'arg-count:put_var' and one('\tput_var("io", "a,b(", buf, got);') is None and one('\tput_var("io", "n", buf,') == 'unbalanced:braces'
+    assert one('\tsay("x", 1, 2, 3);') is None and one('\ttune(got, 2);') is None and one('\tgot = CLAMP(got, 0, 9);') is None           # `...`, a default argument, a macro
+    assert one('\tgot = buf->put_var(1);') is None and one('\tgot = fetch(n, buf, 3);') is None                                          # a member; a function neither variant declares
+    assert crossport.arg_count(T, T[:-2] + ['\tput_var("io", "n", buf, got, 8);'] + T[-2:], ti, si, {'put_var'}) is None                   # a local of that name (a pointer to a function)
+    assert crossport.arg_count(T, T, ti, si) is None and crossport.arg_count(T, T[:-2] + ['\tput_var(1, 2, 3);'] + T[-2:], ti, si) is None  # nothing added; a count neither variant has
+    cs = srctext.call_args(['int f(int a)', '{', '\tif (g("a,)", h(1, 2),', '\t      a) != 0) k();', '\tm(x<int, int>(a));', '#define Q(a) r(a, 1)', '\treturn p->q(1) + s . t(2);', '}'], body=True)
+    assert cs == [(2, 3, 'g', 3), (2, 2, 'h', 2), (3, 3, 'k', 0)], cs
+    for h, want in (('int f(int a, char *b)', 2), ('int f(void)', 0), ('int f()', None), ('int f(const char *fmt, ...)', None), ('int f(int a, int b = 3)', None), ('void (*hook)(int)', 1), ('int f(int a) __attribute__((noinline))', 1),
+                    ('int C::get(int a) const', 1), ('int f(std::map<int, int> m)', None), ('int f', None)):
+        assert srctext.param_count(h) == want, (h, srctext.param_count(h))
+    sc = srctext.scope('int f(int a);\nint f(int a, int b) { return a; }\ntypedef void (*cb_t)(int);\nstruct S { int get(int a) const; };\nint x = g(1, 2);\nenum e { A = 1 };'.split('\n'))
+    assert sc['sigs'] == {'f': {1, 2}, 'get': {1}} and sc['macros'] == set(), sc['sigs']
+    src = inspect.getsource(crossport.run)
+    assert "startswith('arg-count:')" in src and "in state" in src and "it['arity']" in src          # a bundle that edits the called function is left to the compiler; alone the hunk is not grown upon
+    assert 'arg-count' in inspect.getsource(report.attach) or 'argument count' in inspect.getsource(report)
 
 def h9_states_of_current_sources():
     """Which functions match is asked of the current sources: the functions table holds the verdicts of the last scan, so a function that
@@ -1153,7 +1292,7 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g10_line_numbers, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g10_line_numbers, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h14_error_reasons, h15_port_arg_count, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):

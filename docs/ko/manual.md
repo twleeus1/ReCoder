@@ -262,8 +262,18 @@ JSON 은 `branches[]`·`best`·`combo.sets[]` 에 `line`·`file`(③), `src_line
 * **적용 가능 검사**: 컴파일 전에 대상 판의 소스와 대조해, 대상에 없는 이름을 쓰는 후보는 error 가 아니라 `na`(not applicable)로 세고 사유를 붙인다 —
   `missing-identifier`(원천이 자기 소스에 선언한 함수·전역·매크로가 대상에 없음), `missing-member`(대상의 구조체에 없는 멤버), `needs-local`(지역
   변수의 선언이 옮기지 않는 줄 묶음이나 안쪽 블록에 있음), `drops-local`(아직 쓰는 지역 변수의 선언을 지움), `redeclares-local`, `unbalanced`(중괄호),
-  `line-pin`(`@N` 을 줄 생성기가 맞출 수 없음). 두 판 어디에도 선언이 없는 이름(라이브러리 함수·시스템 매크로)은 컴파일러에 맡긴다. `--no-check` 는 전부 컴파일.
-  남은 컴파일 오류도 사유별로 요약한다(`undeclared` `no-member` `syntax` `type` `line-pin` …).
+  `line-pin`(`@N` 을 줄 생성기가 맞출 수 없음), `arg-count`(옮긴 줄의 호출이 넘기는 인자 수를 대상 판의 선언이 받지 않음 — 두 판이 같은 함수를 인자 수가
+  다르게 선언한 경우. 대상의 선언이 모두 인자 수를 고정할 때만 본다: `...`·기본 인자·빈 괄호·매크로·같은 이름의 지역 변수는 컴파일러에 맡긴다. 같은 후보가 그
+  함수 자체의 변경을 함께 옮기면 거르지 않는다). 두 판 어디에도 선언이 없는 이름(라이브러리 함수·시스템 매크로)은 컴파일러에 맡긴다. `--no-check` 는 전부 컴파일.
+* **컴파일 오류의 사유**: 검사를 통과했는데 컴파일러가 거부한 후보는 `error` 로 세고, 컴파일러의 첫 진단에서 읽은 `종류:내용` 사유를 붙인다. 내용은 비지 않는다 —
+  이름이 있는 종류는 그 이름(`undeclared:이름` `no-member:멤버` `redeclared:이름` `too-many-args:함수` `too-few-args:함수` `conflicting:이름`
+  `conversion:형 to 형` `line-pin:@N`), 이름이 없는 종류는 진단 메시지 자체(`syntax:메시지` `type:메시지` `other:메시지`, 64자까지)다. 그래서 서로 다른 오류가
+  한 칸으로 합쳐지지 않는다. 요약 줄 아래에 사유마다 예 하나가 붙는다: `사유 ×건수: 파일:줄:열: 메시지  [대상 함수 ← 원천 출처 후보]`(자주 나온 8개까지).
+  파일·줄은 컴파일러가 댄 것(생성된 소스의 줄 = 컴파일러가 세는 줄)이다. JSON `errors[]` 에는 오류 후보 전부가 `{target, func, name, src, via, hunk, reason,
+  at, message, preview}` 로 실린다. 줄 생성기·툴체인 단계에서 난 예외가 사유가 될 때는 예외 클래스·인자·발생 위치(`KeyError('') at 파일:줄 (함수)`)를 적는다.
+  대상 판의 CU 가 지금 소스로 컴파일되지 않으면 그 CU 의 후보는 견줄 기준이 없어 채점하지 않는다 — `! <대상> <CU>: the current sources of this CU do not
+  compile (사유 - 위치)` 줄과 JSON `nobase[]` 로 알린다. 대상을 여기서 아예 빌드할 수 없어 현재 소스 판정을 못 구하면(functions 표로 대신한다) `! <대상>: the
+  current sources could not be compiled (예외 …)` 줄이 나온다.
 * **조합**: 함수와 헬퍼 각각의 가장 좋은 후보를 합치고(bundle), 그 뒤 줄 묶음을 하나씩 더해 좋아지는 동안 계속한다(`--depth` 단계, 0 = 끔).
 * **줄 표 행**: `line +N` 은 **코드가 일치하는 함수** 가운데 줄 표가 다른 것의 수라, 아직 일치하지 않는 함수의 줄 표는 거기 잡히지 않는다(후보가 두 줄을 한 줄로
   합쳐 원본의 행을 잃어도 `line +0`). 그래서 함수마다 **줄 표에 행이 있는 소스 줄**(`파일:줄` — 주소·줄마다의 행 수·판별자는 블록 배치를 따라 달라지므로 뺀다)의
@@ -274,7 +284,7 @@ JSON 은 `branches[]`·`best`·`combo.sets[]` 에 `line`·`file`(③), `src_line
   줄을 다시 나눈다. `apply`·`apply-patch` 도 전체 빌드 전후를 같은 방법으로 견줘 `warning: N line row(s) of the original lost - …` 를 낸다(거부는 아님, JSON `rows_lost`).
   같은 점수면 행이 원본에 가까운 후보가 앞선다. JSON 은 `found[].rows{lost, back, new, gone, funcs}`·`found[].rows_lost`. `run` 의 후보 줄에도 잃는 행이 붙는다.
   한계: 코드가 다른 함수에서는 줄 나눔이 아니라 코드 차이 때문에(문장이 다른 줄 코드에 합쳐짐, 두 출구가 하나로 합쳐짐) 줄의 코드가 없어질 수도 있다 — 행 이름을 보고 판단한다.
-* 개선이 없는 (대상, 함수)는 `no improvement (na=… same=… worse=…); 사유` 한 줄로 왜 못 옮겼는지 보인다. JSON 은 `stats` `na` `reasons` `unported`.
+* 개선이 없는 (대상, 함수)는 `no improvement (na=… same=… worse=…); 사유` 한 줄로 왜 못 옮겼는지 보인다. JSON 은 `stats` `na` `reasons` `errors` `nobase` `unported`.
 
 ## 11. 툴체인 플러그인
 `recoder/toolchain/` 은 로컬·Docker·Wine 공통 인터페이스(`compile(T, w, cu, extra)` · `command()` · `caps` · `describe()`)만 갖고 프로젝트 값이 없다.

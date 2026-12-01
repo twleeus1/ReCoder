@@ -13,6 +13,8 @@ Two line numbers therefore exist for a line of a .src: its line in the .src (wha
 "pin + distance from the pin": a stretch that overflows loses blank lines or has lines joined, and every line behind them moves up.
 The generator and linemap are one code path (each generated line carries the .src lines it was made of), so they cannot disagree."""
 
+from .. import exc_text
+
 class LinepadError(Exception):
     pass
 
@@ -123,7 +125,7 @@ def generate(method, srcpath, dstpath):
     """Read srcpath and write dstpath. Returns an error text or None."""
     if method not in METHODS: return 'linepad: unknown method %r (available: %s)' % (method, ' '.join(METHODS))
     try: s = METHODS[method](open(srcpath).read(), srcpath)
-    except (LinepadError, ValueError, AssertionError) as e: return (str(e) or 'linepad fail')[-300:]
+    except (LinepadError, ValueError, AssertionError) as e: return (str(e) or 'linepad fail: ' + exc_text(e))[-300:]      # (an exception without a message still says what it is and where it was raised)
     open(dstpath, 'w').write(s); return None
 
 if __name__ == '__main__':          # python -m recoder.tools.linepad <method> <in.src> <out>   (for gen / build scripts; $RECODER_PYTHON is the interpreter recoder runs with)

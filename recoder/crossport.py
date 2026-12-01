@@ -23,8 +23,13 @@ the destination function (white space ignored, @N lines and blank lines skipped)
   pin   = the lines of the source with its @N pins, each moved by the distance between the two variants at that place (the line number of
           the unchanged line in front of the hunk in the destination minus that in the source).
 Applicability: before anything is compiled a candidate is checked against the sources of the destination - a name the destination does
-not have (function, global, macro, struct member), a local whose declaration is in a hunk that is not carried, a dropped declaration
-that is still used, unbalanced braces. Such a candidate is counted as `na` (not applicable) with the reason instead of a compile error.
+not have (function, global, macro, struct member), a call that passes a number of arguments the function does not take there, a local
+whose declaration is in a hunk that is not carried, a dropped declaration that is still used, unbalanced braces. Such a candidate is
+counted as `na` (not applicable) with the reason instead of a compile error.
+Compile errors: a candidate the check lets through and the compiler rejects is counted as `error` under a reason `kind:what` read from
+the first diagnostics (err_reason) - what is never empty: the name concerned, or the message itself when the kind has no name
+(syntax, type, other). Each one is listed with the place the compiler names (file:line:column of the generated source), the
+message and the candidate it belongs to (errors[] of the result; one example per reason in the text).
 Combination: the best candidates of the wanted function and of its helpers are joined (bundle), then hunks are added one at a time
 while the result gets better (`--depth` steps).
 Scoring is search.evaluate (compile only that CU in a copy) + search.judge. Only improvements are reported, nothing is applied - a
@@ -40,7 +45,7 @@ Semantic check: a candidate judged better / mixed is compiled once more with the
 the original does not have appears - or stops passing a constant argument that the original passes, the candidate is `risky`
 (reported with the items, never applied, not combined further): fewer differing lines are no gain when the original does something else."""
 import os, re, json, difflib, collections
-from . import core, search, srctext
+from . import core, search, srctext, exc_text
 from .core import db
 
 OKST = ('match', 'align', 'guess', search.LEGACY_GUESS)
@@ -49,6 +54,7 @@ SIM = 0.5            # `current` mode: the function texts of the two variants mu
 FORMS = ('keep', 'lines', 'pin')          # when two forms give the same text the earlier name is used
 HELPER_DEPTH = 3     # helpers of helpers: how far the calls of the wanted function are followed
 HELPER_MAX = 6       # helpers looked at per function
+ERR_SHOWN = 8        # compile error reasons shown with an example in the text (all of them are in errors[] of the result)
 
 def code(L):
     """Lines -> [(original index, line with white space normalised)] - @N lines and blank lines skipped."""
@@ -68,13 +74,15 @@ _INFO = {}
 def info(t, files=None):
     """What the sources of target t declare and use -> dict(ids = every identifier written, top = names declared at file scope,
     members = struct fields declared, muse = names written after . or ->, funcs = {name: file} of the function definitions, lines = {file: [line]},
-    types = {struct tag / typedef name: fields}, vars = {global: type name}, alias = {typedef name: type name})."""
+    types = {struct tag / typedef name: fields}, vars = {global: type name}, alias = {typedef name: type name}, macros = #define names,
+    sigs = {function: the parameter counts of its definitions and prototypes, None among them when one does not fix the number})."""
     if files is None and t in _INFO: return _INFO[t]
     F = files if files is not None else search.read_src(t)
-    d = dict(ids=set(), top=set(), members=set(), muse=set(), funcs={}, lines={}, types={}, vars={}, alias={})
+    d = dict(ids=set(), top=set(), members=set(), muse=set(), funcs={}, lines={}, types={}, vars={}, alias={}, macros=set(), sigs={})
     for f in sorted(F, key=lambda f: (f.replace('.src', '').endswith('.h'), f)):
         L = d['lines'][f] = F[f].split('\n'); p, m = srctext.uses(L); sc = srctext.scope(L)
-        d['ids'] |= p | m; d['muse'] |= m; d['top'] |= sc['top']; d['members'] |= sc['members']
+        d['ids'] |= p | m; d['muse'] |= m; d['top'] |= sc['top']; d['members'] |= sc['members']; d['macros'] |= sc['macros']
+        for n, v in sc['sigs'].items(): d['sigs'].setdefault(n, set()).update(v)
         for n, v in sc['types'].items(): d['types'][n] = (d['types'][n] | v | {srctext.OPEN}) if (n in d['types'] and d['types'][n] != v) else v      # two bodies under one name: not relied on
         for k in ('vars', 'alias'):
             for n, v in sc[k].items(): d[k].setdefault(n, v)
@@ -128,8 +136,9 @@ def _funcs_at(lines, changed, names):
 
 _RANK = {'MATCH': 5, 'ALIGN': 4, 'RENUM': 3, 'DIFF': 2, 'FOREIGN': 1}
 class Now(dict):
-    """Result of states_now: {function symbol (clone numbers removed): verdict}, and in .cus the symbols as they are compiled now ({CU: {symbol: verdict}})."""
-    cus = None
+    """Result of states_now: {function symbol (clone numbers removed): verdict}, and in .cus the symbols as they are compiled now ({CU: {symbol: verdict}}).
+    .err = why there are no verdicts at all (the target could not be built here: the exception, exc_text), else None."""
+    cus = None; err = None
 
 def states_now(t, J=8):
     """{function symbol (clone numbers removed): 'MATCH' | 'ALIGN' | 'RENUM' | 'DIFF' | 'FOREIGN'} of target t as its sources compile now
@@ -138,7 +147,7 @@ def states_now(t, J=8):
     everything when the target cannot be built here: the functions concerned keep the state of the table."""
     out = Now(); out.cus = {}
     try: r = search.baseline(t, J=J, store=False)
-    except (Exception, SystemExit): return out
+    except (Exception, SystemExit) as e: out.err = exc_text(e); return out
     for cu in r:
         out.cus[cu] = {k: v[2] for k, v in r[cu]['funcs'].items()}
         for k, v in r[cu]['funcs'].items():
@@ -415,6 +424,10 @@ def precheck(T, N, src, ti, si):
       missing-member      a member that the struct of the destination does not have (the type of `base` in base.member is looked up when base is
                           a local or a global), or one the source target declares and the destination neither declares nor uses
       missing-identifier  a function / global / macro / type declared at file scope in the source target that the destination never mentions
+      arg-count           a call in the carried lines passes a number of arguments that no declaration of the function in the destination
+                          takes, while one in the source target does (the two variants declare the function differently). Only when every
+                          declaration in the destination fixes the number (no `...`, no default argument, no empty brackets) and the name is
+                          no macro and no local in either variant
       needs-local         a local is used where no declaration reaches (its declaration is in a hunk that is not carried, or in an inner block of the destination)
       drops-local         the declaration of a local is dropped while the destination still uses it
       redeclares-local    a local ends up declared twice in one block
@@ -434,24 +447,117 @@ def precheck(T, N, src, ti, si):
         if x in si['members'] and x not in ti['members'] and x not in ti['muse']: return 'missing-member:' + x
     for x in sorted(pa - pt):
         if x not in ld and x not in ls and x not in ti['ids'] and x in si['top']: return 'missing-identifier:' + x
+    x = arg_count(T, N, ti, si, set(ld) | ls)
+    if x: return 'arg-count:' + x
     for x in sorted((sn['unseen'] & (set(ld) | set(so['decls']) | ls)) - so['unseen'] - ti['top']):          # a local of either variant written where no declaration reaches
         return ('drops-local:' if (x in so['decls'] and x not in ld) else 'needs-local:') + x
     for x in sorted(sn['dup'] - so['dup']): return 'redeclares-local:' + x
     return None
 
-def err_reason(e):
-    """Compile / generation error text -> 'kind:name' (for the summary by reason)."""
-    e = e or ''
-    if e.startswith('gen:'): return 'line-pin:' + (re.search(r'@\d+', e).group(0) if re.search(r'@\d+', e) else 'linepad')
-    m = re.search(r"error: [‘'`]?([A-Za-z_]\w*)[’'`]? undeclared|implicit declaration of function [‘'`]?([A-Za-z_]\w*)|[‘'`]([A-Za-z_]\w*)[’'`] was not declared", e)
+def arg_count(T, N, ti, si, local=()):
+    """Name of a function that the carried-over text N (text T before) calls with a number of arguments the destination does not declare
+    it with, or None. ti / si = info() of the destination / source target; local = names that are locals in either variant.
+    Only a call on a line the change adds or rewrites counts (a call that spans lines: any of its lines), and only when it is certain by
+    shape: every declaration of the name in the destination fixes its parameter count and none of them has that count, a declaration
+    in the source target has it, and the name is no macro of either target. Everything else is left to the compiler."""
+    old = {x[1] for x in code(T)}; new = {i for i, x in code(N) if x not in old}
+    for a, b, name, n in srctext.call_args(N, body=True):
+        if not any(i in new for i in range(a, b + 1)) or name in local or name in ti['macros'] or name in si['macros']: continue
+        ct = ti['sigs'].get(name); cs = si['sigs'].get(name)
+        if ct and cs and None not in ct and n not in ct and n in cs: return name
+    return None
+
+_SYNTAX = r"expected |at end of input|stray |without a previous|duplicate (case|label|member)|is not allowed here|not within a (switch|loop)|not within (loop|switch)|unterminated |missing terminating"
+_TYPE = r'incompatible|conflicting |too (few|many) arguments|invalid (operands|conversion|use|type)|cannot convert|no matching function|ambiguat|lvalue required|assignment of read-only'
+
+def err_diags(e):
+    """Error text of a candidate (search.evaluate: 'cc: <first diagnostics joined by " / ">' or 'gen: <line generator message>') ->
+    [(where, message)] per diagnostic: where = 'file:line[:column]' as the compiler names it (file without its directory - the
+    generated source, so the line is the one the compiler counts), None when the text has none; message = what follows `error:`,
+    quotes written as ', white space collapsed. A text without any diagnostic gives one entry with the text itself."""
+    body = re.sub(r'^\s*(?:cc|gen):\s*', '', e or '').strip(); out = []
+    for seg in body.split(' / '):
+        seg = re.sub(r'\s+', ' ', re.sub("[‘’`]", "'", seg)).strip(); seg = seg[:-2].rstrip() if seg.endswith(' /') else seg
+        if not seg: continue
+        m = re.match(r"(?:(\S+?):(\d+)(?::(\d+))?:\s*)?(?:fatal )?error:\s*(.*)$", seg) or re.match(r"(\S+?):(\d+)(?::(\d+))?:\s*(.*)$", seg)
+        if not m: out.append((None, seg)); continue
+        at = '%s:%s%s' % (re.split(r'[\\/]', m.group(1))[-1], m.group(2), ':' + m.group(3) if m.group(3) else '') if m.group(1) else None
+        out.append((at, m.group(4).strip() or seg))
+    return out or [(None, body)]
+
+def err_where(e):
+    """'file:line[:column]: message' of the first diagnostic of an error text that names a place, else its first message ('' for an empty text)."""
+    ds = err_diags(e); w, msg = next((d for d in ds if d[0]), ds[0])
+    return ('%s: %s' % (w, msg)) if w else msg
+
+def _pin_of(msg):
+    """'@N' of a line generator message ('@N unreachable ...', 'line N already passed ...', 'cannot fit at @N'), or None."""
+    m = re.search(r'@(\d+)', msg or '') or re.search(r'\bline (\d+) already passed', msg or '')
+    return '@' + m.group(1) if m else None
+
+def _decl_name(d):
+    """Name of what a declaration declares, as a diagnostic quotes it: 'int f(const char*, int)' -> f, 'f' -> f, 'node_t* g' -> g,
+    'f(unsigned int)::<anonymous struct> cfg' -> cfg (a local of f). None when the text names nothing (a bare type)."""
+    d = d.strip()
+    if d.endswith(')'):                                  # the parameter list: the last bracket group
+        k = 0
+        for i in range(len(d) - 1, -1, -1):
+            k += (d[i] == ')') - (d[i] == '(')
+            if k == 0: d = d[:i]; break
+    ids = re.findall(r'[A-Za-z_~][\w~]*', d)
+    return ids[-1] if ids and ids[-1] not in srctext._TYPE_KW else None
+
+def err_reason(e, width=64):
+    """Compile / generation error text -> 'kind:what' (for the summary by reason). what is never empty: the name the diagnostic is
+    about, or - for the kinds that have no name - the message itself (at most width characters), so that two different errors are
+    not counted as one and a reason always says what happened:
+      line-pin:@N             the line generator rejects the text (gen:)
+      undeclared:name  no-member:name  redeclared:name
+      too-many-args:function  too-few-args:function      the call does not fit the declaration of the destination
+      conflicting:name        a declaration that contradicts an earlier one (a carried header against the prototype)
+      conversion:A to B       an argument / value of another type
+      type:message            other type errors          syntax:message  a hunk that carries half of a construct
+      other:message           anything else (also a compiler that did not run: the text it left)"""
+    e = (e or '').strip(); cut = lambda s: s if len(s) <= width else s[:width - 1].rstrip() + '…'
+    if e.startswith('gen:'): return 'line-pin:' + (_pin_of(e) or cut(e[4:].strip()) or 'no message from the line generator')
+    q = re.sub("[‘’`]", "'", e)
+    m = re.search(r"error: '?([A-Za-z_]\w*)'? undeclared|implicit declaration of function '?([A-Za-z_]\w*)|'([A-Za-z_]\w*)' was not declared", q)
     if m: return 'undeclared:' + next(x for x in m.groups() if x)
-    m = re.search(r"has no member named [‘'`]?([A-Za-z_]\w*)", e)
+    m = re.search(r"has no member named '?([A-Za-z_]\w*)", q)
     if m: return 'no-member:' + m.group(1)
-    m = re.search(r"(?:redeclaration|redefinition) of [‘'`]?(?:\w+ )*([A-Za-z_]\w*)", e)
+    m = re.search(r"(?:redeclaration|redefinition) of '?(?:\w+ )*([A-Za-z_]\w*)", q)
     if m: return 'redeclared:' + m.group(1)
-    if re.search(r"error: expected |at end of input|stray |without a previous|duplicate (case|label|member)", e): return 'syntax:'
-    if re.search(r'incompatible|conflicting (types|declaration)|too (few|many) arguments|invalid (operands|conversion)|cannot convert|no matching function', e): return 'type:'
-    return 'other:'
+    m = re.search(r"too (few|many) arguments to function '([^']*)'", q) or re.search(r"too (few|many) arguments to function '([^'(]*)\(", q)       # (the quoted declaration whole, or cut off behind its name - never a name that is cut off itself)
+    if m and _decl_name(m.group(2)): return 'too-%s-args:%s' % (m.group(1), _decl_name(m.group(2)))
+    m = re.search(r"(?:conflicting (?:types for|declaration(?: of)?)|ambiguating new declaration(?: of)?) '([^']*)'", q)
+    if m and _decl_name(m.group(1)): return 'conflicting:' + _decl_name(m.group(1))
+    m = re.search(r"(?:cannot convert|invalid conversion from) '([^']*)'?(?: to '([^']*))?", q)
+    if m:
+        ty = lambda s: re.sub(r'\s*\{aka [^}]*\}?', '', s or '').strip() or '…'
+        return 'conversion:' + cut('%s to %s' % (ty(m.group(1)), ty(m.group(2))))
+    ds = err_diags(e)
+    for kind, rx in (('syntax', _SYNTAX), ('type', _TYPE)):
+        for w, msg in ds:
+            if re.search(rx, msg): return '%s:%s' % (kind, cut(msg))
+    return 'other:' + (cut(ds[0][1]) or 'no error text')
+
+def err_record(text, **who):
+    """One rejected candidate for errors[] of the result: who it is (target, func, name, src, via, hunk, preview) with reason = err_reason,
+    at = the first diagnostic with its place (err_where) and message = the error text as the compile job returned it."""
+    return dict(who, reason=err_reason(text), at=err_where(text), message=text or '')
+
+def error_lines(errs, shown=None):
+    """Text lines for the compile errors of a run (errs = [err_record]): the count by reason, then one example per reason - where the
+    compiler stopped, what it said and which candidate it was - for the `shown` most frequent reasons (ERR_SHOWN)."""
+    shown = ERR_SHOWN if shown is None else shown
+    cnt = collections.Counter(x['reason'] for x in errs)
+    if not cnt: return []
+    out = ['  compile errors %d: %s' % (len(errs), _reasons(cnt))]
+    for k, v in cnt.most_common(shown):
+        x = next(x for x in errs if x['reason'] == k)
+        out.append('      %s ×%d: %s  [%s %s ← %s %s %s]' % (k, v, x['at'][:200], x['target'], x['name'][:30], x['src'], x['via'], x['hunk']))
+    if len(cnt) > shown: out.append('      … %d more reason(s): every error is in errors[] of --json' % (len(cnt) - shown))
+    return out
 
 def _reasons(cnt, top=4):
     """Counter of 'kind:name' -> 'kind N (name n, ...)' texts, most frequent first."""
@@ -467,8 +573,8 @@ def pins_fail(t, mods):
     for f, text in mods.items():
         if not f.endswith('.src') or '\n@' not in text: continue
         try: linepad.METHODS[core.TARGETS[t]['linepad'](core.gen_name(t, f))](text, f)
-        except (linepad.LinepadError, ValueError, AssertionError, KeyError) as e:
-            m = re.search(r'@?(\d+)', str(e)); return 'line-pin:@' + (m.group(1) if m else '?')
+        except (linepad.LinepadError, ValueError, AssertionError, KeyError) as e:           # (the pin is read from a generator message only: any other text may hold a number of its own)
+            return 'line-pin:' + ((_pin_of(str(e)) if isinstance(e, linepad.LinepadError) else None) or exc_text(e))
     return None
 
 # ---------------------------------------------------------------- run
@@ -481,7 +587,9 @@ def family_of(S, all_=False):
     return out
 
 def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24, out=print, save=True, limit=None, any_state=False, helpers=True, check=True, depth=3, fresh=True, semantic=True):
-    """-> dict(found=[...improvements], tried, pairs, changes, stats, na, reasons, unported). Nothing is applied.
+    """-> dict(found=[...improvements], tried, pairs, changes, stats, na, reasons, errors, nobase, unported). Nothing is applied.
+    errors = every candidate the compiler rejected: dict(target, func, name, src, via, hunk, reason, at, message, preview);
+    nobase = destination CUs whose current sources do not compile (their candidates cannot be judged and are not scored).
     fresh: which functions match is asked of the current sources (states_now) instead of the functions table; semantic: candidates
     judged better / mixed are checked with lint against the baseline (risky when they move away from the original)."""
     from . import audit, lint
@@ -493,6 +601,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         if not fresh: return None
         if t not in NOW:
             n = NOW[t] = states_now(t, J); vw = _view(con, t, n)
+            if n.err: out('  ! %s: the current sources could not be compiled (%s) - the functions table of the last scan decides which functions match' % (t, n.err))
             old = [(f, st) for b, f, v, st, cu, f0 in vw if v is not None and (st in OKST) != core.is_ok(v)]
             if old: out('  %s: %d function(s) changed between match and no match since the last scan (%d match now) - the current sources decide; `recoder scan %s` refreshes the table' % (
                 t, len(old), sum(1 for f, st in old if st not in OKST), t))
@@ -532,8 +641,12 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
                 if cands:
                     form0 = FORMS[max(FORMS.index(x['form']) for x in cands)]          # the form closest to the source that this change has
                     dead = {x['ks'][0] for x in cands if len(x['ks']) == 1 and (x['na'] or '').split(':')[0] in ('missing-identifier', 'missing-member')}       # hunks no combination makes applicable
-                    plan.setdefault((T, fnT), []).append(dict(c=c, en=en, fname=fname, a=a, b=b, L=L, cands=cands, H=H, chk=chk, form0=form0, dead=dead)); npair += 1; nhelp += bool(c.get('hname'))
+                    arity = {x['ks'][0]: x['na'].split(':', 1)[1] for x in cands if len(x['ks']) == 1 and (x['na'] or '').startswith('arg-count:')}
+                    plan.setdefault((T, fnT), []).append(dict(c=c, en=en, fname=fname, a=a, b=b, L=L, cands=cands, H=H, chk=chk, form0=form0, dead=dead, arity=arity)); npair += 1; nhelp += bool(c.get('hname'))
     if limit: plan = dict(list(plan.items())[:limit])
+    for items in plan.values():                       # a call with the argument count of the source variant: applicable only together with a change of the called function itself (a helper edited for the same destination function)
+        ens = {it['en'] for it in items}
+        for it in items: it['dead'] |= {h for h, callee in it['arity'].items() if callee not in ens}
     ctxs = {}
     for (T, fnT) in plan: ctxs[(T, fnT)] = (core.base_dir(T), FT[T], table_of(T)[fnT][1])
     def text_of(T, fnT, state):
@@ -550,14 +663,18 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         own = core.src_name(T, fnT)
         return '+'.join(('%s.%s' % (it['H'].label(ks), form)) if (it['en'] == own and len(parts) == 1) else '%s/%s.%s' % (it['en'], it['H'].label(ks), form) for it, ks, form in parts)
 
-    seen = set(); E = []; stats = collections.Counter(); nar = collections.Counter(); err = collections.Counter(); whyno = {}; tally = {}
+    seen = set(); E = []; stats = collections.Counter(); nar = collections.Counter(); err = collections.Counter(); whyno = {}; tally = {}; errs = []; lost = collections.Counter()
     def submit(T, fnT, parts, kind, pv=None):
         """Queue one candidate (parts = [(item, hunk numbers, form)]) -> its record dict, or None when it is the same text as an earlier one."""
         base, ft, cu = ctxs[(T, fnT)]; state = {}; why = None
         for it, ks, form in parts:
             N = it['H'].build(ks, form)
             if N is None or N == it['L']: return None
-            state[it['en']] = (it, N); why = why or (it['chk'](N) if it['chk'] else None)
+            state[it['en']] = (it, N)
+        for it, N in list(state.values()):
+            w = it['chk'](N) if it['chk'] else None
+            if w and w.startswith('arg-count:') and w.split(':', 1)[1] in state: w = None      # the called function is edited in the same candidate: its declaration here is not the one the check read - the compiler decides
+            why = why or w
         F = text_of(T, fnT, state); mods = search.diff_files(ft, F)
         if not mods: return None
         why = why or pins_fail(T, mods)
@@ -595,14 +712,16 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
             if e['na']:
                 e['cls'] = 'na'; stats['na'] += 1; nar[e['na']] += 1; whyno.setdefault((T, fnT), collections.Counter())[e['na']] += 1; tally.setdefault((T, fnT), collections.Counter())['na'] += 1
                 continue                                     # never compiled: not an attempt (the attempts table counts tries)
-            if 'error' in b: e['cls'] = None; continue
+            if 'error' in b: e['cls'] = None; lost[(T, cu)] += 1; continue          # the CU does not compile as it is: nothing to judge against (reported once per CU below)
             r = e['r']; cls, dr, nm, tc_ = search.judge(T, ft, e['F'], b, r, fnT)
             e.update(cls=cls, dr=dr, nm=nm, tc=tc_, key=search.key(r, fnT)[0] if 'error' not in r else None); judged.append(e)
         moved(judged)
         for e in judged:
             T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; r = e['r']; cls = e['cls']; pat = 'crossport:%s:%s:%s' % (e['c']['src'], e['via'], e['lab'])
             stats[cls] += 1; tally.setdefault((T, fnT), collections.Counter())[cls] += 1
-            if cls == 'error': k = err_reason(r['error']); err[k] += 1; whyno.setdefault((T, fnT), collections.Counter())[k] += 1
+            if cls == 'error':
+                errs.append(err_record(r['error'], target=T, func=fnT, name=core.src_name(T, fnT), src=e['c']['src'], via=e['via'], hunk=e['lab'], preview=e['pv'][:160]))
+                k = errs[-1]['reason']; err[k] += 1; whyno.setdefault((T, fnT), collections.Counter())[k] += 1
             key = table_of(T)[fnT][0]                        # recorded under the symbol of the functions table (what `fn` and the other commands look up)
             if save and not con.execute('select 1 from attempts where target=? and func=? and pattern=? and src_hash=?', (T, key, pat, e['h'])).fetchone():
                 search.record(T, key, pat, e['h'], b, r, cls, e['dr'], e['nm'], e['tc'], json.dumps(dict(worse=e['sem']), ensure_ascii=False) if e.get('sem') else None)
@@ -619,6 +738,8 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     bkeys = sorted({(T, v[2]) for (T, f), v in ctxs.items()}); B = {}
     bj = [(T, cu, {}, tuple(sorted(f for (T2, f), v in ctxs.items() if T2 == T and v[2] == cu)), '', core.base_dir(T)) for T, cu in bkeys]
     for (T, cu), (h, r) in zip(bkeys, search.pool(bj, J)): B[(T, cu)] = r
+    for (T, cu), r in B.items():
+        if 'error' in r: out('  ! %s %s: the current sources of this CU do not compile (%s - %s): its candidates are not scored' % (T, cu, err_reason(r['error']), err_where(r['error'])))
     score(first)
     # combination: the best candidates of the function and of its helpers together, then one more hunk at a time while it gets better
     good = lambda e: e and e.get('cls') in ('better', 'mixed', 'risky')
@@ -700,7 +821,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     for x in found: x.pop('_mods', None); x.pop('_key', None)
     out('result: %s' % (' '.join('%s=%d' % kv for kv in sorted(stats.items())) or 'no candidates'))
     if nar: out('  not applicable %d (not compiled): %s' % (sum(nar.values()), _reasons(nar)))
-    if err: out('  compile errors %d: %s' % (sum(err.values()), _reasons(err)))
+    for l in error_lines(errs): out(l)                         # by reason, with one example each: where the compiler stopped and which candidate it was
     for x in res:
         rw = x['rows']
         out('  %-16s %-30s ← %-16s [%s %s] %s  CU %d→%d diff %d→%d num %+d line %+d %s%s%s' % (
@@ -720,5 +841,6 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         out('  %-16s %-30s ← %-16s no improvement (%s)%s' % (T, core.src_name(T, fnT)[:30], ','.join(src), ' '.join('%s=%d' % kv for kv in sorted(tl.items())) or 'nothing tried',
                                                              ('; ' + _reasons(w)) if w else ''))
     if not res and not unported: out('  no match or improvement')
+    nobase = [dict(target=T, cu=cu, reason=err_reason(r['error']), at=err_where(r['error']), message=r['error'], candidates=lost.get((T, cu), 0)) for (T, cu), r in sorted(B.items()) if 'error' in r]
     return dict(found=res, tried=sum(1 for e in E if 'r' in e), pairs=npair, changes=nchg, stats=dict(stats), sources=sources,
-                na=sum(nar.values()), reasons=dict(na=dict(nar), error=dict(err)), unported=unported)
+                na=sum(nar.values()), reasons=dict(na=dict(nar), error=dict(err)), errors=errs, nobase=nobase, unported=unported)
