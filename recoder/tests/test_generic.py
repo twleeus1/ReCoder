@@ -810,6 +810,123 @@ def h15_port_arg_count():
     assert "startswith('arg-count:')" in src and "in state" in src and "it['arity']" in src          # a bundle that edits the called function is left to the compiler; alone the hunk is not grown upon
     assert 'arg-count' in inspect.getsource(report.attach) or 'argument count' in inspect.getsource(report)
 
+# two variants of one function that pair their statements differently: the `else` of the outer `if` sits behind another brace, the second half is a switch in one and an if / else in the other
+Y1 = {'chan.h': 'int to_num(const char *s);\nint note(const char *fmt, ...);\nint set_len(int ch, int len);\n#define CHECK(x) if (!(x)) return -1\n',
+      'chan.c.src': """#include "chan.h"
+@30
+int pick(int argc, char **argv)
+{
+	int ch = 0;
+@33
+	if (argc < 2)
+		return -1;
+	if (argv[0] != 0) {
+		ch = to_num(argv[0]);
+		if (ch < 2) {
+			note("channel %d\\n", ch);
+		} else
+			return -1;
+	} else {
+		note("no channel\\n");
+		return -1;
+	}
+@46
+	switch (argv[1][0]) {
+	case 'w':
+		set_len(ch, 8);
+		break;
+	case 'r':
+		set_len(ch, 16);
+		break;
+	}
+	return 0;
+}
+"""}
+Y2 = {'chan.h': Y1['chan.h'],
+      'chan.c.src': """#include "chan.h"
+@50
+int pick(int argc, char **argv)
+{
+	int ch = 0;
+@53
+	if (argc < 2)
+		return -1;
+	if (argv[0] != 0) {
+		ch = to_num(argv[0]);
+		if (ch < 2) {
+			note("channel %d\\n", ch);
+		}
+		else
+			return -1;
+	}
+	else {
+		note("no channel\\n");
+	}
+@66
+	if (argv[1][0] == 'w')
+		set_len(ch, 8);
+	else {
+		set_len(ch, 16);
+	}
+	return 0;
+}
+"""}
+
+def h16_port_structure():
+    """A hunk that carries half of a statement is not applicable, told before compiling: an `else` that no `if` takes, a case /
+    break outside its switch or loop, a case label twice, a goto without its label, a label twice - where the braces still balance. Only where the reading is certain: the
+    whole change stays applicable, and conditional directives, macros that stand for part of a statement and a text that reads
+    wrong in its own variant are left to the compiler."""
+    st = lambda body, mac=(): srctext.structure(['int f(int a)', '{'] + body.split('\n') + ['}'], mac)
+    for body, want in (
+            ('if (a) g(); else h();', ''), ('if (a) { g(); } else if (a > 2) { h(); } else { k(); }', ''), ('if (a) if (a > 1) g(); else h(); else k();', ''),
+            ('if (a) { g(); } else { h(); } else { k(); }', 'unbalanced:else'), ('if (a) g(); h(); else k();', 'unbalanced:else'), ('if (a) if (a > 1) g(); else h(); else k(); else m();', 'unbalanced:else'),
+            ('switch (a) { case 0: { if (a) { g(); } }\nelse if (a == 1) { h(); }\nbreak; }', 'unbalanced:else'),                       # the brace in front of the else closes the block of the label, not an if
+            ('// else\n/* else\n else */ s = "else {"; c = \'"\'; x = R"(else } {)"; if (a) g(); /* x */ else h();', ''),              # comments, strings, character constants
+            ('#define X(a) else\n#define Y(a) do { \\\n else \\\n } while (0)\ng();', ''),                                                 # a #define with its continuation lines
+            ('if (a)\n@12\n\tg();\n@14\nelse\n\th();', ''),                                                                            # '@N' pin lines
+            ('#if A\nif (a) g();\n#endif\nelse h();', None), ('#include "x.inc"\nelse h();', None),                                       # lines the compiler may skip, text that is not here
+            ('while (a) { if (a) break; else continue; }', ''), ('do g(); while (a); do { if (a) break; } while (0);', ''), ('for (;;) switch (a) { case 1: break; default: continue; }', ''),
+            ('break;', 'unbalanced:break'), ('continue;', 'unbalanced:continue'), ('switch (a) { case 1: break; default: continue; }', 'unbalanced:continue'),
+            ('case 1: g();', 'unbalanced:case'), ('default: g();', 'unbalanced:default'), ('switch (a) { case 1: g(); break; }\ncase 2: h();', 'unbalanced:case'),
+            ('switch (a) { case 1: g(); case 0x1: h(); }', 'duplicate-case:1'), ("switch (a) { case 'a': g(); case A::B: h(); case 'a': k(); }", "duplicate-case:'a'"),
+            ('switch (a) { default: g(); default: h(); }', 'duplicate-case:default'), ('switch (a) { case 1: while (a) { case 2: g(); } case 2: h(); }', 'duplicate-case:2'),
+            ('switch (a) { case 1: switch (a + 1) { case 1: g(); } break; case 2: h(); default: k(); }', ''),                             # a label belongs to the innermost switch
+            ('int t[] = { 1, 2 }; struct { int v; } cfg; struct p q = { .v = 1 }; auto fn = [&](int x) { if (x) return 1; else return 2; };', ''),      # braces of an expression are not blocks
+            ('out: if (a) goto out; else return 1; return a ? 1 : 2;', ''), ('try { g(); } catch (...) { h(); } if (a) g(); else h();', ''),
+            ('EACH(i, a) { if (i) break; g(); }', ''), ('EACH(i, a) { g(); } else h();', None), ('EACH(i, a) if (i) g(); else h();', None),  # a macro that heads a block or a statement: a loop or a condition for all the reading knows
+            ('if (a) goto out; g();\nout: return 1;', ''), ('if (a) goto out; g(); return 1;', 'needs-label:out'), ('out: g(); if (a) goto out;\nout: return 1;', 'redeclares-label:out'),
+            ('goto *p; x = a ? b : c; goto b;', ''), ('x = ({ if (a) goto in; 1; in: 2; }); goto in;', ''), ('{ __label__ l; l: g(); } { __label__ l; l: g(); }', ''),        # a computed goto; a name the text may hold as a label; labels of one block
+            ('WHEN(a) g(); else h();', None), ('if (a) g() else h();', None), ('s = "abc', None), ('g(a); else h();', 'unbalanced:else')):
+        assert st(body) == want, (body, st(body), want)
+    for body, want in (('CHECK(a); else h();', None), ('if (a) CHECK(a); else g(); else h();', None), ('{ CHECK(a); } else h();', 'unbalanced:else'), ('if (a) { CHECK(a); } else g(); else h();', 'unbalanced:else')):
+        assert st(body, {'CHECK'}) == want, (body, st(body, {'CHECK'}))                 # a statement led by a known macro may leave an `if` open - not one inside a closed block
+    assert srctext.structure(['int f(int a)', '{', '\tif (a) {', '\t\tg();', '\t}', '}', '\telse h();', '}']) is None       # the function closes early: the brace check tells that
+    si = crossport.info('y1', Y1); ti = crossport.info('y2', Y2)
+    LS, a, b = _fn(Y1, 'pick', 'chan.c.src'); LT, c, d = _fn(Y2, 'pick', 'chan.c.src'); S = LS[a:b + 1]; T = LT[c:d + 1]
+    assert srctext.structure(S) == '' and srctext.structure(T) == ''
+    chk = lambda N: crossport.precheck(T, N, S, ti, si)
+    cands, H = crossport.candidates(T, T, S, 64, crossport.linenos(LT)[c:d + 1], crossport.linenos(LS)[a:b + 1], chk)
+    by = {}
+    for x in cands: by.setdefault(x['tag'].split('.')[0], x['na'])
+    assert by == {'all3': None, 'h0': 'unbalanced:else', 'h1': None, 'h2': 'unbalanced:break', 'h0+h1': None, 'h0+h2': 'unbalanced:else', 'h1+h2': None}, by
+    bad = [x for x in cands if x['na']]; assert len(bad) == 3 and not any(srctext.closes_early(x['N']) for x in bad)           # one record per hunk set; the braces of every one balance
+    assert all(srctext.structure(x['N']) == '' for x in cands if not x['na']) and '} else / return -1; / } else {' in H.preview([0])     # h0 gives the outer if its else and the destination keeps the one it had
+    one = lambda l, k=-2: chk(T[:k] + l.split('\n') + T[k:])
+    assert one('\telse note("x");') == 'unbalanced:else' and one('\tcase 3: ch = 1;') == 'unbalanced:case' and one('\tbreak;') == 'unbalanced:break' and one('\tnote("else");') is None
+    assert one('\tif (ch) goto fail;') == 'needs-label:fail' and one('fail:\n\tif (ch) goto fail;') is None and one('fail:\n\tnote("x");\nfail:\n\tif (ch) goto fail;') == 'redeclares-label:fail'
+    assert one('\tCHECK(ch); else note("x");') is None and one('#ifdef LATE\n\telse note("x");\n#endif') is None                 # left to the compiler
+    odd = T[:-2] + ['\tCHECK(ch) + 1; else note("x");'] + T[-2:]; N = odd[:3] + ['\telse note("y");'] + odd[3:]                  # a destination (or a source) this reader does not read: no verdict on what is carried
+    assert 'CHECK' in ti['macros'] and srctext.structure(odd, ti['macros']) is None and srctext.structure(N, ti['macros']) == 'unbalanced:else' and crossport.precheck(odd, N, S, ti, si) is None and crossport.precheck(T, T[:-2] + ['\telse note("y");'] + T[-2:], odd, ti, si) is None
+    assert [crossport.half(w) for w in (None, 'unbalanced:else', 'unbalanced:break', 'duplicate-case:3', 'needs-label:out', 'redeclares-label:out', 'unbalanced:braces', 'missing-member:a', 'arg-count:f')] == [None, True, True, True, True, True, False, False, False]
+    A = ['int f(int a)', '{', '\tint n = 0;', '\tif (a > 1)', '\t\tn = g(a);', '\telse', '\t\tn = 1;', '\tk(n);', '\tn = late;', '\treturn n;', '}']      # (late: a name only the source variant declares)
+    B = ['int f(int a)', '{', '\tint n = 0;', '\tn = g(a);', '\tn = 1;', '\tk(n);', '\tn = 0;', '\treturn n;', '}']
+    sj = dict(si, top=si['top'] | {'late'}); c2, H2 = crossport.candidates(B, B, A, 64, None, None, lambda N: crossport.precheck(B, N, A, ti, sj)); by2 = {}
+    for x in c2: by2.setdefault(x['tag'].split('.')[0], x['na'])
+    assert len(H2.placed) == 3 and (by2['all3'], by2['h0'], by2['h1'], by2['h2']) == ('missing-identifier:late', None, 'unbalanced:else', 'missing-identifier:late'), (by2, H2.placed)
+    assert by2['h0+h1'] is None and [x['tag'].split('.')[0] for x in c2][1] == 'h0+h1', by2       # carried whole it is not applicable: the joint set keeps the hunk that is half of a statement on its own, with the hunk that brings the `if`
+    assert 'unbalanced' in inspect.getsource(report) and 'half of a statement' in inspect.getsource(report)
+
 def h9_states_of_current_sources():
     """Which functions match is asked of the current sources: the functions table holds the verdicts of the last scan, so a function that
     came to match through a later apply still reads 'diff' there - and with it the changes of its helpers (functions without a row of
@@ -1292,7 +1409,7 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g10_line_numbers, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h14_error_reasons, h15_port_arg_count, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g10_line_numbers, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h14_error_reasons, h15_port_arg_count, h16_port_structure, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):

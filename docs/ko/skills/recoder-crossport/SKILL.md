@@ -30,7 +30,7 @@ result: better=105 na=64 same=62 worse=63
       ! line rows of the original lost: dev_init 1 row; dev_probe net.c:260  (2 lost, 0 regained; rows the original does not have: 0 new, 1 gone) - …
   app_v3   net_open   ← app_v1   no improvement (na=6 same=7 worse=19); missing-member 4 (opened 1, …)
 ```
-* `na` 는 컴파일하지 않고 거른 후보다: 대상 판에 그 이름(함수·전역·매크로·구조체 멤버)이 없거나, 호출의 인자 수가 대상 판의 선언과 다르거나(`arg-count:함수` — 두 판이 그 함수를 다르게 선언한다), 지역 변수 선언이 따라오지 않거나, 중괄호·`@N` 이 맞지 않는다. **사유의 이름이 그 판에 정말 없는지**(다른 이름으로 있는지)를 보고, 있으면 그 이름으로 바꿔 손으로 옮긴다.
+* `na` 는 컴파일하지 않고 거른 후보다: 대상 판에 그 이름(함수·전역·매크로·구조체 멤버)이 없거나, 호출의 인자 수가 대상 판의 선언과 다르거나(`arg-count:함수` — 두 판이 그 함수를 다르게 선언한다), 지역 변수 선언이 따라오지 않거나, 중괄호·`@N` 이 맞지 않거나, 문장의 반쪽만 옮겨진다(`unbalanced:else` — 어느 `if` 도 받지 않는 `else`, `unbalanced:case`/`break` — switch·루프 밖, `duplicate-case:라벨` — 이미 있는 case, `needs-label:이름`/`redeclares-label:이름` — goto 의 라벨이 없거나 두 번. 대상 판의 블록 구조가 달라서이니 나머지 반쪽과 함께 그 판의 구조에 맞춰 손으로 옮긴다). **사유의 이름이 그 판에 정말 없는지**(다른 이름으로 있는지)를 보고, 있으면 그 이름으로 바꿔 손으로 옮긴다.
 * `compile errors` 는 검사를 통과했지만 컴파일러가 거부한 후보다. 사유는 `종류:내용` 이고 내용은 비지 않는다(이름, 이름이 없으면 진단 메시지). 아래 줄에 사유마다 예 하나 — 컴파일러가 댄 `파일:줄:열`(생성된 소스의 줄), 메시지, `[대상 함수 ← 원천 출처 후보]` — 가 붙고, 전부는 `--json` 의 `errors[]` 에 있다. 대부분 줄 묶음 하나만으로는 문장이 완성되지 않는 경우(`syntax`)나 판 고유 선언(`no-member` `conflicting` `too-*-args`)이라 정당한 탈락이다 — 메시지를 읽고 그 판의 이름·선언에 맞춰 손으로 옮길지 정한다.
 * `no improvement` 줄은 그 판에 옮길 것이 없다는 뜻이 아니라 **글 그대로는 안 된다**는 뜻이다 — 사유가 `missing-*` 뿐이면 판 고유 차이, `worse` 만 있으면 그 판은 다른 꼴이 맞는 것.
 * `line +1` 로 나온 match 는 코드는 맞고 줄 표 한 곳이 다른 것 — 반영한 뒤 그 판의 원본 줄 표에 맞춰 줄 나눔만 손본다.

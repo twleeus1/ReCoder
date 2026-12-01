@@ -261,10 +261,19 @@ JSON 은 `branches[]`·`best`·`combo.sets[]` 에 `line`·`file`(③), `src_line
   자리의 두 판 줄 번호 차이만큼 옮김 — 줄 묶음 바로 앞의 같은 줄의 줄 번호 차이). 중괄호가 서로 맞물리는 이웃 줄 묶음은 한 묶음으로 다룬다.
 * **적용 가능 검사**: 컴파일 전에 대상 판의 소스와 대조해, 대상에 없는 이름을 쓰는 후보는 error 가 아니라 `na`(not applicable)로 세고 사유를 붙인다 —
   `missing-identifier`(원천이 자기 소스에 선언한 함수·전역·매크로가 대상에 없음), `missing-member`(대상의 구조체에 없는 멤버), `needs-local`(지역
-  변수의 선언이 옮기지 않는 줄 묶음이나 안쪽 블록에 있음), `drops-local`(아직 쓰는 지역 변수의 선언을 지움), `redeclares-local`, `unbalanced`(중괄호),
+  변수의 선언이 옮기지 않는 줄 묶음이나 안쪽 블록에 있음), `drops-local`(아직 쓰는 지역 변수의 선언을 지움), `redeclares-local`, `unbalanced:braces`(중괄호),
+  `unbalanced:else`·`unbalanced:case`·`unbalanced:default`·`unbalanced:break`·`unbalanced:continue`(문장의 반쪽만 옮겨짐 — 중괄호 수는 맞는데 어느 `if` 도
+  받지 않는 `else`, switch 밖의 `case`/`default`, 루프·switch 밖의 `break`/`continue`. 대상 판이 그 자리에서 다른 블록을 닫거나 그 `if` 에 이미 `else` 가
+  있는 경우다), `duplicate-case:라벨`(대상의 switch 에 이미 있는 case 라벨 — 쓰인 글이 같을 때, 숫자는 값으로 비교),
+  `needs-label:이름`(옮긴 `goto 이름` 의 라벨이 함수 어디에도 없음 — 라벨은 옮기지 않는 줄 묶음에 있다), `redeclares-label:이름`(함수에 이미 있는 goto 라벨),
   `line-pin`(`@N` 을 줄 생성기가 맞출 수 없음), `arg-count`(옮긴 줄의 호출이 넘기는 인자 수를 대상 판의 선언이 받지 않음 — 두 판이 같은 함수를 인자 수가
   다르게 선언한 경우. 대상의 선언이 모두 인자 수를 고정할 때만 본다: `...`·기본 인자·빈 괄호·매크로·같은 이름의 지역 변수는 컴파일러에 맡긴다. 같은 후보가 그
   함수 자체의 변경을 함께 옮기면 거르지 않는다). 두 판 어디에도 선언이 없는 이름(라이브러리 함수·시스템 매크로)은 컴파일러에 맡긴다. `--no-check` 는 전부 컴파일.
+  문장 구조 사유(`unbalanced:else` 등·`duplicate-case`·`needs-label`·`redeclares-label`)는 읽기가 확실할 때만 낸다: 주석·문자열·전처리 줄 안의 낱말은 문장이 아니고, 함수 몸에 조건부
+  지시문(`#if` `#else` …)이나 `#include` 가 있거나, 문장 가운데에 키워드가 나오거나(`EACH(i) if (…)` 처럼 문장의 일부를 대신하는 매크로), 매크로로 시작한
+  문장 바로 뒤의 `else`(`CHECK(x); else …` — 매크로가 `if` 를 열어 둘 수 있다)이거나, 대상 판의 글이나 원천 판의 글 자체가 깨끗이 읽히지 않으면 판정하지 않고
+  컴파일러에 맡긴다. `이름(...) { … }` 꼴 블록은 루프이자 switch 로 본다(그 안의 `break`·`case` 는 따지지 않는다). 반쪽 사유로 걸린 줄 묶음은 버리지 않는다 —
+  나머지 반쪽을 가진 다른 줄 묶음과 합친 후보(`h1+h2`, 전체, 조합 단계)는 그대로 만들어 검사한다.
 * **컴파일 오류의 사유**: 검사를 통과했는데 컴파일러가 거부한 후보는 `error` 로 세고, 컴파일러의 첫 진단에서 읽은 `종류:내용` 사유를 붙인다. 내용은 비지 않는다 —
   이름이 있는 종류는 그 이름(`undeclared:이름` `no-member:멤버` `redeclared:이름` `too-many-args:함수` `too-few-args:함수` `conflicting:이름`
   `conversion:형 to 형` `line-pin:@N`), 이름이 없는 종류는 진단 메시지 자체(`syntax:메시지` `type:메시지` `other:메시지`, 64자까지)다. 그래서 서로 다른 오류가

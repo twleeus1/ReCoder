@@ -370,6 +370,201 @@ def closes_early(lines):
             if d < 0 or (d == 0 and i != end): return True
     return d != 0 or not opened
 
+# ---------------------------------------------------------------- statement structure: if / else pairs, switch and goto labels, break / continue
+_TOK = re.compile(r"""\s+|//.*|/\*|(?:u8|[uUL])?R"[^\s()\\]{0,16}\(|(?:u8|[uUL])?"(?:\\.|[^"\\])*"|(?:u8|[uUL])?'(?:\\.|[^'\\])+'|::|[A-Za-z_]\w*|\d(?:'?[\w.])*|.""")
+_CTRL = {'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'break', 'continue', 'return', 'goto', 'try', 'catch'}
+_PP_PLAIN = {'define', 'undef', 'pragma', 'line', 'error', 'warning', 'ident'}       # directives that put no statement text of their own between the lines
+
+class Unread(Exception):
+    """A text the statement reader does not read with certainty: no verdict is given for it."""
+
+class _Found(Exception): pass
+
+def tokens(lines):
+    """Tokens of the code of lines -> [(kind, text)]; kind w = word, n = number, s = string / character constant, p = punctuation
+    (one character, `::` as one). Comments, '@N' pin lines and #define / #undef / #pragma / #line lines (with their continuation
+    lines) are left out. Unread for what is not one text: a conditional directive (lines the compiler may skip), an #include (text
+    that is not here), a string or character constant that does not end on its line."""
+    out = []; inc = False; cont = False
+    for l in lines:
+        if l.startswith('@'): continue
+        if cont or (not inc and l.lstrip().startswith('#')):
+            m = None if cont else re.match(r'\s*#\s*([A-Za-z_]\w*)', l)
+            if m and m.group(1) not in _PP_PLAIN: raise Unread('#' + m.group(1))
+            cont = l.rstrip().endswith('\\'); continue
+        i = 0
+        while i < len(l):
+            if inc:
+                j = l.find('*/', i)
+                if j < 0: break
+                inc = False; i = j + 2; continue
+            t = _TOK.match(l, i).group(0); i += len(t)
+            if t == '/*': inc = True
+            elif t.isspace() or t.startswith('//') or t == '\\': pass
+            elif t.endswith('(') and 'R"' in t:              # a raw string: up to `)delimiter"`
+                j = l.find(')' + t[t.index('"') + 1:-1] + '"', i)
+                if j < 0: raise Unread('raw string')
+                i = j + len(t) - t.index('"'); out.append(('s', '""'))
+            elif t[-1] in '"\'':
+                if len(t) < 2: raise Unread('string')                # a quote that opens nothing that ends on this line
+                out.append(('s', t))
+            else: out.append(('w' if (t[0].isalpha() or t[0] == '_') else 'n' if t[0].isdigit() else 'p', t))
+    return out
+
+def _label(t):
+    """A number of a case label by its value (0x10, 16 and 020 are one label); any other token as written."""
+    s = t.rstrip('uUlL')
+    try: return str(int(s, 8) if re.fullmatch(r'0[0-7]+', s) else int(s, 0))
+    except ValueError: return t
+
+class _Reader:
+    """Reads the statements of one function body (structure). It follows blocks and the statements that take another statement
+    (if / else, loops, switch, labels, try) and skips everything inside brackets and inside the braces of an expression (an
+    initialiser, a lambda, a local struct). What it cannot place raises Unread."""
+    def __init__(self, tk, macros):
+        self.tk = tk; self.i = 0; self.mac = macros; self.loops = 0; self.sw = []; self.nmac = 0
+        self.labels = set(); self.gotos = []; self.local = ('w', '__label__') in tk          # (labels declared for one block only: not followed here)
+    def peek(self, k=0): return self.tk[self.i + k] if self.i + k < len(self.tk) else ('e', '')
+    def take(self):
+        if self.i >= len(self.tk): raise Unread('end of text')
+        self.i += 1; return self.tk[self.i - 1]
+    def want(self, t):
+        if self.take() != ('p', t): raise Unread('no ' + t)
+    def group(self):
+        """Skip the bracket group that starts at the next token, with everything nested in it."""
+        d = 0
+        while True:
+            k, t = self.take()
+            if k != 'p': continue
+            if t in ('(', '[', '{'): d += 1
+            elif t in (')', ']', '}'):
+                d -= 1
+                if d <= 0: return
+    def cond(self):
+        if self.peek() != ('p', '('): raise Unread('no ( behind a keyword')
+        self.group()
+    def body(self):
+        while self.peek() != ('p', '{'):                         # the header: up to the first brace outside its brackets
+            if self.peek() in (('p', '('), ('p', '[')): self.group()
+            elif self.take() in (('p', ';'), ('p', '}'), ('p', ')'), ('p', ']')): raise Unread('header')
+        self.block()
+        if self.i < len(self.tk): raise Unread('text behind the function')
+        named = {a[1] for a, b in zip(self.tk, self.tk[1:]) if a[0] == 'w' and b == ('p', ':')}      # every `name:` of the text, also where no statement was read (a statement expression)
+        for g in self.gotos:
+            if g not in named and not self.local: raise _Found('needs-label:' + g)
+    def block(self):
+        self.want('{'); mac = prev = self.nmac
+        while self.peek() != ('p', '}'):
+            if self.peek() == ('w', 'else'):                     # every `if` in front of it has taken its `else` already
+                if self.nmac > prev: raise Unread('else behind a macro')       # (a macro that leaves an `if` open: `CHECK(x); else ...`)
+                raise _Found('unbalanced:else')
+            prev = self.nmac; self.stmt()
+        self.i += 1; self.nmac = mac                             # a macro inside a closed block opens nothing outside it
+    def label(self, text, word):
+        if not self.sw: raise _Found('unbalanced:' + word)
+        s = self.sw[-1]
+        if s is None: return
+        if text in s: raise _Found('duplicate-case:' + text)
+        s.add(text)
+    def inner(self, loops=0, sw=None):
+        self.loops += loops
+        if sw is not None: self.sw.append(sw[0])
+        try: self.stmt()
+        finally:
+            self.loops -= loops
+            if sw is not None: self.sw.pop()
+    def stmt(self):
+        while True:                                              # the labels in front of a statement
+            k, t = self.peek(); nx = self.peek(1)
+            if (k, t) == ('w', 'case'):
+                self.i += 1; lab = []
+                while self.peek() != ('p', ':'):
+                    if self.peek() in (('p', '('), ('p', '[')): a = self.i; self.group(); lab += [x[1] for x in self.tk[a:self.i]]; continue
+                    k2, t2 = self.take()
+                    if k2 == 'p' and t2 in ('?', ';', '{', '}'): raise Unread('case label')
+                    lab.append(_label(t2) if k2 == 'n' else t2)
+                if not lab: raise Unread('case label')
+                self.i += 1; self.label(' '.join(lab), 'case')
+            elif (k, t) == ('w', 'default') and nx == ('p', ':'): self.i += 2; self.label('default', 'default')
+            elif k == 'w' and t not in _CTRL and nx == ('p', ':'):
+                if t in self.labels and not self.local: raise _Found('redeclares-label:' + t)
+                self.labels.add(t); self.i += 2
+            else: break
+        if (k, t) == ('p', '}'): return                          # a label at the end of a block: the compiler's business
+        if (k, t) == ('p', '{'): return self.block()
+        if not (k == 'w' and t in _CTRL): return self.expr()
+        self.i += 1
+        if t == 'if':
+            while True:                                          # an `else if` chain is read in a loop, however long it is
+                if self.peek() == ('w', 'constexpr'): self.i += 1
+                self.cond(); self.stmt()
+                if self.peek() != ('w', 'else'): return
+                self.i += 1
+                if self.peek() != ('w', 'if'): return self.stmt()
+                self.i += 1
+        if t == 'else': raise _Found('unbalanced:else')
+        if t in ('while', 'for'): self.cond(); return self.inner(loops=1)
+        if t == 'do':
+            self.inner(loops=1)
+            if self.take() != ('w', 'while'): raise Unread('do without while')
+            self.cond(); return self.want(';')
+        if t == 'switch': self.cond(); return self.inner(sw=[set()])
+        if t in ('break', 'continue'):
+            if not self.loops and (t == 'continue' or not self.sw): raise _Found('unbalanced:' + t)
+            return self.want(';')
+        if t == 'try':
+            self.block()
+            while self.peek() == ('w', 'catch'): self.i += 1; self.cond(); self.block()
+            return
+        if t == 'goto' and self.peek()[0] == 'w' and self.peek(1) == ('p', ';'): self.gotos.append(self.peek()[1])
+        if t in ('return', 'goto'): self.i -= 1; return self.expr()
+        raise Unread(t)
+    def expr(self):
+        """An expression or declaration statement: up to the `;` outside every bracket."""
+        lead = self.i; k0, t0 = self.peek(); items = 0; rec = False
+        name = k0 == 'w' and t0 not in _CTRL
+        if name and t0 in self.mac: self.nmac += 1               # a statement led by a macro: what it opens is not known
+        while True:
+            k, t = self.peek()
+            if k == 'p' and t in ('(', '['):
+                self.group(); items += 1
+                if name and items == 2 and self.i - 1 > lead + 1 and self.tk[lead + 1] == ('p', '(') and self.peek()[0] == 'w': self.nmac += 1      # `NAME(...) word`: a macro of that shape, known here or not
+                continue
+            if (k, t) == ('p', '{'):
+                if name and items == 2 and self.tk[lead + 1] == ('p', '('):       # `NAME(...) {`: a macro heads the block - a loop, a condition or a switch for all this reading knows
+                    self.loops += 1; self.sw.append(None)
+                    try: self.block()
+                    finally: self.loops -= 1; self.sw.pop()
+                    self.nmac += 1; return
+                if name and items == 1 and not rec: raise Unread('NAME {')
+                self.group(); items += 1; k, t = self.peek()
+                if (k, t) in (('p', '{'), ('p', '}')) or (k == 'w' and not rec): raise Unread('text behind a brace group')
+                continue
+            self.i += 1
+            if k == 'e' or (k == 'p' and t in (')', ']', '}')): raise Unread('statement')
+            if (k, t) == ('p', ';'): return
+            if k == 'w':
+                if t in _CTRL and self.i - 1 != lead: raise Unread('keyword inside a statement')
+                if t in ('struct', 'union', 'enum', 'class'): rec = True
+            items += 1
+
+def structure(lines, macros=()):
+    """Do the statements of the function definition in lines pair up -> '' when they do, 'kind:what' for the first place where they
+    do not, None when the text is not read with certainty (no verdict):
+      unbalanced:else          an `else` that no `if` takes (the `if` in front of it has an `else` already, or a block was closed between them)
+      unbalanced:case / unbalanced:default      a label outside every switch
+      unbalanced:break / unbalanced:continue    outside every loop (and switch, for break)
+      duplicate-case:label     the same label twice in one switch (written alike, numbers by value; `default` twice)
+      redeclares-label:name    a goto label twice in the function
+      needs-label:name         `goto name` and no `name:` anywhere in the function (reported behind the others)
+    Words in comments, strings and preprocessor lines are not statements. Not read (None): a body with a conditional directive or
+    an #include, a keyword in the middle of a statement or braces that end no statement (a macro that stands for part of one),
+    an `else` behind a statement led by a macro (macros = the names known as macros: such a statement may leave an `if` open).
+    A block headed by `NAME(...)` is taken for a loop and a switch (nothing is reported about its break / continue / case)."""
+    try: _Reader(tokens(lines), set(macros)).body(); return ''
+    except _Found as e: return e.args[0]
+    except (Unread, RecursionError): return None
+
 # ---------------------------------------------------------------- line numbers: of the edited file, of the generated file, as the compiler counts
 _LINE_DIR = re.compile(r'\s*#\s*(?:line\s+)?(\d+)(?:\s+"((?:\\.|[^"\\])*)")?\s*(?:\d+\s*)*$')
 

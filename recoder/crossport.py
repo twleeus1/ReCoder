@@ -24,8 +24,9 @@ the destination function (white space ignored, @N lines and blank lines skipped)
           the unchanged line in front of the hunk in the destination minus that in the source).
 Applicability: before anything is compiled a candidate is checked against the sources of the destination - a name the destination does
 not have (function, global, macro, struct member), a call that passes a number of arguments the function does not take there, a local
-whose declaration is in a hunk that is not carried, a dropped declaration that is still used, unbalanced braces. Such a candidate is
-counted as `na` (not applicable) with the reason instead of a compile error.
+whose declaration is in a hunk that is not carried, a dropped declaration that is still used, unbalanced braces, half of a statement
+(an `else` that no `if` takes, a `case` / `break` outside its switch or loop, a case label twice, a `goto` without its label or a
+label twice). Such a candidate is counted as `na` (not applicable) with the reason instead of a compile error.
 Compile errors: a candidate the check lets through and the compiler rejects is counted as `error` under a reason `kind:what` read from
 the first diagnostics (err_reason) - what is never empty: the name concerned, or the message itself when the kind has no name
 (syntax, type, other). Each one is listed with the place the compiler names (file:line:column of the generated source), the
@@ -401,7 +402,7 @@ def candidates(T, before, after, maxc=16, tno=None, ano=None, check=None):
     if n > 1:
         a = add(range(n)); sets.append(a)
         if a and all(c['na'] for c in a):                        # carried whole it cannot compile: the hunks that can, together
-            ok = [k for k in range(n) if any(not chk(N) for N in H.forms([k]).values())]
+            ok = [k for k in range(n) if any(half(chk(N)) is not False for N in H.forms([k]).values())]      # (half of a statement counts: its other half is one of the other hunks)
             if 1 < len(ok) < n: sets.append(add(ok))
     single = [add([k]) for k in range(n)]
     order = [c for s in sets for c in s]
@@ -417,10 +418,24 @@ def port(T, before, after, maxc=16, tno=None, ano=None):
     return [(c['tag'], c['N'], c['pv']) for c in candidates(T, before, after, maxc, tno, ano)[0]]
 
 # ---------------------------------------------------------------- applicability
+def half(why):
+    """Reason of the applicability check -> None when there is none, True when it says that the text holds half of a statement (the
+    structure reasons: an `else`, a label, a `break`, a `goto` without what it belongs to - another hunk of the same change may
+    bring the other half, so such a hunk is not given up in combinations), False for every other reason."""
+    if not why: return None
+    kind, _, what = why.partition(':')
+    return kind in ('duplicate-case', 'needs-label', 'redeclares-label') or (kind == 'unbalanced' and what != 'braces')
+
 def precheck(T, N, src, ti, si):
     """Why the carried-over text N of a destination function (text T before) cannot compile there, or None. src = the function text in the
     source target; ti / si = info() of the destination / source target. -> 'kind:name':
-      unbalanced          the braces no longer balance, or the function closes early (the hunk carries half of a block)
+      unbalanced          braces: the braces no longer balance, or the function closes early (the hunk carries half of a block);
+                          else / case / default / break / continue: the statement has lost what it belongs to - an `else` that no `if`
+                          takes (the destination closes a block there, or its `if` has an `else` already), a label outside every
+                          switch, a break / continue outside every loop (srctext.structure). The braces can balance all the same
+      duplicate-case      a case label that the switch of the destination has already (the label as written, numbers by value)
+      needs-label         a carried `goto name` whose label is nowhere in the function (the label is in a hunk that is not carried)
+      redeclares-label    a goto label that the function has already
       missing-member      a member that the struct of the destination does not have (the type of `base` in base.member is looked up when base is
                           a local or a global), or one the source target declares and the destination neither declares nor uses
       missing-identifier  a function / global / macro / type declared at file scope in the source target that the destination never mentions
@@ -432,6 +447,9 @@ def precheck(T, N, src, ti, si):
       drops-local         the declaration of a local is dropped while the destination still uses it
       redeclares-local    a local ends up declared twice in one block
       line-pin            (checked when the file is put together) the '@N' pins of the new text cannot be honoured by the line generator of the target
+    The structure reasons are given only where the reading is certain: the text of the destination and the text of the source both
+    read clean (what compiles in its own variant and still reads wrong is a text this reader does not understand), and no conditional
+    directive, #include or macro standing for part of a statement is in the way - everything else is left to the compiler.
     Names that neither target declares in its own sources (library functions, system macros) are left to the compiler."""
     cn = srctext._nocomment(N)
     if srctext.closes_early(N) or sum(s.count('(') - s.count(')') for s in cn) != 0: return 'unbalanced:braces'
@@ -452,6 +470,8 @@ def precheck(T, N, src, ti, si):
     for x in sorted((sn['unseen'] & (set(ld) | set(so['decls']) | ls)) - so['unseen'] - ti['top']):          # a local of either variant written where no declaration reaches
         return ('drops-local:' if (x in so['decls'] and x not in ld) else 'needs-local:') + x
     for x in sorted(sn['dup'] - so['dup']): return 'redeclares-local:' + x
+    mac = ti['macros'] | si['macros']; x = srctext.structure(N, mac)
+    if x and srctext.structure(T, mac) == '' and (not src or srctext.structure(src, mac) == ''): return x
     return None
 
 def arg_count(T, N, ti, si, local=()):
@@ -516,7 +536,7 @@ def err_reason(e, width=64):
       too-many-args:function  too-few-args:function      the call does not fit the declaration of the destination
       conflicting:name        a declaration that contradicts an earlier one (a carried header against the prototype)
       conversion:A to B       an argument / value of another type
-      type:message            other type errors          syntax:message  a hunk that carries half of a construct
+      type:message            other type errors          syntax:message  a hunk that carries half of a construct (what the applicability check did not tell beforehand)
       other:message           anything else (also a compiler that did not run: the text it left)"""
     e = (e or '').strip(); cut = lambda s: s if len(s) <= width else s[:width - 1].rstrip() + '…'
     if e.startswith('gen:'): return 'line-pin:' + (_pin_of(e) or cut(e[4:].strip()) or 'no message from the line generator')
