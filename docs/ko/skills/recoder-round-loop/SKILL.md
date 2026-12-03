@@ -12,6 +12,9 @@ description: 바이트 일치 복원 라운드의 표준 순서 — 기준선 �
    - `recoder run <대상> <함수>` — 알려진 패턴 변형 전부.
    - `recoder probe <대상> <함수>` — 블록 배치·분기 방향이 다르면 분기 확률 진단.
    - `recoder lint <대상> <함수>` — 바이트가 안 맞는 함수의 의미 차이 후보(문자열·상수·호출이 원본과 다른지)부터 없앤다.
+     `argument source`·`return value source`·`return value undefined`(B)는 **값의 출처**가 다르다는 뜻이다: 원본은 상수 0 인데 복원은 변수를 넘김,
+     원본은 호출 결과를 돌려주는데 복원은 버퍼 시작을 돌려줌, 원본은 그 경로에서 값 없이 돌아감(`return;`·끝 낙하). 항목에 적힌 호출(형식 문자열)·
+     레지스터로 원본 디스어셈블리의 그 자리를 확인하고 소스를 원본 쪽으로 고친다 — 바이트 차이의 원인인 경우가 많다. 읽는 법: `docs/ko/commands.md`.
 4. **반영** — `recoder-apply-workflow` 대로 `recoder apply` / `recoder apply-patch` 로만. [apply-only]
 5. **기록** — 손으로 한 시도는 `recoder log <대상> <함수> <이름> --result worse --note …`, 알게 된 것은 `recoder note`. 근거 있는 가설을 정해진 횟수(예: 10회) 시도해도 안 풀리면 검토 문서(`review_doc`)에 `[<tag>:<대상>:<함수>]` 꼬리표로 대상·증상·시도한 가설·재현 방법을 적고 다음으로 넘어간다. [ten-failures]
 6. **마무리** — `recoder status --all` 로 나빠진 것이 없는지, `recoder audit` 로 의미가 멀어진 반영이 없는지 확인. 보고 전에 자신이 띄운 백그라운드 명령을 모두 끝낸다. [background-cleanup]

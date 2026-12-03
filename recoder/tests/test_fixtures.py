@@ -15,7 +15,7 @@ from .. import fcmp, lint, srctext, guards, scrub
 from .. import patterns as PT
 from . import demo
 
-TITLE = 'public fixture tests (comparer grades · lint findings · lint path facts · lint value tracking · lint 64-bit compares · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene)'
+TITLE = 'public fixture tests (comparer grades · lint findings · lint path facts · lint value tracking · lint 64-bit compares · lint value sources · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene)'
 ELF = demo.fix('demo.elf')
 
 def _grades(o):
@@ -204,13 +204,13 @@ def f14_dead_ends_and_anchors():
     as base of a vstr names the object accessed, not the one in front (base_of_store); an anchor behind the end of the image that the
     original puts into a stack slot is no integer constant, and what is read through it is flag on both sides (past_end); a constant
     loaded early into r3 is no fourth argument of strlen (early_load). The slot that IS the handed-out local is not trusted after
-    the call (local_ptr: only the field offsets 8 / 12, no table+8 / table+12), and a real difference behind an anchor is still
-    found (orphan_anchor)."""
+    the call (local_ptr: only the field offsets 8 / 12 - which is also what the function returns: the member at +8 against the one
+    at +12, a return value source -, no table+8 / table+12), and a real difference behind an anchor is still found (orphan_anchor)."""
     rows = {x['name']: x for x in lint.lint_obj(REGS + '/regs.elf', REGS + '/regs_wip.o', all_funcs=True)}
     new = ('cold_tail', 'spill_anchor', 'local_ptr', 'base_of_store', 'past_end', 'early_load')
     assert all(rows[n]['grade'] == 'diff' for n in new), {n: rows[n]['grade'] for n in new}
     for n in ('cold_tail', 'spill_anchor', 'base_of_store', 'past_end', 'early_load'): assert rows[n]['diff'] == {} and rows[n]['top'] is None, (n, rows[n]['diff'])
-    assert rows['local_ptr']['diff'] == {'off': ([8], [12])} and rows['local_ptr']['top'] == 'C', rows['local_ptr']['diff']
+    assert rows['local_ptr']['diff'] == {'off': ([8], [12]), 'rsrc': ([('r0', ('ld', ('+', 8)))], [('r0', ('ld', ('+', 12)))])} and rows['local_ptr']['top'] == 'B', rows['local_ptr']['diff']
     assert rows['orphan_anchor']['diff'] == {'goff': ([('table', 8)], [('table', 12)])}
     O = fcmp.load(REGS + '/regs.elf'); R = fcmp.load(REGS + '/regs_wip.o')
     fo = lambda n: lint.raw_facts(O, O.funcs[n][0], O); fr = lambda n: lint.raw_facts(R, [i for m, i in R.func_syms() if m == n][0], O)
@@ -290,8 +290,76 @@ def f15_double_word_compares():
         for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
         if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
 
+VSRC = os.path.join(os.path.dirname(demo.FIX), 'vsrc')
+
+def f16_value_sources():
+    """lint value sources (fixtures/vsrc, built from vsrc.c in ARM soft-float and in Thumb-2 hard-float code): the two sides call the same
+    functions with the same strings, yet a value comes from elsewhere. Found as grade B: an argument (the original passes 0 where
+    the restoration passes a member - `argument source`, named by the format string of the call), the returned value (the result
+    of a call against the start of the buffer - `return value source`), and a return without a value (`return;` after free(), the
+    end of a double function after a call that leaves nothing in d0 - `return value undefined`; with soft float the same end shows
+    as a return value source, r0:r1 being what the call left). Not found, though the bytes differ: the same value written two ways
+    (a result known to be 0 after its test / the constant 0), one call with the format chosen before against two calls, ?: against
+    if / else. A 0.0 that one side keeps in a floating-point register and the other stores as integer words is grade C, not a
+    float constant difference. The float ABI is read from the object."""
+    S = lambda t: ((0, ('s', t)),)
+    for o, w, hard in (('vsrc_orig.o', 'vsrc_wip.o', False), ('vsrc_t2_orig.o', 'vsrc_t2_wip.o', True)):
+        rows = {x['name']: x for x in lint.lint_obj(VSRC + '/' + o, VSRC + '/' + w, all_funcs=True)}; new = lambda n: {k: v for k, v in rows[n]['diff'].items() if k in ('asrc', 'rsrc', 'rundef')}
+        assert set(rows) == {'note', 'reload', 'tail_of', 'level_of', 'status_of', 'known_zero', 'tails', 'pick', 'mood', 'clear_gain'}, sorted(rows)
+        assert lint._hardfp(fcmp.load(VSRC + '/' + o)) is hard and lint._hardfp(fcmp.load(VSRC + '/' + w)) is hard
+        assert all(rows[n]['grade'] == 'diff' for n in ('reload', 'tail_of', 'level_of', 'status_of', 'tails', 'clear_gain')), {n: r['grade'] for n, r in rows.items()}
+        assert new('reload') == {'asrc': ([('note', S(b'reload start(%d)\n'), 1, ('c', 0))], [('note', S(b'reload start(%d)\n'), 1, ('ld', ('+', 4)))])} and rows['reload']['top'] == 'B', new('reload')
+        assert ('asrc', 'o', "note(arg0='reload start(%d)\\n') arg1=0") in lint.keyset(rows['reload']['diff']) and ('asrc', 'r', "note(arg0='reload start(%d)\\n') arg1=[+0x4]") in lint.keyset(rows['reload']['diff'])
+        assert new('tail_of') == {'rsrc': ([('r0', ('call', 'find_part', 0))], [('r0', ('c', 0)), ('r0', ('in', 0))])}, new('tail_of')
+        assert new('status_of') == {'rundef': ([('r0', ('call', 'free', 0))], [])} and lint.keyset(rows['status_of']['diff']) == {('rundef', 'o', 'r0 after free()')}, new('status_of')
+        if hard:
+            assert new('level_of') == {'rundef': ([('d0', ('call', 'note', 'd'))], []), 'rsrc': ([], [('d0', ('flt', ('d', bytes(8))))])}, new('level_of')
+            assert rows['clear_gain']['diff']['fint'] == ([('d', bytes(8))], []) and 'flt' not in rows['clear_gain']['diff'] and 'flt' not in rows['level_of']['diff'], rows['clear_gain']['diff']
+            t = '\n'.join(lint.fmt_row(rows['level_of'])); assert 'B return value undefined original only: d0 after note()' in t and 'B return value source | rebuilt only: d0=0.0' in t and 'C float constant as integer' in t, t
+        else:
+            assert new('level_of') == {'rsrc': ([('r0', ('call', 'note', 0)), ('r1', ('call', 'note', 1))], [('r1', ('c', 0))])}, new('level_of')     # (r0 is 0 on both sides: the low word of -1.0)
+        for n in ('note', 'known_zero', 'tails', 'pick', 'mood', 'clear_gain'): assert new(n) == {}, (o, n, new(n))
+        assert not lint.keyset(rows['pick']['diff']) and not lint.keyset(rows['mood']['diff']) and not lint.keyset(rows['known_zero']['diff'])
+        O = fcmp.load(VSRC + '/' + o); fo = lambda n: lint.raw_facts(O, O.funcs[n][0], O)
+        assert lint._argwords(O, 'note') == (0, 4, 0) and lint._argwords(O, 'status_of')[:2] == (1, 0) and lint._argwords(O, 'reload')[:2] == (2, 0) and lint._argwords(O, 'put_mark') is None
+        assert lint._novalue(O, 'note', 'd0') is hard and not lint._novalue(O, 'note', 'r0') and lint._novalue(O, 'free', 'r0') and not lint._novalue(O, 'find_part', 'r0')
+        assert {(p_, d) for nm, sg, p_, d in fo('reload').asrc} == {(0, ('s', b'reload start(%d)\n')), (1, ('c', 0))}       # two words: the format and one conversion (no third register)
+        assert {(p_, d) for nm, sg, p_, d in fo('known_zero').asrc if nm == 'note'} == {(0, ('s', b'same %d %d\n')), (1, ('c', 0)), (2, ('ld', ('+', 0)))}    # the result of same_word() is 0 here
+        assert 'set' in fo('level_of').rk['d0' if hard else 'r0'] and ('call', 'note') in fo('level_of').rk['d0' if hard else 'r0'] and 'set' not in fo('note').rk.get('r0', ())
+        assert ('d0' in fo('level_of').rk) is hard and ('call', 'free') in fo('status_of').rk['r0']
+    for f in ('vsrc_orig.o', 'vsrc_wip.o', 'vsrc_t2_orig.o', 'vsrc_t2_wip.o'): assert all(not r['diff'] for r in lint.lint_obj(VSRC + '/' + f, VSRC + '/' + f, all_funcs=True)), f
+    for a, b in (('vsrc_orig.o', 'vsrc_t2_orig.o'), ('vsrc_wip.o', 'vsrc_t2_wip.o'), ('vsrc_t2_orig.o', 'vsrc_orig.o')):       # the same source in the other instruction set: the same arguments
+        for r in lint.lint_obj(VSRC + '/' + a, VSRC + '/' + b, all_funcs=True): assert 'asrc' not in r['diff'], (a, b, r['name'], r['diff']['asrc'])
+    for f in sorted(os.listdir(VSRC)):                                                                          # hygiene as for the other fixtures
+        b = open(VSRC + '/' + f, 'rb').read(); t = scrub.binary_text(b, VSRC + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
+def f17_told_values_and_decided_branches():
+    """lint value sources on hand-written code (fixtures/vsrc/paths.S, both sides assembled): a register that holds the result of a call
+    is 0 behind the branch that tested it - passed on as the %d argument it reads `0`, against a member on the other side (the shape of
+    a real case: one word of a 60-instruction-long argument list differs, nothing else does); the same register against the constant 0
+    is no finding. The argument count of the call comes from its format string - the callee saves r2 and r3 with its first instruction,
+    so its third argument is the format. A branch that an earlier one has decided (`cmp r4, #0 ; bne` ... `rsb r3, r4, #0 ; tst r5, r3 ;
+    bne`: r3 is 0) has one edge only: the path facts are those of the code without the test."""
+    P = VSRC + '/paths_orig.o'; Q = VSRC + '/paths_wip.o'
+    rows = {x['name']: x for x in lint.lint_obj(P, Q, all_funcs=True)}
+    assert {n: r['grade'] for n, r in rows.items()} == dict(say='match', reuse_zero='diff', zero_const='diff', decided='diff'), {n: r['grade'] for n, r in rows.items()}
+    sg = ((0, ('c', 1)), (1, ('c', 255)), (2, ('s', b'start(%d)\n')))
+    assert rows['reuse_zero']['diff'] == {'asrc': ([('say', sg, 3, ('c', 0))], [('say', sg, 3, ('ld', ('+', 4)))]), 'off': ([], [4])} and rows['reuse_zero']['top'] == 'B', rows['reuse_zero']['diff']
+    assert lint.keyset(rows['reuse_zero']['diff']) == {('asrc', 'o', "say(arg0=1,arg1=255,arg2='start(%d)\\n') arg3=0"), ('asrc', 'r', "say(arg0=1,arg1=255,arg2='start(%d)\\n') arg3=[+0x4]")}
+    assert rows['zero_const']['diff'] == {'small': ([], [0])} and not lint.keyset(rows['zero_const']['diff']) and rows['decided']['diff'] == {} and rows['say']['diff'] == {}, (rows['zero_const']['diff'], rows['decided']['diff'])
+    O = fcmp.load(P); R = fcmp.load(Q)
+    assert lint._argwords(O, 'say') == (0, 2, 0) and lint._hardfp(O) is False
+    def facts(X, n):
+        F = lint.Fn(X, [i for m, i in X.func_syms() if m == n][0], O); return F, F.run()
+    Fo, fo = facts(O, 'decided'); Fr, fr = facts(R, 'decided')
+    assert fo.guard == fr.guard and fo.after == fr.after and not any(g[2] == 'tst' for g in fo.guard) and len(Fo.ins) == len(Fr.ins) + 3, sorted(fo.guard, key=repr)
+    assert {(p_, d) for nm, sg_, p_, d in facts(O, 'zero_const')[1].asrc} == {(p_, d) for nm, sg_, p_, d in facts(R, 'zero_const')[1].asrc} == {(0, ('c', 1)), (1, ('c', 255)), (2, ('s', b'start(%d)\n')), (3, ('c', 0))}
+    for f in ('paths_orig.o', 'paths_wip.o'): assert all(not r['diff'] for r in lint.lint_obj(VSRC + '/' + f, VSRC + '/' + f, all_funcs=True)), f
+
 TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
-         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares]
+         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares, f16_value_sources, f17_told_values_and_decided_branches]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.have_fixtures():

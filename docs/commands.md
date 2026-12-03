@@ -28,7 +28,7 @@ Regenerate with `recoder contracts --write` (argparse definitions + the table in
 | `audit` | review unverified applies (backup chain and attempts re-checked with lint) | backups · DB attempts · <sources>/<target> (read) | scratch copy(audit) | worse, unverified, with_items | 0 |
 | `prov` | provenance (confirmed / bytes-only / unverified) and guess notes: [target...] [--refresh] | DB functions · source comments · documents | DB functions.prov(--refresh) | counts{target: {confirmed, bytes, unverified}} | 0 |
 | `probe` | branch-probability diagnosis: sweep __builtin_expect + --param probabilities in copies and try natural forms | <sources>/<target> (read) · DB functions | DB probes/attempts/cache · scratch copy (diagnostic copy) | target, func, cu, base, expect (param \| patch \| fixed: how a probability reaches the compiler), expect_why (fixed), control{N: {ok, diff}} (patch: the unchanged source at each hit rate), probs, nbranch, gen_file, lines (exact \| approximate: why - how the line numbers were got), branches[{k, line, file (the line as the compiler counts it: the generated file with #line applied - the number of the dumps and the line table), src_line (the line in the edited file), at (the label of the output), kind, cond, cells, best}], best, pairs{tried, of, limit, stop (match \| limit \| all), tier} (the two-branch stage), combo{ok, diff, cu, N, window[N], cells{N: {ok, diff, cu}}, sets[{k, dir, p, ps, tried, line, file, src_line, at, cond, pred, hints}]} (a combination better than every single branch), natural{tried, found[…]}, hints, verdict, dump | 0 |
-| `crossport` | try a change that produced a match in one target on the same-named function of other targets (reports improvements only) | <sources>/<target> (read) · backups · DB functions/attempts | DB attempts · DB cache · scratch copy (with --apply the same as apply-patch) | found[{target, func, src, via, hunk, helpers, judge, ok, semantic, cu_before, cu_after, diff_before, diff_after, num_d, line_d, rows{lost, back, new, gone, known, funcs{function: {lost[rows], back[rows], new, gone}}}, rows_lost, patch, cmd}], tried, pairs, changes, stats{judge: n}, na, reasons{na: {reason: n}, error: {reason: n}}, errors[{target, func, name, src, via, hunk, reason, at, message, preview}], nobase[{target, cu, reason, at, message, candidates}], unported[{target, func, src, tried, reasons}], applied | 0 |
+| `crossport` | try a change that produced a match in one target on the same-named function of other targets (reports improvements only) | <sources>/<target> (read) · backups · DB functions/attempts | DB attempts · DB cache · scratch copy (with --apply the same as apply-patch) | found[{target, func, kind (code \| line), src, via, hunk, helpers, judge, ok, semantic, cu_before, cu_after, diff_before, diff_after, num_d, line_d, rows{lost, back, new, gone, known, funcs{function: {lost[rows], back[rows], new, gone}}}, rows_lost, lines{before, after, cu_before, cu_after, fixed[functions], worse[functions], lost, src_rows, code} (kind line: rows of the line table that differ from the original - the function, the CU), files, dir (the changed files, whole), diff (the same as a unified diff), patch (what cmd gives to apply-patch: dir, for kind line diff), cmd}], tried, pairs, changes, stats{judge: n}, na, reasons{na: {reason: n}, error: {reason: n}}, errors[{target, func, kind, name, src, via, hunk, reason, at, message, preview}], nobase[{target, cu, reason, at, message, candidates}], unported[{target, func, kind, src, tried, reasons}], lines{on, targets{target: {differ, sourced}}, pairs, helpers, candidates, tried, stats{judge: n}, na, reasons} (the line-table stage), applied | 0 |
 | `export` | export a snapshot of per-target state, attempt history and patterns | DB · <sources>/<target> (read) (hashes) | snapshot file | file, sha256, targets, patterns, rows, bytes | 0 |
 | `import` | import a snapshot (merge) | snapshot file | DB patterns/functions/attempts/status/probes/provmeta | file, sha256, snapshot_at, added, skipped, drift, version_diff, dry_run | 0 |
 | `contracts` | generate the command list and I/O contract document (docs/commands.md) | argparse definitions | docs/commands.md (--write) | commands, in_sync | 0 / 1 (--check: the document is stale) |
@@ -59,7 +59,7 @@ recoder lint [-h] [--json] [--no-evidence] [-a] [-v] [-d] [-g G] [--build] [--no
 recoder audit [-h] [--json] [--no-evidence] [-j J] [-v] [targets ...]
 recoder prov [-h] [--json] [--no-evidence] [--refresh] [-v] [--limit LIMIT] [targets ...]
 recoder probe [-h] [--json] [--no-evidence] [-j J] [--probs PROBS] [--depth DEPTH] [--combos COMBOS] [--branch BRANCH] [--top TOP] [--no-natural] [--dump] [--dump-only] [--keep] target func
-recoder crossport [-h] [--json] [--no-evidence] [--to TO] [--func FUNC] [--from {backups,current,both}] [--all] [-j J] [--max MAX] [--limit LIMIT] [--apply] [--any-state] [--no-helpers] [--no-check] [--depth DEPTH] [sources ...]
+recoder crossport [-h] [--json] [--no-evidence] [--to TO] [--func FUNC] [--from {backups,current,both}] [--all] [-j J] [--max MAX] [--limit LIMIT] [--apply] [--any-state] [--no-helpers] [--no-check] [--depth DEPTH] [--no-lines] [--only-lines] [sources ...]
 recoder export [-h] [--json] [--no-evidence] [-o O] [--no-attempts] [targets ...]
 recoder import [-h] [--json] [--no-evidence] [--replace] [--dry-run] file [targets ...]
 recoder contracts [-h] [--json] [--no-evidence] [--write] [--check] [--file FILE]
@@ -84,7 +84,7 @@ recoder mcp [-h] [--json] [--no-evidence] [--config CONFIG] [--timeout TIMEOUT] 
 * `audit`: `-j J`; `-v`
 * `prov`: `--refresh` recompute from the status copy, the sources and the records; `-v`; `--limit LIMIT`
 * `probe`: `-j J`; `--probs PROBS` probabilities (comma separated, default 55,65,75,85,90,95,99); `--depth DEPTH` 2 = up to combinations of two branches (default); `--combos COMBOS` compiles of the two-branch stage (default: as many as the single-branch stage, at least 64, at most [probe] max_combo = 240); `--branch BRANCH` only these branch numbers (comma separated); `--top TOP`; `--no-natural` skip the natural-form candidates; `--dump` also summarise the fnsplit / ipa-inline / IRA / profile_estimate dumps; `--dump-only` dump summary only; `--keep` keep the dump work directory
-* `crossport`: `--to TO` targets to try (comma separated, default = the same family); `--func FUNC` only these function names (comma separated); `--from FRM` where changes come from: backup chain / text that matches now / both; `--all` also between targets outside a family; `-j J`; `--max MAX` maximum number of candidates per (function, change); `--limit LIMIT` maximum number of destination functions to try; `--apply` apply improvements (better) through the apply-patch path (lint and marker checks included); `--any-state` also take changes of source functions that do not match yet (default: only functions that match in the source target); `--no-helpers` do not carry the changes of helpers (called functions without a row of their own, merged into the function by the compiler); `--no-check` compile every candidate (default: a candidate that uses names the destination does not have is counted as na, not compiled); `--depth DEPTH` combination steps: join the best candidates of the function and its helpers, then add one hunk per step while it improves (0 = single candidates only)
+* `crossport`: `--to TO` targets to try (comma separated, default = the same family); `--func FUNC` only these function names (comma separated); `--from FRM` where changes come from: backup chain / text that matches now / both; `--all` also between targets outside a family; `-j J`; `--max MAX` maximum number of candidates per (function, change); `--limit LIMIT` maximum number of destination functions to try; `--apply` apply improvements (better) through the apply-patch path (lint and marker checks included); `--any-state` also take changes of source functions that do not match yet (default: only functions that match in the source target); `--no-helpers` do not carry the changes of helpers (called functions without a row of their own, merged into the function by the compiler); `--no-check` compile every candidate (default: a candidate that uses names the destination does not have is counted as na, not compiled); `--depth DEPTH` combination steps: join the best candidates of the function and its helpers, then add one hunk per step while it improves (0 = single candidates only); `--no-lines` skip the line-table stage (functions whose code matches and whose line table differs, tried with the text of a variant whose line table agrees); `--only-lines` run the line-table stage alone
 * `export`: `-o O` file (.json or .json.gz); `--no-attempts`
 * `import`: `--replace` delete the existing rows of those targets first; `--dry-run`
 * `contracts`: `--write` update the document; `--check` is the document up to date; `--file FILE` document to write the reference into (default docs/commands.md)
@@ -94,3 +94,49 @@ recoder mcp [-h] [--json] [--no-evidence] [--config CONFIG] [--timeout TIMEOUT] 
 * `selftest`: `-v`; `--no-toolchain` skip the tests that compile (they need the Docker image of the example project)
 * `mcp`: `--config CONFIG` project configuration for the tool calls (default: RECODER_CONFIG / recoder.toml found from the current directory); `--timeout TIMEOUT` seconds one tool call may run; `--tools` print the tool definitions as JSON and exit
 <!-- contracts:end -->
+
+## Reading `recoder lint`
+
+One block per function whose bytes differ: `[top grade] name  grade  original/rebuilt size`, then one line per category - `grade
+category  original only: ... | rebuilt only: ...`. Grades: **A** certain, **B** likely, **C** for reference (also changes with
+optimisation differences). Only A and B items count for the semantic check of `apply` / `apply-patch` and for `audit`.
+
+| Grade | Categories |
+|---|---|
+| A | string · call target · float constant · global / function address · log line number |
+| B | integer constant · call count · call argument · **argument source** · **return value undefined** · **return value source** · global offset · read-only data · call always followed by · call condition reversed |
+| C | call condition (with / without a constant) · small constant · **float constant as integer** · field offset · return constant · constant store · order of global stores · only in expanded body · address inside a string |
+
+**Value sources** (lint v7). The words a call receives and the value a function returns are followed back - through register copies,
+spills and joins - to what produced them, and the sources are compared between original and rebuild. A source is one of:
+
+| Written | Source |
+|---|---|
+| `0`, `'text'`, `name+8` | a constant, a string, the address of a global |
+| `f()` · `f() high word` | what the call of `f` left in r0 (d0 for a floating-point result) · in r1 |
+| `argument r1` · `argument r2+24` | the value the function was entered with · plus an offset |
+| `[name+4]` · `[+0x10]` · `[stack]` · `[?]` | loaded from a global · from a member at that offset · from the stack · through a pointer that was not followed |
+| `computed` | the result of arithmetic (two computed values are not told apart) |
+| `&local` · `not set` | the address of a local · nothing wrote the register |
+
+* `argument source  original only: note(arg0='start(%d)') arg1=0 | rebuilt only: note(arg0='start(%d)') arg1=[+0x4]` - at the call of
+  `note` with that format string the original passes 0 as word 1, the rebuild a member. The call is named by its target and its constant
+  arguments; without the parentheses (`note arg1=...`) the item holds for all calls of the target together. Where a branch has compared a
+  value with a constant, it is that constant on the equal side: a register that holds the result of a comparison function behind `beq`
+  reads `0`.
+* `return value source  original only: r0=find() | rebuilt only: r0=argument r0` - the registers compared are those some instruction
+  sets for the caller: d0 for a floating-point result of the hard-float calling convention (detected from the object), else r0, and r1
+  with it for a double-word result. A function that sets none of them on either side returns nothing and is skipped.
+* `return value undefined  original only: d0 after log()` - on some path the original returns without setting the register after a
+  call that leaves no value there (`return;` in a function with a result, falling off the end); `r0 left over (computed)` - the
+  register holds what a temporary left. The rebuild sets a value there (its item is under `return value source`).
+* `float constant as integer` (C) - a floating-point constant one side loads as such and the other has as integer words (0.0 always:
+  it is stored in many shapes). The value is the same; the difference is one of code shape.
+* How many words a call takes comes from the prototype tables (`lint.ARGWORDS`, `ARGWORDS2`), from the format string (`lint.VARFMT`; a
+  function of the original whose first instruction saves argument registers takes a variable list, its last named argument is the
+  format), from the code of the callee in the linked original (argument registers read before written), or from a mangled C++ name.
+  A call of which none of this is known - most calls through a pointer - is not looked at.
+* Not a finding by design: the same value in another register or stack slot; a merged tail (the sources of all sites of a call are
+  compared as sets); `computed` against `argument + offset` or `&local` (an element address); the steps of a count next to `computed`
+  on both sides; a member against `[?]`; anything on a side that holds `[stack]` (content of the stack that was not followed) or
+  `not set`. Functions graded match / align show none of these items.

@@ -2,7 +2,7 @@
 New pattern: register a gen(ctx) function with the @pattern('name') decorator and add cause and evidence to knowledge/patterns.toml.
 gen(ctx) yields Variant objects. Variant.site is a stable tag for the position of the variant (a combination re-applies it by the same tag)."""
 import re
-from .srctext import find_func, _strip
+from .srctext import find_func, _strip, _nocomment, local_names
 
 # The docstrings describe the mechanism with neutral examples; confirmed-case counts and toolchains are in knowledge/patterns.toml.
 PATTERNS = {}
@@ -259,19 +259,125 @@ def switches(ctx):
         if groups and L[j].strip() == '}': out.append((i, m.group(1), groups, j))
     return out
 
+_LABEL = re.compile(r"\s*(?:case\b\s*((?:'(?:\\.|[^'\\])+'|::|[^:?'])+?)\s*:(?!:)|default\s*:)")
+_JUMP = re.compile(r'(?:break|continue|return\b[^;]*|goto\s+\w+)\s*;$', re.S)
+_GOTO_LABEL = re.compile(r'(?:^|[;{}])\s*(?!(?:case|default)\b)[A-Za-z_]\w*\s*:(?!:)')
+
+def _stmts(s):
+    """Statements of a statement list at its top level (s = code without comments and string contents): cut behind each `;` and
+    behind each `}` that closes a block of the list -> list, or None when the brackets do not pair up or text is left over."""
+    out = []; d = p = 0; cur = ''
+    for ch in s:
+        cur += ch
+        if ch in '([': p += 1
+        elif ch in ')]': p -= 1
+        elif ch == '{': d += 1
+        elif ch == '}':
+            d -= 1
+            if d == 0 and p == 0: out.append(cur.strip()); cur = ''
+        elif ch == ';' and d == 0 and p == 0: out.append(cur.strip()); cur = ''
+        if d < 0 or p < 0: return None
+    return None if (cur.strip() or d or p) else out
+
+def falls_through(s):
+    """Can control run off the end of the statement list s (the body of a case: code without comments and string contents)?
+    False only when that is certain - the last statement of the list is an unconditional break / continue / return / goto, by itself
+    or as the last statement of a bare block. `if (c) break;`, `else return;`, a loop, a call that never returns, a body with a
+    preprocessor line or one that is not read: True."""
+    if re.search(r'^\s*#', s, re.M): return True
+    st = _stmts(s)
+    if st is None: return True
+    st = [x for x in st if x != ';']
+    if not st: return True
+    last = st[-1]
+    if last.startswith('{') and last.endswith('}'): return falls_through(last[1:-1])
+    return not _JUMP.match(last)
+
+def _no_switch(s):
+    """s with the blocks of the switch statements in it cut out (their labels belong to them)."""
+    while True:
+        m = re.search(r'\bswitch\s*\(', s)
+        if not m: return s
+        j = balanced(s, m.end() - 1); k = s.find('{', j) if j >= 0 else -1
+        if k < 0 or s[j + 1:k].strip(): return s[:m.start()] + s[m.end():]
+        d = 0; e = len(s)
+        for i in range(k, len(s)):
+            if s[i] == '{': d += 1
+            elif s[i] == '}':
+                d -= 1
+                if d == 0: e = i + 1; break
+        s = s[:m.start()] + ' ' + s[e:]
+
+def case_entries(ctx, sw):
+    """How control reaches the body of each label group of a switch (sw = one row of switches()). Per group a dict:
+      gs, ge   first / last line of the group          labs   its own labels, in order (the value text; None = default)
+      col      end of the leading labels in line gs    text   its statements (comments and string contents blanked)
+      empty    labels only                             falls  can control run on into the next group (falls_through)
+      opaque   a label of this switch stands in the middle of the statements (not read)
+      entry    the labels the body can be entered with: its own and, where the group above falls through, the entry labels of that
+               group (`case 1: case 2:` stacked, or a body without a break in front) - None when they are not known (a goto label on
+               the way in, an unread group above)
+      before   the statements of the groups above that run before control falls into this body ([] when only labels lie on the way)"""
+    si, var, groups, end = sw; L = ctx.L; out = []; prev = None
+    gotos = bool(re.search(r'\bgoto\b', '\n'.join(_nocomment(L))))
+    for gs, ge, lab in groups:
+        l = L[gs]; pos = 0; labs = []
+        while True:
+            m = _LABEL.match(l, pos)
+            if not m: break
+            labs.append(m.group(1).strip() if m.group(1) is not None else None); pos = m.end()
+        text = '\n'.join(_nocomment([' ' + l[pos:]] + list(L[gs + 1:ge + 1])))
+        g = dict(gs=gs, ge=ge, col=pos, labs=labs, text=text, empty=not text.strip(), falls=falls_through(text),
+                 opaque=not labs or bool(re.search(r'\b(case|default)\b', _no_switch(text))))
+        if prev is not None and prev['falls']:
+            known = prev['entry'] is not None and not prev['opaque'] and not (gotos and _GOTO_LABEL.search(prev['text']))
+            g['entry'] = prev['entry'] + labs if known else None
+            g['before'] = prev['before'] + ([] if prev['empty'] else [prev['text']])
+        else: g['entry'] = list(labs); g['before'] = []
+        out.append(g); prev = g
+    return out
+
+_CALL_KW = {'if', 'while', 'for', 'switch', 'return', 'sizeof', 'defined', 'case'}
+
+def may_change(ctx, var, texts):
+    """Can the statements in texts change the value of the expression var (the operand of a switch)? Yes when one of its names is
+    assigned to, incremented or has its address taken there. Yes as well when there is a call or any assignment at all while var can
+    be reached from elsewhere: it is anything but a parameter or local variable of the function, a reference parameter, or its
+    address is taken somewhere in the function (a call or a store through a pointer cannot reach a plain local)."""
+    T = '\n'.join(texts); sel = r'\s*(?:\[[^\]]*\]|\.\s*\w+|->\s*\w+)*\s*'; asg = r'(?:<<|>>|[-+*/%&|^])?=(?!=)'
+    for n in set(re.findall(r'[A-Za-z_]\w*', var)):
+        e = re.escape(n)
+        if re.search(r'(?<![\w.>])%s\b%s%s' % (e, sel, asg), T): return True
+        if re.search(r'(?:\+\+|--)\s*\(*\s*%s\b|(?<![\w.>])%s\b%s(?:\+\+|--)' % (e, e, sel), T): return True
+        if re.search(r'(?<!&)&\s*\(*\s*%s\b' % e, T): return True
+    plain = bool(re.match(r'[A-Za-z_]\w*$', var)) and var in local_names(ctx.L) and not any(nm == var and '&' in ty for ty, nm, _ in params(ctx.header)) \
+        and not re.search(r'(?<!&)&\s*\(*\s*%s\b' % re.escape(var), '\n'.join(_nocomment(ctx.L)))
+    if plain: return False
+    return any(m.group(1) not in _CALL_KW for m in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', T)) or bool(re.search(r'(?<![=!<>])' + asg, T)) or '++' in T or '--' in T
+
 @pattern('dup_guard')
 @sites
 def p_dup_guard(ctx):
-    """Duplicate guard that leaves no code: wrap the body of case K in `if (v == K) { ... }`, or a statement using argv[k] in `if (argc > k)`."""
-    for si, var, groups, end in switches(ctx):
-        for gs, ge, lab in groups:
-            m = re.match(r'case\s+(-?\w+)\s*:', lab)
-            if not m: continue
-            L = list(ctx.L)
-            last = max(k for k in range(gs, ge + 1) if L[k].strip() and not L[k].startswith('@'))
-            L[gs] = L[gs].replace(lab, '%s if (%s == %s) {' % (lab, var, m.group(1)), 1)
-            L[last] = L[last] + ' }'
-            yield Variant('dup_guard', 'case:' + m.group(1), L)
+    """Duplicate guard that leaves no code: wrap the body of case K in `if (v == K) { ... }`, or a statement using argv[k] in `if (argc > k)`.
+    The guard of a case body names every label the body can be entered with - `case 1: case 2: case 6: if (v == 1 || v == 2 || v == 6) {`
+    for stacked labels, and the labels of the body above as well when that body runs on into this one (no break) - so it is true on
+    every way in and the behaviour is unchanged. No variant where that cannot be said: `default` on the way in, a goto label on the
+    way in, a label in the middle of the statements. risky when statements that run before a fall-through may change v.
+    (A label without statements gets the empty guard `case 1: if (v == 1) { }` of its own label: nothing is guarded, any way in is fine.
+    Whether the compiler folds a guard of several labels away as it does one label is for the comparison to show; the behaviour is the same.)"""
+    for sw in switches(ctx):
+        var = sw[1]
+        for g in case_entries(ctx, sw):
+            ent = g['labs'] if g['empty'] else g['entry']
+            if g['opaque'] or ent is None or None in ent or any('...' in x for x in ent): continue
+            vals = [x for k, x in enumerate(ent) if x not in ent[:k]]
+            cond = ' || '.join('%s == %s' % (var, x if re.match(r"(-?\w+(::\w+)*|'(\\.|[^'\\])+')$", x) else '(%s)' % x) for x in vals)
+            L = list(ctx.L); gs = g['gs']
+            last = max(k for k in range(gs, g['ge'] + 1) if L[k].strip() and not L[k].startswith('@'))
+            L[gs] = L[gs][:g['col']] + ' if (%s) {' % cond + L[gs][g['col']:]
+            code = _strip(L[last]).rstrip()                      # the closing brace goes in front of a trailing // comment
+            L[last] = L[last] + ' }' if len(code) >= len(L[last].rstrip()) else L[last][:len(code)] + ' }' + L[last][len(code):]
+            yield Variant('dup_guard', 'case:' + re.sub(r'[^\w:.-]', '_', g['labs'][-1]), L, risky=bool(g['before']) and may_change(ctx, var, g['before']))
     if re.search(r'\bargc\b', ctx.header):
         for i, l in code_lines(ctx):
             m = re.search(r'\bargv\[(\d+)\]', l)
@@ -285,7 +391,7 @@ def p_dup_guard(ctx):
 def p_switch_default(ctx):
     for si, var, groups, end in switches(ctx):
         L = ctx.L
-        def ends_jump(g): return re.search(r'\b(break|return|continue|goto)\b[^;]*;\s*\}?\s*$', '\n'.join(L[g[0]:g[1] + 1]).rstrip())
+        closed = all(not e['falls'] for e in case_entries(ctx, (si, var, groups, end)))       # no group runs on into the next one (falls_through: certain only)
         dk = [k for k, g in enumerate(groups) if g[2].startswith('default')]
         if dk:
             k = dk[0]; g = groups[k]; blk = L[g[0]:g[1] + 1]
@@ -293,7 +399,7 @@ def p_switch_default(ctx):
             if len(body) == 1 and re.match(r'\s*default\s*:\s*(break;)?\s*$', body[0]):
                 N = list(L); N[g[0]:g[1] + 1] = [''] * (g[1] - g[0] + 1)
                 yield Variant('switch_default', 'drop_empty@%d' % si, N, risky=True)
-            if all(ends_jump(x) for x in groups):
+            if closed:
                 rest = [x for j, x in enumerate(groups) if j != k]
                 for where, order in (('first', [g] + rest), ('last', rest + [g])):
                     if order == groups: continue
@@ -882,10 +988,11 @@ def p_case_merge(ctx):
     """Merge two neighbouring cases with the same body into one `case A: case B:` body (line count kept: removed lines become blank).
     With the cases merged ivopts turns i==0 into (i+1)==1 and keeps one IV as in the original. The meaning is unchanged (same body)."""
     for si, var, groups, end in switches(ctx):
-        L = ctx.L
+        L = ctx.L; E = case_entries(ctx, (si, var, groups, end))
         for k in range(len(groups) - 1):
             (a0, a1, la), (b0, b1, lb) = groups[k], groups[k + 1]
             if _strip(L[a0]).strip() != la or _strip(L[b0]).strip() != lb: continue
+            if E[k]['falls']: continue                           # (`if (c)` + `break;` as the last lines: the body ran twice before the merge, once after)
             body = lambda s, e: [x.strip() for x in L[s:e + 1] if x.strip() and not x.startswith('@')]
             ba, bb = body(a0 + 1, a1), body(b0 + 1, b1)
             if not ba or ba != bb or not re.match(r'(break|return\b.*);$', ba[-1]): continue

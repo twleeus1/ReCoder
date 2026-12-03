@@ -44,7 +44,26 @@ lines differently there (one statement on one line where this original has two).
 Semantic check: a candidate judged better / mixed is compiled once more with the lint facts taken and compared with the baseline
 (lint.moved_away). When a function that does not match gains lint A/B items - a string or call of the original is gone, a global
 the original does not have appears - or stops passing a constant argument that the original passes, the candidate is `risky`
-(reported with the items, never applied, not combined further): fewer differing lines are no gain when the original does something else."""
+(reported with the items, never applied, not combined further): fewer differing lines are no gain when the original does something else.
+Line-table candidates (the second stage; `--no-lines` switches it off, `--only-lines` runs it alone): everything above looks for a change
+of the code, so a function whose code matches already is no destination - and a solution that only moves line rows (the comparison of a
+call result on the next line, an operator at the end of the line, a declaration inside the block, a blank line, another pin) never
+shows as a change. This stage takes the functions of the destination whose code matches (every clone of them) and whose line table
+differs from the original (linebad of the current compile - the functions table does not hold it, so the stage needs the current
+sources), and as sources the same-named functions of the other variants whose code and line table both agree - or whose code
+agrees and whose line table differs from its own original in fewer rows than here (a partial solution; the rows are counted
+row by row, core.line_dist). What is carried is the text of the source as it is now (`current`): besides the hunks of the text,
+the places where the text is the same and the lines stand differently - the distance in generated lines between two neighbouring
+lines (blank lines, pins) - are hunks of their own (`g3`: a layout hunk). The forms are `lines`, `pin` and `layout` (as pin, and the unchanged line behind the hunk also takes the place
+it has in the source - the pin of the destination does not stay); pins are moved by the distance between the variants at the
+unchanged line in front, counted with the hunks above it already carried. A candidate is compiled with the state of the code taken
+(search.evaluate 'code') and judged by search.line_judge: `code` when a byte or relocation of any function of the CU changes (out,
+whatever the rows do), `better` when fewer line-table rows differ over the CU, no function has more than before and no row of the
+original is lost (what apply-patch warns about), `mixed` when rows get fewer and one of the two does not hold. The hunks that are
+harmless alone are then tried together, and the combination steps go on from there. Reported with kind = 'line' and the row counts;
+the command of such a candidate hands apply-patch a unified diff (crossport.patch in its directory, written for every candidate):
+the directory holds each changed file whole, so a second candidate of the same file applied from its directory would take the first
+back - `--apply` uses the diff for both kinds."""
 import os, re, json, difflib, collections
 from . import core, search, srctext, exc_text
 from .core import db
@@ -53,6 +72,7 @@ OKST = ('match', 'align', 'guess', search.LEGACY_GUESS)
 OKSQL = 'state in (%s)' % ','.join('?' * len(OKST))      # the placeholders follow OKST (a state added there must not break the queries)
 SIM = 0.5            # `current` mode: the function texts of the two variants must be at least this similar to count as the same function
 FORMS = ('keep', 'lines', 'pin')          # when two forms give the same text the earlier name is used
+LFORMS = ('lines', 'pin', 'layout')       # the forms of a line-table candidate (the layout of the source is the point: no keep); the later name is used for the same text
 HELPER_DEPTH = 3     # helpers of helpers: how far the calls of the wanted function are followed
 HELPER_MAX = 6       # helpers looked at per function
 ERR_SHOWN = 8        # compile error reasons shown with an example in the text (all of them are in errors[] of the result)
@@ -138,8 +158,9 @@ def _funcs_at(lines, changed, names):
 _RANK = {'MATCH': 5, 'ALIGN': 4, 'RENUM': 3, 'DIFF': 2, 'FOREIGN': 1}
 class Now(dict):
     """Result of states_now: {function symbol (clone numbers removed): verdict}, and in .cus the symbols as they are compiled now ({CU: {symbol: verdict}}).
-    .err = why there are no verdicts at all (the target could not be built here: the exception, exc_text), else None."""
-    cus = None; err = None
+    .err = why there are no verdicts at all (the target could not be built here: the exception, exc_text), else None.
+    .linebad = {CU: the symbols whose code matches and whose line table differs from the original}, None when the target has no line tables to compare."""
+    cus = None; err = None; linebad = None
 
 def states_now(t, J=8):
     """{function symbol (clone numbers removed): 'MATCH' | 'ALIGN' | 'RENUM' | 'DIFF' | 'FOREIGN'} of target t as its sources compile now
@@ -149,6 +170,7 @@ def states_now(t, J=8):
     out = Now(); out.cus = {}
     try: r = search.baseline(t, J=J, store=False)
     except (Exception, SystemExit) as e: out.err = exc_text(e); return out
+    if t in core.TARGETS and core.feat(t, 'lines'): out.linebad = {cu: set(x.get('linebad') or ()) for cu, x in r.items()}
     for cu in r:
         out.cus[cu] = {k: v[2] for k, v in r[cu]['funcs'].items()}
         for k, v in r[cu]['funcs'].items():
@@ -188,6 +210,33 @@ def _diff_funcs(con, T, now=None):
     """{base name: symbol} of the functions of T that do not match (the ones to improve) - like _source_funcs by the current sources when now is given."""
     if now is None: return {r[0]: r[1] for r in con.execute("select base, func from functions where target=? and state='diff'", (T,))}
     return {b: f for b, f, v, st, cu, f0 in _view(con, T, now) if (v == 'DIFF' if v is not None else st == 'diff')}
+
+def _line_funcs(con, t, now, dist=None):
+    """The functions of t whose code matches, by their line table -> (bad, clean, rows): {base name: symbol} of those whose line table
+    differs from the original (the symbol that differs) and of those whose line table agrees, and {base name: rows of the line table
+    that differ} of the former (over the clones; dist = {CU: {symbol: rows}} of the current compile, 1 per symbol without it).
+    A function counts only when every symbol of it (its clones) matches in code - one that does not is a destination of the code
+    stage - and is clean only when every clone is. All empty without the line state of the current sources (now.linebad: no line
+    tables, no compile)."""
+    lb = getattr(now, 'linebad', None)
+    if not lb: return {}, {}, {}
+    g = {}; bad = {}; clean = {}; n = {}
+    for b, f, v, st, cu, f0 in _view(con, t, now): g.setdefault(b, []).append((f, v, cu))
+    for b, rows in g.items():
+        if not all(core.is_ok(v) for f, v, cu in rows): continue
+        hit = sorted((f, cu) for f, v, cu in rows if f in lb.get(cu, ()))
+        if hit: bad[b] = hit[0][0]; n[b] = sum(((dist or {}).get(cu) or {}).get(f, 1) for f, cu in hit)
+        elif all(cu in lb for f, v, cu in rows): clean[b] = rows[0][0]
+    return bad, clean, n
+
+def layout_same(A, an, B, bn):
+    """Do two texts of a function stand on their lines the same way: the same code lines (white space ignored), and between every two
+    neighbouring ones the same distance in generated lines (an / bn = the line numbers of the lines of A / B, linenos)."""
+    ca = code(A); cb = code(B)
+    if [x[1] for x in ca] != [x[1] for x in cb]: return False
+    ga = [an[i] for i, _ in ca]; gb = [bn[i] for i, _ in cb]
+    if None in ga or None in gb: return True
+    return all(ga[k] - ga[k - 1] == gb[k] - gb[k - 1] for k in range(1, len(ga)))
 
 def _callers(ok, inf, own):
     """{helper: [callers]}: the helpers (called functions without a row of their own) of the functions in ok. A helper has no verdict of
@@ -233,31 +282,38 @@ def backup_changes(S, only=None, any_state=False, helpers=False, ok=None):
                     out.append(c)
     return out
 
-def current_changes(S, T, only=None, any_state=False, helpers=False, ok=None, bad=None):
+def current_changes(S, T, only=None, any_state=False, helpers=False, ok=None, bad=None, layout=False):
     """Functions of the same name that match in S (any_state: any function of S) and differ in T -> [dict(src, name, before=text in T, after=text in S, via='current')].
     With helpers also the helpers of such a function whose text differs between S and T (name = the function, hname = the helper).
-    ok / bad = the source functions of S and the functions of T that do not match ({base name: symbol}); by default those of the functions table."""
+    ok / bad = the source functions of S and the functions of T that do not match ({base name: symbol}); by default those of the functions table.
+    layout (the line-table stage: ok = the functions of S whose line table agrees, bad = those of T whose line table differs): a text
+    that is the same and stands on its lines differently (layout_same) is a change as well."""
     con = db()
     ok = _source_funcs(con, S, any_state) if ok is None else ok
     bad = [r for r in (_diff_funcs(con, T) if bad is None else bad).items() if r[0] in ok and (not only or r[0] in only)]
     if not bad: return []
     fs = search.read_src(S); ft = search.read_src(T); out = []
-    lab = 'text that matches now' if not any_state else 'text now'
+    lab = ('text whose line table agrees now' if layout else 'text that matches now') if not any_state else 'text now'
     if helpers: si = info(S, fs); ti = info(T, ft); own = _own_rows(con, S) | _own_rows(con, T)
+    NO = {}
+    def nos(t, f, L):
+        """Line numbers of file f of target t (once per file)."""
+        if (t, f) not in NO: NO[(t, f)] = linenos(L, t, f)
+        return NO[(t, f)]
     for basen, fnT in bad:
         cs = search.make_ctx(S, ok[basen], fs); ct = search.make_ctx(T, fnT, ft)
         if not cs or not ct: continue
         a_ = [x[1] for x in code(cs.L)]; b_ = [x[1] for x in code(ct.L)]; name = core.src_name(S, ok[basen])
         if a_ != b_ and difflib.SequenceMatcher(None, b_, a_, autojunk=False).ratio() < SIM: continue      # a different function that merely shares the name (e.g. the main of each program)
-        if a_ != b_:                                         # (when the text is already the same the difference comes from the compiler, the surrounding code - or a helper)
-            out.append(dict(src=S, name=name, file=cs.fname, before=ct.L, after=cs.L, after_no=linenos(cs.all, S, cs.fname)[cs.a:cs.b + 1], when='now', via='current', label=lab, live=True))
+        if a_ != b_ or (layout and not layout_same(ct.L, nos(T, ct.fname, ct.all)[ct.a:ct.b + 1], cs.L, nos(S, cs.fname, cs.all)[cs.a:cs.b + 1])):      # (when the text is already the same the difference comes from the compiler, the surrounding code - or a helper)
+            out.append(dict(src=S, name=name, file=cs.fname, before=ct.L, after=cs.L, after_no=nos(S, cs.fname, cs.all)[cs.a:cs.b + 1], when='now', via='current', label=lab, live=True))
         if not helpers: continue
         for h in helpers_of(name, si, own):
             ps = _locate(si, h); pt = _locate(ti, h)
             if not ps or not pt: continue
             A = ps[1][ps[2]:ps[3] + 1]; B = pt[1][pt[2]:pt[3] + 1]
-            if [x[1] for x in code(A)] == [x[1] for x in code(B)]: continue
-            out.append(dict(src=S, name=name, hname=h, file=ps[0], before=B, after=A, after_no=linenos(ps[1], S, ps[0])[ps[2]:ps[3] + 1], when='now', via='current', label=lab + ' (helper)', live=True))
+            if [x[1] for x in code(A)] == [x[1] for x in code(B)] and not (layout and not layout_same(B, nos(T, pt[0], pt[1])[pt[2]:pt[3] + 1], A, nos(S, ps[0], ps[1])[ps[2]:ps[3] + 1])): continue
+            out.append(dict(src=S, name=name, hname=h, file=ps[0], before=B, after=A, after_no=nos(S, ps[0], ps[1])[ps[2]:ps[3] + 1], when='now', via='current', label=lab + ' (helper)', live=True))
     return out
 
 # ---------------------------------------------------------------- carrying over
@@ -303,13 +359,41 @@ def _delta(nt, na, p, n, j1, j2, tno, ano):
     else: return 0
     return a - b if (a is not None and b is not None) else 0
 
-def _apply(T, nt, hunks, after, na, form, tno=None, ano=None):
-    """Apply hunks[(i1,i2,j1,j2,p)] to the destination lines T from the bottom up -> new lines or None."""
+def _renum(lines):
+    """Line numbers of a piece of text by its pins alone, the first line being line 1 (the line after '@N' is line N): for the distance a line moves when lines above it change."""
+    out = []; n = 0
+    for l in lines:
+        m = re.match(r'@(\d+)', l)
+        if m: n = int(m.group(1)) - 1; out.append(None)
+        else: n += 1; out.append(n)
+    return out
+
+def _seq_deltas(T, nt, hunks, after, na, form, tno, ano):
+    """{hunk: distance its pins are moved by} when the hunks are carried one after the other from the top: the distance between the two
+    variants at the unchanged line in front of a hunk (_delta), plus the lines that line itself has moved by the hunks above it."""
+    D = {}; order = sorted(hunks, key=lambda h: h[4]); base = _renum(T)
+    for k, h in enumerate(order):
+        i1, i2, j1, j2, p = h; d = _delta(nt, na, p, i2 - i1, j1, j2, tno, ano)
+        if k and p > 0 and j1 > 0:
+            Np = _apply(T, nt, order[:k], after, na, form, tno, ano, D)
+            if Np is None: return None
+            i0 = nt[p - 1][0]; d += _renum(Np)[i0 + len(Np) - len(T)] - base[i0]         # (everything carried so far is above that line)
+        D[h] = d
+    return D
+
+def _apply(T, nt, hunks, after, na, form, tno=None, ano=None, D=None):
+    """Apply hunks[(i1,i2,j1,j2,p)] to the destination lines T from the bottom up -> new lines or None.
+    D = {hunk: distance} (_seq_deltas) replaces the distance read at each hunk from the destination as it is - the line-table stage."""
     N = list(T); pinned = lambda ls: any(x.startswith('@') for x in ls)
     for i1, i2, j1, j2, p in sorted(hunks, key=lambda h: -h[4]):
         new = [after[na[j][0]] for j in range(j1, j2)]; n = i2 - i1
         old_idx = [nt[p + k][0] for k in range(n)]
-        if form == 'keep':
+        if i1 == i2 and j1 == j2:
+            # a layout hunk: the text is the same on both sides and the line stands elsewhere - the lines between it and the line in front
+            # (blank lines, pins) are those of the source, in every form
+            d = D[(i1, i2, j1, j2, p)] if D is not None else _delta(nt, na, p, 0, j1, j2, tno, ano)
+            N[nt[p - 1][0] + 1:nt[p][0]] = _shift(after[na[j1 - 1][0] + 1:na[j1][0]], d)
+        elif form == 'keep':
             if n == 0:
                 if not new: continue
                 if p == 0 or not _joinable(new + [N[nt[p - 1][0]]]): return None
@@ -320,16 +404,17 @@ def _apply(T, nt, hunks, after, na, form, tno=None, ano=None):
                     if k < len(new) and k < n - 1: N[r] = new[k]
                     elif k == n - 1: N[r] = (new[k] + ''.join(' ' + x.strip() for x in new[k + 1:])) if k < len(new) else ''
                     else: N[r] = ''
-        elif form == 'pin':
+        elif form in ('pin', 'layout'):
             # everything between the unchanged neighbours is replaced: the source lines with their pins and blank lines, the pins moved by the
             # local distance. When the destination pins the unchanged line that follows, that pin stays; otherwise the source's blank lines and pin
             # in front of it are taken as well (the line keeps its distance from the carried lines).
+            # Form layout: they are taken in any case - the unchanged line that follows stands where it stands in the source.
             r1 = nt[p - 1][0] + 1 if p > 0 else 0; r2 = nt[p + n][0] if p + n < len(nt) else len(N)
             s1 = na[j1 - 1][0] + 1 if j1 > 0 else 0; s2 = na[j2][0] if j2 < len(na) else len(after)
             body = after[s1:na[j2 - 1][0] + 1] if j2 > j1 else []; stail = after[na[j2 - 1][0] + 1:s2] if j2 > j1 else after[s1:s2]
             dtail = N[old_idx[-1] + 1:r2] if n else N[r1:r2]
-            d = _delta(nt, na, p, n, j1, j2, tno, ano)
-            N[r1:r2] = _shift(body, d) + (dtail if pinned(dtail) else _shift(stail, d))
+            d = D[(i1, i2, j1, j2, p)] if D is not None else _delta(nt, na, p, n, j1, j2, tno, ano)
+            N[r1:r2] = _shift(body, d) + (dtail if (pinned(dtail) and form == 'pin') else _shift(stail, d))
         else:
             if n == 0:
                 r = nt[p][0] if p < len(nt) else len(N)
@@ -341,18 +426,30 @@ def _apply(T, nt, hunks, after, na, form, tno=None, ano=None):
     return N
 
 class Hunks:
-    """The hunks of a (before -> after) change that have a place in the destination function lines T."""
-    def __init__(self, T, before, after, tno=None, ano=None):
-        self.T = T; self.after = after; self.tno = tno; self.ano = ano
+    """The hunks of a (before -> after) change that have a place in the destination function lines T.
+    layout (the line-table stage; before = T, tno / ano = the line numbers of the lines of T / after): where the text is the same on
+    both sides and a line stands at another distance from the line in front of it than in the source, that is a hunk as well
+    (a layout hunk, .gaps = {its number: (distance in the destination, in the source)}); the forms are LFORMS."""
+    def __init__(self, T, before, after, tno=None, ano=None, layout=False):
+        self.T = T; self.after = after; self.tno = tno; self.ano = ano; self.layout = layout; self.order = LFORMS if layout else FORMS
         nb = code(before); self.na = code(after); self.nt = code(T)
         self.Bn = [x[1] for x in nb]; self.An = [x[1] for x in self.na]; Tn = [x[1] for x in self.nt]
         self.placed = []                                         # [[(i1, i2, j1, j2, place in T), ...]]: one entry = one hunk, or neighbouring hunks that only balance their braces together
-        if Tn == self.An or self.Bn == self.An: return
+        self.gaps = {}
+        gaps = bool(layout and Tn == self.Bn and tno and ano)
+        if (Tn == self.An or self.Bn == self.An) and not gaps: return
         hb = next((k for k, x in enumerate(self.Bn) if '{' in x), 0); ha = next((k for k, x in enumerate(self.An) if '{' in x), 0)
         br = lambda ls: sum(x.count('{') - x.count('}') for x in (srctext._strip(l) for l in ls))
         open_ = []; bal = 0
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, self.Bn, self.An, autojunk=False).get_opcodes():
-            if tag == 'equal': continue
+            if tag == 'equal':
+                for k in range(1, i2 - i1 if gaps else 0):       # the same lines: does each stand as far below the line in front of it as in the source
+                    i = i1 + k; j = j1 + k
+                    if i <= hb or j <= ha: continue
+                    x = (tno[self.nt[i][0]], tno[self.nt[i - 1][0]], ano[self.na[j][0]], ano[self.na[j - 1][0]])
+                    if None in x or x[0] - x[1] == x[2] - x[3]: continue
+                    self.gaps[len(self.placed)] = (x[0] - x[1], x[2] - x[3]); self.placed.append([(i, i, j, j, i)])
+                continue
             p = None
             if not (i1 <= hb or j1 <= ha):                       # the function head (prototype, line of the opening brace) is not carried over - it may differ between variants
                 p = i1 if Tn == self.Bn else _place(Tn, self.Bn, i1, i2)       # when the destination text equals the text before the change, positions are the same
@@ -363,34 +460,41 @@ class Hunks:
         self.placed += [[h] for h in open_]
     def build(self, ks, form):
         """Destination lines with the hunks numbered ks carried over in the given form, or None."""
-        return _apply(self.T, self.nt, [h for k in ks for h in self.placed[k]], self.after, self.na, form, self.tno, self.ano)
+        hs = [h for k in ks for h in self.placed[k]]; D = None
+        if self.layout:
+            D = _seq_deltas(self.T, self.nt, hs, self.after, self.na, form, self.tno, self.ano)
+            if D is None: return None
+        return _apply(self.T, self.nt, hs, self.after, self.na, form, self.tno, self.ano, D)
     def label(self, ks):
         ks = sorted(ks)
         if len(ks) == len(self.placed) and len(ks) > 1: return 'all%d' % len(ks)
-        return '+'.join('h%d' % k for k in ks)
+        return '+'.join(('g%d' if k in self.gaps else 'h%d') % k for k in ks)
     def preview(self, ks):
-        def prev(h): return ('- ' + ' / '.join(self.Bn[h[0]:h[1]])[:70] + '  + ' + ' / '.join(self.An[h[2]:h[3]])[:90]).strip()
-        return ' ; '.join(prev(h) for k in sorted(ks) for h in self.placed[k])[:300]
+        def prev(k, h):
+            if k in self.gaps: return '~ %s  %d → %d line(s) below the line before' % (self.An[h[2]][:60], self.gaps[k][0], self.gaps[k][1])
+            return ('- ' + ' / '.join(self.Bn[h[0]:h[1]])[:70] + '  + ' + ' / '.join(self.An[h[2]:h[3]])[:90]).strip()
+        return ' ; '.join(prev(k, h) for k in sorted(ks) for h in self.placed[k])[:300]
     def forms(self, ks):
-        """{form: lines} of one hunk set - forms that cannot be built, change nothing or repeat an earlier form are left out."""
+        """{form: lines} of one hunk set - forms that cannot be built, change nothing or repeat an earlier form are left out
+        (line-table stage: a later one - the form closest to the source keeps its name)."""
         out = {}
-        for form in FORMS:
+        for form in (reversed(self.order) if self.layout else self.order):
             N = self.build(ks, form)
             if N is None or N == self.T or any(N == x for x in out.values()): continue
             out[form] = N
         return out
 
-def candidates(T, before, after, maxc=16, tno=None, ano=None, check=None):
+def candidates(T, before, after, maxc=16, tno=None, ano=None, check=None, layout=False):
     """Candidates of carrying the (before -> after) change over to the destination function lines T
-    -> ([dict(tag, N, pv, ks (hunk numbers), form, na (why it is not applicable | None))], Hunks).
+    -> ([dict(tag, N, pv, ks (hunk numbers), form, na (why it is not applicable | None))], Hunks). layout: the line-table stage (Hunks).
     check(N) -> reason | None is the applicability check. Order: all hunks, then (when that is not applicable) the hunks that are
     applicable on their own together, single hunks, pairs (3 to 5 hunks); the form closest to the source first. At most maxc."""
-    H = Hunks(T, before, after, tno, ano); n = len(H.placed); out = []; seen = set()
+    H = Hunks(T, before, after, tno, ano, layout); n = len(H.placed); out = []; seen = set()
     if not n: return out, H
     chk = check or (lambda N: None)
     def add(ks):
         r = []; fs = H.forms(ks)
-        for form in reversed(FORMS):                                 # the form closest to the source first
+        for form in reversed(H.order):                               # the form closest to the source first
             N = fs.get(form)
             if N is None: continue
             key = '\n'.join(N)
@@ -406,7 +510,7 @@ def candidates(T, before, after, maxc=16, tno=None, ano=None, check=None):
             if 1 < len(ok) < n: sets.append(add(ok))
     single = [add([k]) for k in range(n)]
     order = [c for s in sets for c in s]
-    for rank in range(len(FORMS)):                               # single hunks: every hunk in its form closest to the source, then the other forms
+    for rank in range(len(H.order)):                             # single hunks: every hunk in its form closest to the source, then the other forms
         order += [s[rank] for s in single if rank < len(s)]
     if 3 <= n <= 5:
         for a in range(n):
@@ -598,6 +702,15 @@ def pins_fail(t, mods):
     return None
 
 # ---------------------------------------------------------------- run
+def udiff(mods, files):
+    """Unified diff of the changed files (mods = {file: new text}) against the texts they were made from (files) - what apply-patch takes
+    as a patch file. Unlike the changed files themselves it can be applied after other functions of the same file have changed."""
+    out = []
+    for f in sorted(mods):
+        for l in difflib.unified_diff(files.get(f, '').splitlines(True), mods[f].splitlines(True), f, f, n=3):
+            out.append(l if l.endswith('\n') else l + '\n\\ No newline at end of file\n')
+    return ''.join(out)
+
 def family_of(S, all_=False):
     """Targets in the same family as S (S itself excluded). With all_: every search target."""
     if all_: return [t for t in core.TARGETS if t != S]
@@ -606,16 +719,34 @@ def family_of(S, all_=False):
         if S in ts: out += [t for t in ts if t != S and t not in out and t in core.TARGETS]
     return out
 
-def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24, out=print, save=True, limit=None, any_state=False, helpers=True, check=True, depth=3, fresh=True, semantic=True):
-    """-> dict(found=[...improvements], tried, pairs, changes, stats, na, reasons, errors, nobase, unported). Nothing is applied.
+def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24, out=print, save=True, limit=None, any_state=False, helpers=True, check=True, depth=3, fresh=True, semantic=True, lines=True, code_stage=True):
+    """-> dict(found=[...improvements], tried, pairs, changes, stats, na, reasons, errors, nobase, unported, lines). Nothing is applied.
     errors = every candidate the compiler rejected: dict(target, func, name, src, via, hunk, reason, at, message, preview);
     nobase = destination CUs whose current sources do not compile (their candidates cannot be judged and are not scored).
     fresh: which functions match is asked of the current sources (states_now) instead of the functions table; semantic: candidates
-    judged better / mixed are checked with lint against the baseline (risky when they move away from the original)."""
+    judged better / mixed are checked with lint against the baseline (risky when they move away from the original).
+    lines: the line-table stage (functions whose code matches and whose line table differs; needs fresh and --from current / both);
+    code_stage = False runs that stage alone. Every found / unported / errors entry says its kind ('code' | 'line'); a line-table
+    entry of found carries lines = dict(before, after, cu_before, cu_after: rows of the line table that differ from the original - of
+    the function, of the CU; fixed, worse: functions whose table agrees now / has more differing rows; lost; code = 'same'; src_rows:
+    rows that differ in the source variant - 0 = its line table agrees) and ok = the line table of the function agrees. The counts
+    of that stage are in lines of the result: dict(on, targets = {target: dict(differ = functions whose code matches and whose line
+    table differs, sourced = how many of them got candidates from a variant whose line table agrees or differs in fewer rows)},
+    pairs, helpers, candidates, tried, stats, na, reasons)."""
     from . import audit, lint
     con = db(); sources = sources or list(core.TARGETS); only = set(funcs) if funcs else None
     plan = {}                                         # (T, fnT) -> [item]; item = one change at its place in the destination: dict(c, en (edited function), fname, a, b, L, cands, H)
     nchg = 0; npair = 0; nhelp = 0; FT = {}; TI = {}; NOW = {}; TAB = {}
+    LINE = set(); LF = {}; lpair = 0; lhelp = 0; ltgt = {}      # the line-table stage: its destinations (keys of plan), (bad, clean) per target, counts
+    lines = bool(lines and fresh and frm in ('current', 'both'))
+    def line_of(t):
+        """(bad, clean, rows) of target t: the functions whose code matches, by their line table (_line_funcs of the current sources;
+        the rows that differ come from one compile of each CU that has such a function, with the code state - cached like every result)."""
+        if t not in LF:
+            n = now_of(t); lb = getattr(n, 'linebad', None) or {}; cus = sorted(cu for cu, v in lb.items() if v)
+            dist = {cu: r.get('linedist') for cu, (h, r) in zip(cus, search.pool([(t, cu, {}, (), '', core.base_dir(t), 'code') for cu in cus], J))} if cus else {}
+            LF[t] = _line_funcs(con, t, n, dist) if core.feat(t, 'lines') else ({}, {}, {})
+        return LF[t]
     def now_of(t):
         """Verdicts of the current sources of t (None with fresh=False: the functions table is used as it is)."""
         if not fresh: return None
@@ -639,16 +770,24 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         tg = [t for t in family_of(S, all_) if not to or t in to]
         if not tg: continue
         if frm == 'backups' and len(audit.snapshots(S)) < 2: continue          # no backup chain: nothing to read (and nothing to compile for)
-        oks = _source_funcs(con, S, any_state, None if any_state else now_of(S))
-        chg = backup_changes(S, only, any_state, helpers, ok=oks) if frm in ('backups', 'both') else []
+        oks = _source_funcs(con, S, any_state, None if any_state else now_of(S)) if code_stage else {}
+        chg = backup_changes(S, only, any_state, helpers, ok=oks) if (frm in ('backups', 'both') and code_stage) else []
         nchg += len(chg); si = info(S) if check else None
         for T in tg:
             if not chg and frm == 'backups': continue
             ft = FT[T] = FT.get(T) or search.read_src(T); ti = TI[T] = TI.get(T) or info(T, ft)
-            rows = _diff_funcs(con, T, now_of(T))
+            rows = _diff_funcs(con, T, now_of(T)) if code_stage else {}
             own = _own_rows(con, T)
-            lst = [c for c in chg if c['name'] in rows] + (current_changes(S, T, only, any_state, helpers, ok=oks, bad=rows) if frm in ('current', 'both') else [])
-            for c in lst:
+            lst = [(c, rows, False) for c in chg if c['name'] in rows] + [(c, rows, False) for c in (current_changes(S, T, only, any_state, helpers, ok=oks, bad=rows) if (frm in ('current', 'both') and code_stage) else [])]
+            if lines:                                            # the line-table stage: code matches in both, the line table differs here and agrees there
+                lbad, _, nt_ = line_of(T); sbad, lok, ns_ = line_of(S)
+                part = {b: f for b, f in sbad.items() if b in lbad and ns_[b] < nt_[b]}          # not clean there either, but fewer rows differ: its text is tried as well
+                if T not in ltgt: ltgt[T] = dict(differ=len(lbad), sourced=set())
+                if lbad and (lok or part):
+                    for c in current_changes(S, T, only, False, helpers, ok=dict(lok, **part), bad=lbad, layout=True):
+                        if c['name'] in part: c['label'] = 'text whose line table differs in fewer rows now (%d here, %d there)%s' % (nt_[c['name']], ns_[c['name']], ' (helper)' if c.get('hname') else ''); c['src_rows'] = ns_[c['name']]
+                        lst.append((c, lbad, True))
+            for c, rows, lay in lst:
                 fnT = rows.get(c['name'])
                 if not fnT: continue
                 en = c.get('hname') or core.src_name(T, fnT)
@@ -657,12 +796,14 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
                 if not pos: continue
                 fname, all_lines, a, b = pos; L = all_lines[a:b + 1]
                 chk = (lambda N, L=L, c=c, ti=ti, si=si: precheck(L, N, c['after'], ti, si)) if check else None
-                cands, H = candidates(L, c['before'], c['after'], maxc, linenos(all_lines, T, fname)[a:b + 1], c.get('after_no'), chk)
+                cands, H = candidates(L, c['before'], c['after'], maxc, linenos(all_lines, T, fname)[a:b + 1], c.get('after_no'), chk, lay)
                 if cands:
-                    form0 = FORMS[max(FORMS.index(x['form']) for x in cands)]          # the form closest to the source that this change has
+                    form0 = H.order[max(H.order.index(x['form']) for x in cands)]      # the form closest to the source that this change has
                     dead = {x['ks'][0] for x in cands if len(x['ks']) == 1 and (x['na'] or '').split(':')[0] in ('missing-identifier', 'missing-member')}       # hunks no combination makes applicable
                     arity = {x['ks'][0]: x['na'].split(':', 1)[1] for x in cands if len(x['ks']) == 1 and (x['na'] or '').startswith('arg-count:')}
-                    plan.setdefault((T, fnT), []).append(dict(c=c, en=en, fname=fname, a=a, b=b, L=L, cands=cands, H=H, chk=chk, form0=form0, dead=dead, arity=arity)); npair += 1; nhelp += bool(c.get('hname'))
+                    plan.setdefault((T, fnT), []).append(dict(c=c, en=en, fname=fname, a=a, b=b, L=L, cands=cands, H=H, chk=chk, form0=form0, dead=dead, arity=arity))
+                    if lay: LINE.add((T, fnT)); lpair += 1; lhelp += bool(c.get('hname')); ltgt[T]['sourced'].add(fnT)
+                    else: npair += 1; nhelp += bool(c.get('hname'))
     if limit: plan = dict(list(plan.items())[:limit])
     for items in plan.values():                       # a call with the argument count of the source variant: applicable only together with a change of the called function itself (a helper edited for the same destination function)
         ens = {it['en'] for it in items}
@@ -684,6 +825,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         return '+'.join(('%s.%s' % (it['H'].label(ks), form)) if (it['en'] == own and len(parts) == 1) else '%s/%s.%s' % (it['en'], it['H'].label(ks), form) for it, ks, form in parts)
 
     seen = set(); E = []; stats = collections.Counter(); nar = collections.Counter(); err = collections.Counter(); whyno = {}; tally = {}; errs = []; lost = collections.Counter()
+    lstats = collections.Counter(); lnar = collections.Counter(); lerr = collections.Counter(); lerrs = []          # the same counts of the line-table stage
     def submit(T, fnT, parts, kind, pv=None):
         """Queue one candidate (parts = [(item, hunk numbers, form)]) -> its record dict, or None when it is the same text as an earlier one."""
         base, ft, cu = ctxs[(T, fnT)]; state = {}; why = None
@@ -701,7 +843,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         h = search.jhash(T, cu, mods, fnT)
         if (T, fnT, h) in seen: return None
         seen.add((T, fnT, h)); c0 = parts[0][0]['c']
-        e = dict(T=T, fnT=fnT, parts=parts, lab=name_of(T, fnT, parts), kind=kind, F=F, mods=mods, h=h, na=why, c=c0,
+        e = dict(T=T, fnT=fnT, parts=parts, lab=name_of(T, fnT, parts), kind=kind, F=F, mods=mods, h=h, na=why, c=c0, line=(T, fnT) in LINE,
                  pv=pv or ' ; '.join(it['H'].preview(ks) for it, ks, form in parts)[:300], via='+'.join(dict.fromkeys(it['c']['via'] for it, ks, form in parts)))
         E.append(e); return e
     LB = {}                                           # (T, cu) -> semantic state of the baseline (lint.state), taken when the first candidate of that CU improves
@@ -709,7 +851,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         """Semantic check of the candidates judged better / mixed: compiled once more with the lint facts taken (a cache key of its own)
         and compared with the baseline. A candidate after which a function that does not match gains lint A/B items or loses a constant
         argument it shared with the original becomes risky; e['sem'] = [[function, [[category, side, item], ...]], ...]."""
-        es = [e for e in es if e.get('cls') in ('better', 'mixed')]
+        es = [e for e in es if e.get('cls') in ('better', 'mixed') and not e['line']]      # (a line-table candidate leaves the code as it is: nothing to compare)
         if not es or not semantic: return
         cuof = lambda e: ctxs[(e['T'], e['fnT'])][2]
         need = sorted({(e['T'], cuof(e)) for e in es} - set(LB))
@@ -723,25 +865,31 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     def score(batch):
         """Compile and judge the queued candidates of a batch (the ones that are not applicable are only counted)."""
         todo = [e for e in batch if e and not e['na']]
-        res = search.pool([(e['T'], ctxs[(e['T'], e['fnT'])][2], e['mods'], (e['fnT'],), '', ctxs[(e['T'], e['fnT'])][0]) for e in todo], J)
+        res = search.pool([(e['T'], ctxs[(e['T'], e['fnT'])][2], e['mods'], (e['fnT'],), '', ctxs[(e['T'], e['fnT'])][0]) + (('code',) if e['line'] else ()) for e in todo], J)
         for e, (h, r) in zip(todo, res): e['r'] = r
         judged = []
         for e in batch:
             if not e: continue
-            T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]
+            T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = (BL if e['line'] else B)[(T, cu)]; st_, nar_ = (lstats, lnar) if e['line'] else (stats, nar)
             if e['na']:
-                e['cls'] = 'na'; stats['na'] += 1; nar[e['na']] += 1; whyno.setdefault((T, fnT), collections.Counter())[e['na']] += 1; tally.setdefault((T, fnT), collections.Counter())['na'] += 1
+                e['cls'] = 'na'; st_['na'] += 1; nar_[e['na']] += 1; whyno.setdefault((T, fnT), collections.Counter())[e['na']] += 1; tally.setdefault((T, fnT), collections.Counter())['na'] += 1
                 continue                                     # never compiled: not an attempt (the attempts table counts tries)
             if 'error' in b: e['cls'] = None; lost[(T, cu)] += 1; continue          # the CU does not compile as it is: nothing to judge against (reported once per CU below)
-            r = e['r']; cls, dr, nm, tc_ = search.judge(T, ft, e['F'], b, r, fnT)
+            r = e['r']
+            if e['line']:                                    # judged by the code state and the rows of the line tables (search.line_judge)
+                cls, li = search.line_judge(b, r, fnT)
+                e.update(cls=cls, dr=search.key(r, fnT)[1] if li else None, nm=[], tc=[], li=li, key=search.line_key(r, li) if li else None); judged.append(e); continue
+            cls, dr, nm, tc_ = search.judge(T, ft, e['F'], b, r, fnT)
             e.update(cls=cls, dr=dr, nm=nm, tc=tc_, key=search.key(r, fnT)[0] if 'error' not in r else None); judged.append(e)
         moved(judged)
         for e in judged:
-            T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; r = e['r']; cls = e['cls']; pat = 'crossport:%s:%s:%s' % (e['c']['src'], e['via'], e['lab'])
-            stats[cls] += 1; tally.setdefault((T, fnT), collections.Counter())[cls] += 1
+            T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = (BL if e['line'] else B)[(T, cu)]; r = e['r']; cls = e['cls']
+            pat = 'crossport%s:%s:%s:%s' % ('-line' if e['line'] else '', e['c']['src'], e['via'], e['lab'])
+            (lstats if e['line'] else stats)[cls] += 1; tally.setdefault((T, fnT), collections.Counter())[cls] += 1
             if cls == 'error':
-                errs.append(err_record(r['error'], target=T, func=fnT, name=core.src_name(T, fnT), src=e['c']['src'], via=e['via'], hunk=e['lab'], preview=e['pv'][:160]))
-                k = errs[-1]['reason']; err[k] += 1; whyno.setdefault((T, fnT), collections.Counter())[k] += 1
+                er_ = lerrs if e['line'] else errs
+                er_.append(err_record(r['error'], target=T, func=fnT, name=core.src_name(T, fnT), src=e['c']['src'], via=e['via'], hunk=e['lab'], preview=e['pv'][:160], kind='line' if e['line'] else 'code'))
+                k = er_[-1]['reason']; (lerr if e['line'] else err)[k] += 1; whyno.setdefault((T, fnT), collections.Counter())[k] += 1
             key = table_of(T)[fnT][0]                        # recorded under the symbol of the functions table (what `fn` and the other commands look up)
             if save and not con.execute('select 1 from attempts where target=? and func=? and pattern=? and src_hash=?', (T, key, pat, e['h'])).fetchone():
                 search.record(T, key, pat, e['h'], b, r, cls, e['dr'], e['nm'], e['tc'], json.dumps(dict(worse=e['sem']), ensure_ascii=False) if e.get('sem') else None)
@@ -751,25 +899,44 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     for (T, fnT), items in plan.items():
         for it in items:
             for c in it['cands']: first.append(submit(T, fnT, [(it, c['ks'], c['form'])], 'hunk', c['pv']))
-    njob = sum(1 for e in first if e and not e['na'])
-    out('crossport: %d sources, %d backup changes, %d portable (destination function, change) pairs (%d of helpers), %d candidates: %d scored (%d parallel jobs), %d not applicable' % (
-        len(sources), nchg, npair, nhelp, sum(1 for e in first if e), njob, J, sum(1 for e in first if e and e['na'])))
-    # baseline: per (target, CU) all wanted functions of that CU
-    bkeys = sorted({(T, v[2]) for (T, f), v in ctxs.items()}); B = {}
-    bj = [(T, cu, {}, tuple(sorted(f for (T2, f), v in ctxs.items() if T2 == T and v[2] == cu)), '', core.base_dir(T)) for T, cu in bkeys]
-    for (T, cu), (h, r) in zip(bkeys, search.pool(bj, J)): B[(T, cu)] = r
-    for (T, cu), r in B.items():
+    cfirst = [e for e in first if e and not e['line']]; lfirst = [e for e in first if e and e['line']]
+    njob = sum(1 for e in cfirst if not e['na'])
+    if code_stage: out('crossport: %d sources, %d backup changes, %d portable (destination function, change) pairs (%d of helpers), %d candidates: %d scored (%d parallel jobs), %d not applicable' % (
+        len(sources), nchg, npair, nhelp, len(cfirst), njob, J, sum(1 for e in cfirst if e['na'])))
+    for t, v in ltgt.items(): v['sourced'] = len(v['sourced'])
+    if lines and (LINE or not code_stage):
+        out('line tables: %d function(s) whose code matches and whose line table differs (%s), %d with a source whose line table agrees or differs less - %d (function, source) pairs (%d of helpers), %d candidates: %d scored, %d not applicable' % (
+            sum(v['differ'] for v in ltgt.values()), ', '.join('%s %d' % (t, v['differ']) for t, v in sorted(ltgt.items()) if v['differ']) or 'none', len(LINE), lpair, lhelp,
+            len(lfirst), sum(1 for e in lfirst if not e['na']), sum(1 for e in lfirst if e['na'])))
+    # baseline: per (target, CU) all wanted functions of that CU (the two stages apart: a line-table candidate is judged against a baseline that carries the code state)
+    B = {}; BL = {}
+    for line, dst in ((False, B), (True, BL)):
+        bkeys = sorted({(T, v[2]) for (T, f), v in ctxs.items() if ((T, f) in LINE) == line})
+        bj = [(T, cu, {}, tuple(sorted(f for (T2, f), v in ctxs.items() if T2 == T and v[2] == cu and ((T2, f) in LINE) == line)), '', core.base_dir(T)) + (('code',) if line else ()) for T, cu in bkeys]
+        for (T, cu), (h, r) in zip(bkeys, search.pool(bj, J)): dst[(T, cu)] = r
+    for (T, cu), r in sorted({**BL, **B}.items()):
         if 'error' in r: out('  ! %s %s: the current sources of this CU do not compile (%s - %s): its candidates are not scored' % (T, cu, err_reason(r['error']), err_where(r['error'])))
     score(first)
+    # line-table stage: the hunks that are harmless alone (the code stays, rows get fewer - or nothing moves), all of them together
+    batch = []
+    for k in sorted(LINE & set(plan)):
+        for it in plan[k]:
+            cl = {}
+            for e in E:
+                if (e['T'], e['fnT']) == k and len(e['parts']) == 1 and e['parts'][0][0] is it and len(e['parts'][0][1]) == 1 and e.get('cls'): cl.setdefault(e['parts'][0][1][0], set()).add(e['cls'])
+            sets = [sorted(h for h, c in cl.items() if 'better' in c), sorted(h for h, c in cl.items() if c & {'better', 'mixed'}), sorted(h for h, c in cl.items() if c & {'better', 'mixed', 'same'})]
+            for i, ks in enumerate(sets):
+                if len(ks) > 1 and ks not in sets[:i] and any(c & {'better', 'mixed'} for h, c in cl.items() if h in ks): batch.append(submit(k[0], k[1], [(it, tuple(ks), it['form0'])], 'union'))
+    n_union = sum(1 for e in batch if e); score(batch)
     # combination: the best candidates of the function and of its helpers together, then one more hunk at a time while it gets better
     good = lambda e: e and e.get('cls') in ('better', 'mixed', 'risky')
     def best_of(es):
         es = [e for e in es if good(e) and not e.get('sem')]         # (what moves away from the original is reported, not built upon)
         return max(es, key=lambda e: (e['key'], -sum(len(ks) for it, ks, form in e['parts']))) if es else None
     def done(e):
-        k, v = verdict_in(e['r'], e['fnT'], B[(e['T'], ctxs[(e['T'], e['fnT'])][2])])
+        k, v = verdict_in(e['r'], e['fnT'], (BL if e['line'] else B)[(e['T'], ctxs[(e['T'], e['fnT'])][2])])
         return bool(k is not None and core.is_ok(v) and k not in e['r'].get('linebad', ()))
-    ncomb = 0
+    ncomb = n_union
     if depth:
         batch = []
         for k, items in plan.items():
@@ -812,20 +979,23 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
                 if e: batch.append(e); es.append(e)
             ncomb += len(batch); score(batch)
             active = {k for k, es in grow.items() if best_of(es) and best_of(es)['key'] > start[k]['key']}
-    if ncomb: out('combination: %d more candidates (bundles of the function with its helpers, hunks added while the result improves)' % ncomb)
+    if ncomb: out('combination: %d more candidates (bundles of the function with its helpers, hunks added while the result improves%s)' % (ncomb, ', line-table hunks that are harmless alone together' if n_union else ''))
 
     found = []
     for e in E:
         if not good(e): continue
-        T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = B[(T, cu)]; r = e['r']; c = e['c']; st = verdict_in(r, fnT, b)[1]
+        T, fnT = e['T'], e['fnT']; base, ft, cu = ctxs[(T, fnT)]; b = (BL if e['line'] else B)[(T, cu)]; r = e['r']; c = e['c']; st = verdict_in(r, fnT, b)[1]
         rd = search.rows_delta(b, r)                             # line rows against the baseline, also of functions that do not match (`line` counts matching functions only)
         found.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), cu=cu, src=c['src'], via=e['via'], when=c['when'], label=c['label'], hunk=e['lab'], preview=e['pv'],
                           judge=e['cls'], ok=core.is_ok(st), cu_before=b['match'], cu_after=r['match'], diff_before=search.key(b, fnT)[1], diff_after=e['dr'],
                           num_d=r['numgap'] - b['numgap'], line_d=r['line'] - b['line'], newmatch=[core.src_name(T, k) for k in e['nm']], helpers=sorted({it['en'] for it, ks, form in e['parts'] if it['c'].get('hname')}),
                           rows=dict(lost=rd['lost'], back=rd['back'], new=rd['new'], gone=rd['gone'], known='rows' in r and 'rows' in b and core.feat(T, 'lines'),
                                     funcs={core.base_name(f): d for f, d in rd['funcs'].items()}), rows_lost=search.rows_text(rd),
-                          semantic=e.get('sem') or [], _mods=e['mods'], _key=e['key'], hash=e['h']))
-    found.sort(key=lambda x: (x['judge'] != 'better', bool(x['semantic']), not x['ok'], x['target'], x['name'], tuple(-v for v in x['_key'])))
+                          semantic=e.get('sem') or [], _mods=e['mods'], _key=e['key'], hash=e['h'], kind='line' if e['line'] else 'code'))
+        if e['line']:                                            # the line table of the function agrees = ok; the rows that differ, before and after
+            li = e['li']; found[-1].update(ok=li['after'] == 0, lines=dict(before=li['before'], after=li['after'], cu_before=li['cu_before'], cu_after=li['cu_after'], lost=li['lost'], code='same', src_rows=c.get('src_rows', 0),
+                                                                          fixed=[core.base_name(f) for f in li['fixed']], worse=[core.base_name(f) for f in li['worse']]))
+    found.sort(key=lambda x: (x['kind'] == 'line', x['judge'] != 'better', bool(x['semantic']), not x['ok'], x['target'], x['name'], tuple(-v for v in x['_key'])))
     # for the same (target, function) the best one gets the command, the others are counted as 'more'
     best = {}
     for x in found:
@@ -836,14 +1006,39 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     for (T, fnT), x in best.items():
         d = '%s/crossport/%s/%s_%s' % (core.C.stage_dir, T, re.sub(r'\W+', '_', x['name'])[:50], x['hash'][:8]); os.makedirs(d, exist_ok=True)       # the name carries the hash of the content: a second run writes the same files
         for f, s in x['_mods'].items(): open(d + '/' + f, 'w').write(s)
-        x['patch'] = d; x['cmd'] = 'recoder apply-patch %s %s %s --note crossport:%s' % (T, d, x['name'], x['src'])
+        x['dir'] = d; x['diff'] = d + '/crossport.patch'; x['files'] = sorted(x['_mods']); open(x['diff'], 'w').write(udiff(x['_mods'], ctxs[(T, fnT)][1]))
+        # the directory holds each changed file whole, as the sources are now plus this one candidate: applied after another candidate of the same file it would
+        # take that one back. A line-table candidate is therefore handed over as the diff (several per file are the rule there); --apply uses the diff for both kinds
+        x['patch'] = x['diff'] if x['kind'] == 'line' else d
+        x['cmd'] = 'recoder apply-patch %s %s %s --note crossport%s:%s' % (T, x['patch'], x['name'], '-line' if x['kind'] == 'line' else '', x['src'])
         res.append(x)
     for x in found: x.pop('_mods', None); x.pop('_key', None)
-    out('result: %s' % (' '.join('%s=%d' % kv for kv in sorted(stats.items())) or 'no candidates'))
+    if code_stage: out('result: %s' % (' '.join('%s=%d' % kv for kv in sorted(stats.items())) or 'no candidates'))
     if nar: out('  not applicable %d (not compiled): %s' % (sum(nar.values()), _reasons(nar)))
     for l in error_lines(errs): out(l)                         # by reason, with one example each: where the compiler stopped and which candidate it was
+    def line_block():
+        """The head lines of the line-table stage (once, in front of its first entry)."""
+        out('line tables: %s' % (' '.join('%s=%d' % kv for kv in sorted(lstats.items())) or 'no candidates'))
+        if lstats.get('code'): out('  code = the candidate changes the code of a function (not a line-table candidate: a line of the source variant that this variant compiles differently)')
+        if lnar: out('  not applicable %d (not compiled): %s' % (sum(lnar.values()), _reasons(lnar)))
+        for l in error_lines(lerrs): out(l)
+    lhead = not (lines and (LINE or not code_stage))
+    shared = collections.Counter((x['target'], f) for x in res if x['kind'] == 'code' for f in x['files'])
+    for (T, f), n in sorted(shared.items()):
+        if n > 1: out('  ! %s %s: %d candidates edit this file - each directory below holds the whole file with one of them (applied one after the other the later takes the earlier back): apply one and run crossport again, or give apply-patch the diff next to it (crossport.patch; --apply does)' % (T, f, n))
     for x in res:
         rw = x['rows']
+        if x['kind'] == 'line':
+            if not lhead: line_block(); lhead = True
+            ln = x['lines']
+            out('  %-16s %-30s ← %-16s [%s %s] %s  rows %d→%d (CU %d→%d) line %+d code same %s%s' % (
+                x['target'], x['name'][:30], x['src'], x['via'], x['hunk'], 'line-match' if x['ok'] else 'line-better', ln['before'], ln['after'], ln['cu_before'], ln['cu_after'], x['line_d'],
+                x['judge'], ' (+%d more candidates)' % x['others'] if x['others'] else ''))
+            out('      change: %s' % x['preview'][:200]); out('      from: %s %s' % (x['when'], x['label']))
+            if len(ln['fixed']) > (1 if x['ok'] else 0): out('      line tables that agree now: %s' % ', '.join(ln['fixed'][:8]))
+            if ln['worse']: out('      ! more rows differ in: %s' % ', '.join(ln['worse'][:8]))
+            if rw['lost']: out('      ! line rows of the original lost: %s  (%d lost, %d regained)' % (x['rows_lost'], rw['lost'], rw['back']))
+            out('      %s' % x['cmd']); continue
         out('  %-16s %-30s ← %-16s [%s %s] %s  CU %d→%d diff %d→%d num %+d line %+d %s%s%s' % (
             x['target'], x['name'][:30], x['src'], x['via'], x['hunk'], 'match' if x['ok'] else 'better', x['cu_before'], x['cu_after'], x['diff_before'], x['diff_after'],
             x['num_d'], x['line_d'], ('rows -%d/+%d ' % (rw['lost'], rw['new'])) if rw['known'] else '', x['judge'], ' (+%d more candidates)' % x['others'] if x['others'] else ''))
@@ -853,14 +1048,18 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         for fn, ks in x['semantic'][:4]: out('      moves away from the original: %s - %s' % (core.base_name(fn), audit.fmt_keys([tuple(k) for k in ks])))
         out('      %s' % x['cmd'])
     unported = []
-    for (T, fnT), items in plan.items():
+    for (T, fnT), items in sorted(plan.items(), key=lambda kv: kv[0] in LINE):          # (the line-table stage last, under its head lines)
         if (T, fnT) in best: continue
         w = whyno.get((T, fnT), collections.Counter()); src = sorted({it['c']['src'] for it in items})
-        tl = tally.get((T, fnT), {})
-        unported.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), src=src, tried=dict(tl), reasons=dict(w)))
-        out('  %-16s %-30s ← %-16s no improvement (%s)%s' % (T, core.src_name(T, fnT)[:30], ','.join(src), ' '.join('%s=%d' % kv for kv in sorted(tl.items())) or 'nothing tried',
-                                                             ('; ' + _reasons(w)) if w else ''))
-    if not res and not unported: out('  no match or improvement')
-    nobase = [dict(target=T, cu=cu, reason=err_reason(r['error']), at=err_where(r['error']), message=r['error'], candidates=lost.get((T, cu), 0)) for (T, cu), r in sorted(B.items()) if 'error' in r]
-    return dict(found=res, tried=sum(1 for e in E if 'r' in e), pairs=npair, changes=nchg, stats=dict(stats), sources=sources,
-                na=sum(nar.values()), reasons=dict(na=dict(nar), error=dict(err)), errors=errs, nobase=nobase, unported=unported)
+        tl = tally.get((T, fnT), {}); line = (T, fnT) in LINE
+        unported.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), src=src, tried=dict(tl), reasons=dict(w), kind='line' if line else 'code'))
+        if line and not lhead: line_block(); lhead = True
+        out('  %-16s %-30s ← %-16s no %simprovement (%s)%s' % (T, core.src_name(T, fnT)[:30], ','.join(src), 'line-table ' if line else '', ' '.join('%s=%d' % kv for kv in sorted(tl.items())) or 'nothing tried',
+                                                               ('; ' + _reasons(w)) if w else ''))
+    if not lhead: line_block()
+    if not res and not unported and code_stage: out('  no match or improvement')
+    nobase = [dict(target=T, cu=cu, reason=err_reason(r['error']), at=err_where(r['error']), message=r['error'], candidates=lost.get((T, cu), 0)) for (T, cu), r in sorted({**BL, **B}.items()) if 'error' in r]
+    return dict(found=res, tried=sum(1 for e in E if 'r' in e and not e['line']), pairs=npair, changes=nchg, stats=dict(stats), sources=sources,
+                na=sum(nar.values()), reasons=dict(na=dict(nar), error=dict(err)), errors=errs + lerrs, nobase=nobase, unported=unported,
+                lines=dict(on=lines, targets=ltgt, pairs=lpair, helpers=lhelp, candidates=sum(1 for e in E if e['line']), tried=sum(1 for e in E if 'r' in e and e['line']), stats=dict(lstats),
+                           na=sum(lnar.values()), reasons=dict(na=dict(lnar), error=dict(lerr))))

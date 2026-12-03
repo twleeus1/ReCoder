@@ -116,13 +116,13 @@ step-by-step walk-through to a byte-identical rebuild - is in [`examples/demo`](
 | `env detect`, `env dockerfile`, `env verify` | work out the build environment of an original; draft a toolchain Dockerfile; check a configured toolchain against the original |
 | `status` | build every unit in a scratch copy, compare SHA-256 with the original, grade every function, warn on regressions |
 | `cmp` | the function comparer (`fcmp`): original ELF vs rebuilt `.o`, relocation-aware (compares what a relocated word *points to*); `cmp <unit> [function...]` compares the objects of the unit's build copy |
-| `lint` | semantic comparison of functions whose bytes differ: strings, call targets, constants, globals, log line numbers — finds *behavioural* differences |
+| `lint` | semantic comparison of functions whose bytes differ: strings, call targets, constants, globals, log line numbers, and where call arguments and returned values come from — finds *behavioural* differences |
 | `scan`, `todo`, `fn` | per-function state database for a target |
 | `run`, `show`, `apply`, `rescore` | generate source variants from the pattern library, compile one translation unit per variant in parallel, rank, and apply through the gate |
 | `apply-patch` | apply a manual edit through the same gate; `--strict` adds the rules for unattended use (no `--force`, illusory gains and added calls rejected) |
 | `pat` | the pattern knowledge: `list`, `show`, `add`, and `search <word...>` (works without a project) |
 | `probe` | branch-probability diagnosis (`__builtin_expect` sweeps in a scratch copy) and natural source forms that reproduce the found layout |
-| `crossport` | port a change that produced a match in one target to the same function in sibling targets - together with the inlined helpers it calls, with line pins moved to the sibling's numbering; candidates the sibling cannot compile are reported as not applicable, with the reason (the ones only the compiler rejects with its message, the place and the candidate), and candidates that drop something the sibling's original does (a call, a string, a constant argument) as risky; a candidate that loses line rows the sibling's original has (two statements joined on one line) is named with those rows and is not `better` |
+| `crossport` | port a change that produced a match in one target to the same function in sibling targets - together with the inlined helpers it calls, with line pins moved to the sibling's numbering; candidates the sibling cannot compile are reported as not applicable, with the reason (the ones only the compiler rejects with its message, the place and the candidate), and candidates that drop something the sibling's original does (a call, a string, a constant argument) as risky; a candidate that loses line rows the sibling's original has (two statements joined on one line) is named with those rows and is not `better`; a second stage takes the functions whose code matches and whose line table differs and tries the line layout of a sibling whose line table agrees (judged by the code staying byte-identical and the differing line-table rows getting fewer) |
 | `audit`, `prov` | re-check applied changes; label each function `confirmed / bytes-only / unverified` |
 | `export`, `import` | snapshot of the state database |
 | `scrub-list`, `scrub-check` | build a forbidden-word list from binaries and check a tree for leaks before publishing |
@@ -278,6 +278,8 @@ read-only call is stopped (`submit_patch` is never interrupted).
   invisible to it. Its path facts (which call always follows which, which comparison decides a call -
   32-bit and double-word compares, and whether both sides decide it the same way round)
   see calls and block fills only, and react to the way the compiler merges or splits branches.
+  Its value sources (where an argument or a returned value comes from) name the kind of a source -
+  two computed values are not told apart, and a call whose argument count is not known is skipped.
 - `probe` uses one probability per compile: in a two-branch combination each branch is true N % or
   100 - N % of the time (direction chosen per branch, N over the whole sweep), so two branches at
   different distances from 50 % cannot be expressed, and the combinations are tried in a ranked

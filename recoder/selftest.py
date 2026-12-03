@@ -81,6 +81,7 @@ def check_gate_and_prov(out):
     if search.lint_gate(dict(lint={'f': S('diff', K)}), dict(lint={'f': S('match')}))[0] != []: bad.append('search.lint_gate: rejects a function that became a match')
     if search.lint_gate({}, {})[0] is not None: bad.append('search.lint_gate: not None without a state')
     for g, n, want in (('match', None, 'confirmed'), ('align', [], 'confirmed'), ('match', [('placeholder', 'x')], 'bytes-only'), ('diff', None, 'unverified'),
+                       ('match', [('mention', 'x')], 'confirmed'), ('match', [('mention', 'x'), ('doc', 'y')], 'bytes-only'), ('align', [('grade', 'x')], 'confirmed'),
                        ('missing', None, 'unverified'), ('renum', None, 'unverified'), ('foreign', None, None), ('extra', None, None)):
         if prov.classify(g, n) != want: bad.append('prov.classify(%s, %s) != %s' % (g, n, want))
     for sym, want in (('_ZN3Foo3barEPKc', ['Foo', 'bar']), ('_ZL4procPv', ['proc']), ('_Z3cmdjPPcPv.part.12', ['cmd']), ('plain_name', ['plain_name']), ('_ZN3FooC1Ev', ['Foo', 'Foo'])):

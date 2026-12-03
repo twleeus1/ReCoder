@@ -54,13 +54,16 @@ def jhash(t, cu, mods, extra=''):
 
 # ---------------------------------------------------------------- evaluation (worker process)
 def evaluate(job):
-    """job = (t, cu, mods, fns, extra, base[, 'lint']) -> result dict (cached). With the seventh item 'lint' the result also carries the
-    semantic state of the compiled CU (res['lint'] = lint.state: lint items per function that does not match) - cached under a key of its own."""
-    t, cu, mods, fns, extra, base = job[:6]; sem = len(job) > 6 and job[6] == 'lint'
+    """job = (t, cu, mods, fns, extra, base[, 'lint' | 'code']) -> result dict (cached). With the seventh item 'lint' the result also carries
+    the semantic state of the compiled CU (res['lint'] = lint.state: lint items per function that does not match); with 'code' the state of
+    the code itself (res['code'] = core.code_state: digests of what the object loads, per function) and res['linedist'] (rows of the line
+    table that differ, per function whose code matches) - what line_judge reads. Each is cached under a key of its own."""
+    t, cu, mods, fns, extra, base = job[:6]; sem = len(job) > 6 and job[6] == 'lint'; cod = len(job) > 6 and job[6] == 'code'
     from . import fcmp
     h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d' % fcmp.VERSION)   # a new comparer version invalidates the cache
     if sem:
         from . import lint; h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|lint%d' % (fcmp.VERSION, lint.VERSION))
+    if cod: h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|code%d' % (fcmp.VERSION, core.CODE_VERSION))
     c = core.db().execute('select result from cache where hash=?', (h,)).fetchone()
     if c:
         r = json.loads(c[0])
@@ -90,6 +93,7 @@ def evaluate(job):
             if sem:
                 try: r['lint'] = lint.state(core.orig(t), o)
                 except Exception as ex: r['lint_error'] = repr(ex)[:200]
+            if cod: r['code'] = core.code_state(o); r['linedist'] = s['linedist']
     if not os.environ.get('RECODER_KEEP'): shutil.rmtree(w, ignore_errors=True)
     con = core.db()                      # the connection of this worker process (core.db opens one per process)
     for _ in range(5):
@@ -295,6 +299,36 @@ def classify(b, r, fn, touched=None):
     if dr == db_ and (r['numgap'] < b['numgap'] or r['line'] < b['line']) and r['numgap'] <= b['numgap'] and r['line'] <= b['line'] and not lost:
         return 'better', dr
     return 'same' if dr == db_ else 'worse', dr
+
+def line_judge(b, r, fn):
+    """Judge a candidate that is to change the line table only: b / r = the results of the baseline and of the candidate compiled with
+    the code state (evaluate with 'code'), fn = the wanted function (its code matches, its line table differs)
+    -> (class, dict(changed, before, after, cu_before, cu_after, fixed, worse, lost)):
+      error    it does not compile
+      code     the code is not the same any more - changed = the functions of the CU whose bytes or relocations differ ('(data)' when only
+               something outside the functions does). Not a line-table candidate, whatever it does to the rows
+      better   fewer rows of the line tables differ from the original over the functions of the CU whose code matches (cu_before ->
+               cu_after), no function has more differing rows than before (worse) and no line row of the original is lost in any
+               function (lost: rows_delta - what the apply path warns about)
+      mixed    the rows of the wanted function (before -> after) or of the CU get fewer, but a function gets worse or a row is lost
+      same     the same counts            worse  more rows differ
+    fixed = the functions whose line table agrees with the original now."""
+    if 'error' in r: return 'error', None
+    cb = b.get('code') or {}; cr = r.get('code') or {}; fb = cb.get('funcs') or {}; fr = cr.get('funcs') or {}
+    changed = sorted(k for k in set(fb) | set(fr) if fb.get(k) != fr.get(k))
+    if not changed and cb.get('all') != cr.get('all'): changed = ['(data)']
+    db_ = b.get('linedist') or {}; dr = r.get('linedist') or {}; k = verdict_in(r, fn, b)[0]
+    info = dict(changed=changed, before=db_.get(fn, 0), after=dr.get(k if k is not None else fn, 0), cu_before=sum(db_.values()), cu_after=sum(dr.values()),
+                fixed=sorted(f for f in db_ if f not in dr), worse=sorted(f for f in dr if dr[f] > db_.get(f, 0)), lost=rows_delta(b, r)['lost'])
+    if changed: return 'code', info
+    if info['cu_after'] < info['cu_before'] and not info['worse'] and not info['lost']: return 'better', info
+    if info['cu_after'] < info['cu_before'] or info['after'] < info['before']: return 'mixed', info
+    return ('same' if dr == db_ else 'worse'), info
+
+def line_key(r, info):
+    """Rank of a line-table candidate (larger is better): differing rows over the CU, of the wanted function, rows of the original lost,
+    functions that got worse, and last the line rows that differ as sets over all functions (row_dist)."""
+    return (-info['cu_after'], -info['after'], -info['lost'], -len(info['worse']), -row_dist(r))
 
 def gen_variants(ctx, pats=None):
     """Variants per pattern. When the same name (pattern@site) appears again the later ones get #1, #2 ... appended

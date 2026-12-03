@@ -52,3 +52,17 @@ substrings = ["sysgcc"]
 reason = "symbols defined by the default GNU ld linker script and names of ELF sections / ARM EABI attribute sections, present in every ARM ELF file"
 words = ["__bss_start", "__bss_start__", "__bss_end__", "_bss_end__", "__end__", "_end", "_edata", "__data_start", "__exidx_start", "__exidx_end",
          "strtab", "shstrtab", "symtab", "aeabi"]
+
+[[allow]]
+reason = "floating-point and 64-bit helpers of libgcc / the ARM run-time ABI, glibc wrappers and C++ ABI entry points (public ABI names) - lint lists them with their number of argument words"
+words = ["__strdup", "__gxx_personality_v0", "__cxa_end_cleanup", "_GLOBAL__N_1", "__xstat", "__lxstat", "__fxstat", "__xstat64", "__lxstat64", "__fxstat64"]
+patterns = ["__aeabi_\\w+", "__(add|sub|mul|div)[sd]f3", "__(eq|ne|lt|le|gt|ge)[sd]f2", "__fix(uns)?[sd]f[sd]i", "__float(un)?[sd]i[sd]f", "__extendsfdf2", "__truncdfsf2",
+            "__u?(div|mod)di3", "__muldi3"]
+
+[[allow]]
+reason = "mangled names of std::string members and operators of libstdc++ (public C++ ABI names) - examples in the tests that count argument words by name"
+words = ["_ZNKSs7compareEPKc", "_ZNSs6assignERKSs", "_ZNSs4_Rep9_S_createEjjRKSaIcE", "_ZStplIcSt11char_traitsIcESaIcEESbIT_T0_T1_ERKS6_PKS3_", "_ZSt18_Rb_tree_incrementPSt18_Rb_tree_node_base"]
+
+[[allow]]
+reason = "values of GCC's -mfpu option (e.g. -mfpu=vfpv3-d16)"
+words = ["vfpv3"]

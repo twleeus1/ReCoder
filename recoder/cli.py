@@ -482,14 +482,16 @@ def p_probe(a):
 def p_crossport(a):
     """Try a change that produced a match in one target on the same-named function of other targets (crossport.py). Applied only with --apply (the apply-patch path)."""
     import argparse; from . import crossport
+    if getattr(a, 'no_lines', False) and getattr(a, 'only_lines', False): raise SystemExit('crossport: --no-lines and --only-lines exclude each other')
     res = crossport.run(a.sources or None, to=a.to.split(',') if a.to else None, funcs=a.func.split(',') if a.func else None, frm=a.frm, all_=a.all, J=a.j, maxc=a.max, limit=a.limit, any_state=getattr(a, 'any_state', False),
-                        helpers=not getattr(a, 'no_helpers', False), check=not getattr(a, 'no_check', False), depth=getattr(a, 'depth', 3))
+                        helpers=not getattr(a, 'no_helpers', False), check=not getattr(a, 'no_check', False), depth=getattr(a, 'depth', 3),
+                        lines=not getattr(a, 'no_lines', False), code_stage=not getattr(a, 'only_lines', False))
     res['applied'] = []
     if a.apply:
         for x in res['found']:
             if x['judge'] != 'better': print('  skipped (%s): %s %s' % (x['judge'], x['target'], x['name'])); continue
             print('== applying: %s' % x['cmd'])
-            r = p_apply_patch(argparse.Namespace(target=x['target'], patch=x['patch'], func=x['name'], note='crossport:%s' % x['src'], dry_run=False, force=False))
+            r = p_apply_patch(argparse.Namespace(target=x['target'], patch=x.get('diff') or x['patch'], func=x['name'], note='crossport%s:%s' % ('-line' if x.get('kind') == 'line' else '', x['src']), dry_run=False, force=False))
             res['applied'].append(dict(target=x['target'], func=x['func'], result=r))
     return res
 
@@ -637,6 +639,8 @@ def build_parser():
     x.add_argument('--no-helpers', action='store_true', help='do not carry the changes of helpers (called functions without a row of their own, merged into the function by the compiler)')
     x.add_argument('--no-check', action='store_true', help='compile every candidate (default: a candidate that uses names the destination does not have is counted as na, not compiled)')
     x.add_argument('--depth', type=int, default=3, help='combination steps: join the best candidates of the function and its helpers, then add one hunk per step while it improves (0 = single candidates only)')
+    x.add_argument('--no-lines', action='store_true', help='skip the line-table stage (functions whose code matches and whose line table differs, tried with the text of a variant whose line table agrees)')
+    x.add_argument('--only-lines', action='store_true', help='run the line-table stage alone')
     x = sp.add_parser('export', help='export a snapshot of per-target state, attempt history and patterns'); x.add_argument('targets', nargs='*'); x.add_argument('-o', help='file (.json or .json.gz)'); x.add_argument('--no-attempts', action='store_true')
     x = sp.add_parser('import', help='import a snapshot (merge)'); x.add_argument('file'); x.add_argument('targets', nargs='*'); x.add_argument('--replace', action='store_true', help='delete the existing rows of those targets first'); x.add_argument('--dry-run', action='store_true')
     x = sp.add_parser('contracts', help='generate the command list and I/O contract document (docs/commands.md)'); x.add_argument('--write', action='store_true', help='update the document'); x.add_argument('--check', action='store_true', help='is the document up to date')

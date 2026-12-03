@@ -171,9 +171,17 @@ def row_diff(A, B, named=True):
     few = len(miss) <= ROWS_KEEP and len(extra) <= ROWS_KEEP
     return [len(miss), len(extra), miss if few else None, extra if few else None]
 
-def _linestate(t, o, ok, pairs=None, named=()):
+def line_dist(A, B):
+    """Number of line-table rows in which two row lists of one function (linetable.fmt: offset:line...) differ: rows of one list that the
+    other does not have at that place, a replaced stretch counted by its longer side. 0 = the same table."""
+    if A == B: return 0
+    import difflib
+    return sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes() if tag != 'equal')
+
+def _linestate(t, o, ok, pairs=None, named=(), dist=None):
     """Line table of a rebuilt .o against the original -> (bad, rows).
     bad  = the functions of ok (code matches) whose rows differ - compared row by row with the offsets (linetable.fmt).
+           dist (a dict, when given) receives for each of them the number of rows that differ (line_dist).
     rows = {function: row_diff} of every paired function whose row set (_rowset: the lines that have code) differs from the original's,
            whether its code matches or not: the offsets of a function that differs cannot be compared, the lines it has rows for can -
            a change that leaves a line of the original without code (two statements joined on one line) shows there.
@@ -190,7 +198,9 @@ def _linestate(t, o, ok, pairs=None, named=()):
         A = _lt.fmt(Ro, Ko, *Fo[f], main=main); B = _lt.fmt(Rx, Kx, *Fx[f], main=main)
         if thumb:   # Thumb odd addresses: drop the row where the end of a function (first row of the next one) shows up as s-1
             A = [x for x in A if not x.startswith('%d:' % (Fo[f][1] - 1))]; B = [x for x in B if not x.startswith('%d:' % (Fx[f][1] - 1))]
-        if A != B: bad.append(f)
+        if A != B:
+            bad.append(f)
+            if dist is not None: dist[f] = line_dist(A, B)
     rows = {}; want = named if named is True else {fcmp.nclone(x) for x in named}
     for f, (on, oa, osz) in (pairs if pairs is not None else {f: (f, None, None) for f in ok}).items():
         if f not in Fx: continue
@@ -217,8 +227,8 @@ def is_ok(state):
 
 def score(t, o, cu, fns=(), lines=True, rownames=None):
     """Whole CU: matches/total, per function (orig, rec, state), numgap, functions with line-table differences (linebad: matching
-    functions, row by row; rows: every function, the rows it lacks / has too many - _linestate; by name for the wanted functions fns, or
-    for rownames when given - True = all), diff of the wanted functions.
+    functions, row by row, linedist: how many rows of each differ; rows: every function, the rows it lacks / has too many - _linestate;
+    by name for the wanted functions fns, or for rownames when given - True = all), diff of the wanted functions.
     The verdict comes from fcmp (the one comparer). state: MATCH / ALIGN (alignment only - counted as match) / DIFF / RENUM (same code, only the clone number differs - not counted as match).
     'Copies of another CU' of weak symbols (foreign) and functions absent from the original are left out. match = MATCH + ALIGN, exact = MATCH only."""
     from . import fcmp
@@ -234,14 +244,38 @@ def score(t, o, cu, fns=(), lines=True, rownames=None):
                notes={k: v for k, v in grades.items() if v}, unver=r['unver'])
     if lines and feat(t, 'lines'):
         rel = fcmp.load(orig(t)).rel                     # a relocatable original: its addresses are those of the temporary link of linetable, not the comparer's
-        res['linebad'], res['rows'] = _linestate(t, o, ok, {k: (on, None if rel else oa, osz) for k, (on, oa, osz) in pairs.items()}, fns if rownames is None else rownames)
-    else: res['linebad'] = []; res['rows'] = {}
+        res['linedist'] = {}
+        res['linebad'], res['rows'] = _linestate(t, o, ok, {k: (on, None if rel else oa, osz) for k, (on, oa, osz) in pairs.items()}, fns if rownames is None else rownames, res['linedist'])
+    else: res['linebad'] = []; res['rows'] = {}; res['linedist'] = {}
     if feat(t, 'weakpass', False):          # names of weak symbols (inline / template copies) - used when the target is looked at as a whole (search.baseline)
         R = fcmp.load(o); res['weak'] = sorted({x['name'] for x in r['funcs'] if 'si' in x and R.syms[x['si']][5] == 'STB_WEAK'})
     res['fdiff'] = {}
     if fns:
         for fn, v in fcmp.difflines(orig(t), o, list(fns)).items(): res['fdiff'][fn] = v  # (orig, rec, diff lines)
     return res
+
+CODE_VERSION = 1        # form of code_state (part of the cache key of the results that carry it)
+def code_state(o):
+    """What a relocatable object loads, as digests: dict(all = one digest over every section that is loaded (SHF_ALLOC: code, literal
+    pools, data, read-only data, unwind tables - not the debug sections, not the symbol table) with its relocations, funcs = {function
+    symbol: digest of its bytes and of the relocations inside it}). Two compiles of one CU with the same state have the same code: a
+    change of the source that only moves line rows leaves it as it is. A relocation is taken with the name of its symbol (of a section
+    symbol the name of the section), so a symbol that merely moves in the symbol table does not count."""
+    from . import fcmp
+    O = fcmp.load(o); H = hashlib.sha1(); funcs = {}
+    def rname(si):
+        n, sh, v, sz, t, bd = O.syms[si]
+        return ('%s+%x' % (O.secs[sh].name, v)) if (t == 'STT_SECTION' and isinstance(sh, int)) else n
+    rel = {i: sorted((off, ty, rname(si), ad) for off, (ty, si, ad) in d.items()) for i, d in O.relocs.items()}
+    for i, s in enumerate(O.secs):
+        if not (s['sh_flags'] & 2) or not s['sh_size']: continue                 # SHF_ALLOC
+        H.update(('%s|%d|%s|' % (s.name, s['sh_size'], s['sh_type'])).encode()); H.update(O.sdata(i)); H.update(repr(rel.get(i, [])).encode())
+    for n, si in O.func_syms():
+        _, sh, v, sz, t, bd = O.syms[si]
+        if not isinstance(sh, int): continue
+        a = v & ~1; h = hashlib.sha1(O.sdata(sh)[a:a + sz]); h.update(repr([(off - a, ty, rn, ad) for off, ty, rn, ad in rel.get(sh, []) if a <= off < a + sz]).encode())
+        funcs[n] = hashlib.sha1((funcs.get(n, '') + h.hexdigest()).encode()).hexdigest()[:12]      # (a name defined twice: both bodies)
+    return dict(all=H.hexdigest()[:16], funcs=funcs)
 
 def fn_cu(t, fn):
     """Function -> CU from the functions table of the DB."""

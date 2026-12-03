@@ -126,7 +126,7 @@ def m5_submit_patch_rejections():
     assert (r['applied'], r['reason']) == (False, 'lint-rejected') and r['gates']['lint_worse'][0][0] == 'rate_limit' and same(), r
     ill = [('@4\nint slot_free', '@4\nstatic int slot_free'),
            ('@27\n', '@18\nstatic __attribute__((noinline)) void wipe(struct rec *r, int keep)\n{\n\tr->buf = 0; if (!keep) r->flags = 0; r->len = 0; r->kind = 0;\n}\n'
-                     'void reset_all(struct rec *r, int n)\n{\n\tint i; for (i = n - 1; i >= 0; i--) wipe(&r[i], 0); note("reset", n);\n}\n\n@27\n')]
+                     'void reset_all(struct rec *r, int n)\n{\n\tint i; for (i = 0; i != n; i++) wipe(&r[i], 0); note("reset", n);\n}\n\n@27\n')]
     r = _submit(patch=demo.edit_patch(p, ill), note='wrong bodies that only fix a clone number')
     assert (r['applied'], r['reason']) == (False, 'illusory') and r['after']['match'] == r['before']['match'] + 1 and r['gates']['new_match'] == ['scale'], r
     assert set(r['gates']['edited']) == {'slot_free', 'wipe', 'reset_all'} and r['gates']['lint_worse'] == [] and same(), r['gates']

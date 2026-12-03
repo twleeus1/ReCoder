@@ -61,7 +61,8 @@ TOOLS = [
          annotations=dict(readOnlyHint=True, openWorldHint=False)),
     dict(name='lint', title='Semantic comparison',
          description='For functions whose bytes differ: do they still do the same thing as the original? Compares strings, call targets, float and integer '
-                     'constants, globals, call arguments (grade A = certain, B = likely, C = for reference). Give `target` (a build unit, or "all" for '
+                     'constants, globals, call arguments, and where the arguments of a call and the returned value come from - a constant, a call result, an argument, '
+                     'a load, nothing set - (grade A = certain, B = likely, C = for reference). Give `target` (a build unit, or "all" for '
                      'every unit that is not done) or `original` + `object` paths.',
          inputSchema=_schema(dict(target=_s('build unit name, or "all"'), functions=_a('function symbols (default: every function that differs)'),
                                   original=_s('path of an original ELF (instead of target)'), object=_s('path of a rebuilt .o (with original)'),

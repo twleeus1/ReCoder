@@ -1,16 +1,17 @@
 """Package tests - they run without fixtures: probe (finding branches, inserting markers, natural forms, prediction combination, dump
 reading, the three ways a probability reaches a compiler and the patched copy of a compiler proper, the line numbers of a source with
-'@N' pins and #line directives), rejection of diagnostic markers on
+'@N' pins and #line directives), the case guards of fall-through label groups, the provenance rule (which text is a record of
+guessing, clones counted with their function), rejection of diagnostic markers on
 apply, crossport porting rules (pins, applicability, helpers), line rows per function, locks between processes, finding class member functions, toolchain plug-ins (a real
 compile with local, command assembly for docker / wine), linepad methods, the configuration loader, the forbidden-word check with its
 allow list, environment detection helpers, evidence / limitations / JSON, the contract document.
 Sources and the main DB are not changed (temporary files go to tests_tmp of the configuration). run(verbose, out) -> (passed, failed)."""
-import os, re, sys, json, shutil, tempfile, inspect
-from .. import core, toolchain, probe, crossport, guards, report, contracts, config, scrub, srctext, cli, search
+import os, re, sys, json, shutil, tempfile, inspect, subprocess
+from .. import core, toolchain, probe, crossport, guards, report, contracts, config, scrub, srctext, cli, search, prov
 from .. import patterns as PT
 from ..tools import linepad
 
-TITLE = 'package tests (probe · crossport · locks · diagnostic markers · toolchain plug-ins · linepad · configuration · scrub · env · evidence / contracts)'
+TITLE = 'package tests (probe · case guards · provenance rule · crossport · locks · diagnostic markers · toolchain plug-ins · linepad · configuration · scrub · env · evidence / contracts)'
 C = core.C
 
 SAMPLE = '''int f(int a, char *p)
@@ -32,6 +33,160 @@ def _ctx(L=SAMPLE):
 
 def _tmp(prefix):
     os.makedirs(C.tests_tmp, exist_ok=True); return tempfile.mkdtemp(prefix=prefix, dir=C.tests_tmp)
+
+# ---------------------------------------------------------------- case guards of label groups that are entered in several ways
+ROUTE = """int route(int v)
+{
+	int n = 0;
+	switch (v) {
+	case 1:
+	case 2:
+	case 6:
+		n += 10;
+		break;
+	case 7: n += 1;        // runs on
+	case 8:
+		n += 2;
+		break;
+	case 9: case 10: n += 3; break;
+	case 11:
+		v = 0;
+	case 12:
+		n += 4;
+		break;
+	case 13:
+		if (n) break;
+	case 14:
+		n += 5;
+		break;
+	}
+	return n;
+}""".split('\n')
+
+PICK = """int pick(int k, int *out)
+{
+	int n = 0;
+	switch (mode) {
+	case 1: n = step(1);
+	case 2: n += 2; break;
+	}
+	switch (k) {
+	case 1: n = step(1);
+	case 2: n += 2; break;
+	default: n = -1;
+	case 3: n += 6; break;
+	case 4: n++; break; case 5: n--; break;
+	case 20: n += 7; break;
+	again:
+	case 21: n += 8; break;
+	case 22: n = 0; goto again;
+	}
+	*out = n;
+	return n;
+}""".split('\n')
+
+def _fctx(L, name):
+    r = core.find_func(L, name); return PT.Ctx('demo', name, name, 'x.c.src', L, r[0], r[1], {'x.c.src': '\n'.join(L)}, False)
+
+def _runs(cc, d, lines, name, extra=''):
+    """Compile the function with a driver that calls it for v = -2 .. 24 and return what it prints (None when it does not compile)."""
+    src = '%s/%s.c' % (d, name); exe = '%s/%s.exe' % (d, name)
+    open(src, 'w').write('#include <stdio.h>\n%s\n%s\nint main(void) { int v; for (v = -2; v < 25; v++) printf("%%d:%%d ", v, route(v)); return 0; }\n' % (extra, '\n'.join(lines)))
+    if subprocess.run([cc, '-O1', '-w', '-o', exe, src], capture_output=True).returncode: return None
+    return subprocess.run([exe], capture_output=True, text=True, timeout=20).stdout
+
+def g11_case_guard_entries():
+    """dup_guard on a case body names every label the body can be entered with (stacked labels, a body above that runs on); no variant with `default` or a goto label on the way in; risky when the statements on the way may change the operand. The variants behave like the source (compiled and run), the guard of the last label alone does not."""
+    ctx = _fctx(ROUTE, 'route'); V = {v.name: v for v in search.gen_variants(ctx, ['dup_guard'])}
+    line = lambda n, k: V[n].lines[k].strip()
+    assert list(V) == ['dup_guard@case:%s' % k for k in (1, 2, 6, 7, 8, 10, 11, 12, 13, 14)], list(V)
+    assert line('dup_guard@case:1', 4) == 'case 1: if (v == 1) { }' and line('dup_guard@case:2', 5) == 'case 2: if (v == 2) { }'           # a label without statements: an empty guard of its own
+    assert line('dup_guard@case:6', 6) == 'case 6: if (v == 1 || v == 2 || v == 6) {' and line('dup_guard@case:6', 8) == 'break; }'       # stacked labels: all of them
+    assert line('dup_guard@case:7', 9) == 'case 7: if (v == 7) { n += 1; }        // runs on'                                              # (the brace goes in front of the comment)
+    assert line('dup_guard@case:8', 10) == 'case 8: if (v == 7 || v == 8) {'                                                              # the body above runs on into this one
+    assert line('dup_guard@case:10', 13) == 'case 9: case 10: if (v == 9 || v == 10) { n += 3; break; }'                                  # labels on one line: the guard behind the last
+    assert line('dup_guard@case:12', 16) == 'case 12: if (v == 11 || v == 12) {' and line('dup_guard@case:14', 21) == 'case 14: if (v == 13 || v == 14) {'   # `if (n) break;` may run on
+    assert [n.split(':')[-1] for n, v in V.items() if v.risky] == ['12'], [n for n, v in V.items() if v.risky]                             # `v = 0;` runs before the guard of case 12
+    ctx = _fctx(PICK, 'pick'); P = {v.name: v for v in search.gen_variants(ctx, ['dup_guard'])}
+    assert list(P) == ['dup_guard@case:1', 'dup_guard@case:2', 'dup_guard@case:1#1', 'dup_guard@case:2#1', 'dup_guard@case:20', 'dup_guard@case:22'], list(P)
+    assert P['dup_guard@case:2'].risky and not P['dup_guard@case:2#1'].risky       # a call on the way in: it may change a global operand, not a parameter whose address is never taken
+    assert P['dup_guard@case:2#1'].lines[9].strip() == 'case 2: if (k == 1 || k == 2) { n += 2; break; }'
+    ctx = _fctx([l.replace('*out = n;', 'grab(&k);') for l in PICK], 'pick')        # ... unless its address is taken somewhere in the function
+    assert {v.name: v.risky for v in search.gen_variants(ctx, ['dup_guard'])}['dup_guard@case:2#1']
+    c2 = _fctx(PICK, 'pick')
+    for var, body, want in (('k', 'n = step(1);', False), ('k', '*out = 0;', False), ('k', 'k = 3;', True), ('k', 'k >>= 1;', True), ('k', 'n = k++;', True), ('k', 'grab(&k);', True), ('k', 'if (k == 3 && n <= k) n = 1;', False),
+                            ('mode', 'n = 1;', True), ('mode', 'if (n == 1) { }', False), ('mode', 'step(1);', True), ('p->mode', '*out = 0;', True), ('p->mode', 'p->mode = 1;', True), ('tab[k]', 'k++;', True)):
+        assert PT.may_change(c2, var, [body]) == want, (var, body)
+    # (case 3: `default` runs on into it; case 4 / 5: a label in the middle of a line; case 21: reached by `goto again` with any value)
+    E = PT.case_entries(ctx, PT.switches(ctx)[1]); by = {tuple(e['labs']): e for e in E}
+    assert by[('3',)]['entry'] == [None, '3'] and by[('4',)]['opaque'] and by[('21',)]['entry'] is None and by[('2',)]['entry'] == ['1', '2'] and by[('2',)]['before'] and by[('22',)]['entry'] == ['22'], E
+    for s, want in (('break;', False), ('x(); return 1;', False), ('{ x(); break; }', False), ('x(); goto out;', False), ('if (c) { } break;', False), ('do { x(); } while (0); continue;', False),
+                    ('', True), ('x();', True), ('if (c) break;', True), ('if (c) { x(); return 1; }', True), ('if (c) return 1; else return 2;', True), ('for (;;) { break; }', True),
+                    ('#if A\nbreak;\n#endif', True), ('x(; break;', True), ('break; out:', True)):
+        assert PT.falls_through(s) == want, s
+    cc = shutil.which('cc') or shutil.which('gcc')
+    if cc:                                                                            # behaviour: every variant that is not risky prints what the source prints
+        d = _tmp('dg_')
+        try:
+            base = _runs(cc, d, ROUTE, 'base'); assert base and '6:10 ' in base and '2:10 ' in base and '7:3 ' in base, base
+            for k, (n, v) in enumerate(V.items()):
+                got = _runs(cc, d, v.lines, 'v%d' % k); assert got is not None, n
+                assert (got == base) != v.risky, (n, got, base)
+            old = list(ROUTE); old[6] = '\tcase 6: if (v == 6) {'; old[8] = '\t\tbreak; }'                # the guard of the last label alone: case 1 and case 2 no longer reach the body
+            got = _runs(cc, d, old, 'old'); assert got and got != base and '6:10 ' in got and '2:10 ' not in got, got
+        finally: shutil.rmtree(d, ignore_errors=True)
+
+def g12_case_groups_that_run_on():
+    """switch_default does not move `default` and case_merge does not join two bodies when a group may run on into the next one (`if (c) break;` as its last statement)."""
+    S = 'int f(int v, int n)\n{\n\tswitch (v) {\n\tcase 1:\n\t\tn = g(n);\n\t\t%s\n\tdefault:\n\t\tn = 2;\n\t\tbreak;\n\tcase 3:\n\t\tn = 3;\n\t\tbreak;\n\t}\n\treturn n;\n}'
+    names = lambda L, pat: [v.name for v in search.gen_variants(_fctx(L, 'f'), [pat])]
+    assert names((S % 'break;').split('\n'), 'switch_default') == ['switch_default@first@2', 'switch_default@last@2']
+    assert names((S % 'if (n) break;').split('\n'), 'switch_default') == [] and names((S % 'if (n) { n++; break; }').split('\n'), 'switch_default') == []
+    M = 'int f(int v, int n)\n{\n\tswitch (v) {\n\tcase 1:\n\t\tn = g(n);\n%s\n\tcase 3:\n\t\tn = g(n);\n%s\n\t}\n\treturn n;\n}'
+    assert names((M % ('\t\tbreak;', '\t\tbreak;')).split('\n'), 'case_merge') == ['case_merge@case1+case3@2']
+    assert names((M % ('\t\tif (n)\n\t\t\tbreak;', '\t\tif (n)\n\t\t\tbreak;')).split('\n'), 'case_merge') == []      # before: g twice when n == 0; merged: once
+
+# ---------------------------------------------------------------- provenance: which text is a record of guessing
+DOC = """## round 7 app_v2 [rv:app_v2]
+- (b) net_poll(d10): tried a `t` placeholder in read_frame and a guess at the order in open_port - no gain | not applied.
+- **net_open matches** [rv:app_v2:net_open]: the initial value 2 is a guess (chosen by bytes), close_port was not touched.
+- [rv:app_v1:net_close] guess: the order of the flags
+- a plain line about read_frame
+## notes
+- read_frame guess under a heading that names no target
+"""
+
+def p1_prov_marks_and_mentions():
+    """Provenance: a keyword line of a document makes a function bytes-only only when it carries the tag of that function for that target; a name near a keyword in prose is a mention and leaves the label alone."""
+    keep = (prov.KW, prov._TMPNOISE, prov.TAG)
+    prov.KW = re.compile(r'\bguess(ed)?\b|\bplaceholder\b'); prov._TMPNOISE = None; prov.TAG = 'rv'
+    try:
+        docs = prov.read_doc('NOTES.md', DOC, [('app_v1', ['app_v1']), ('app_v2', ['app_v2'])])
+        assert [(r[0], sorted(r[1] or ()), sorted(r[3])) for r in docs] == [('NOTES.md:2', ['app_v2'], []), ('NOTES.md:3', ['app_v2'], [('app_v2', 'net_open')]), ('NOTES.md:4', ['app_v1'], [('app_v1', 'net_close')]),
+                                                                           ('NOTES.md:7', [], [])], docs
+        names = {'net_poll', 'read_frame', 'open_port', 'net_open', 'net_close', 'close_port'}
+        N, loose = prov.doc_notes('app_v2', 'app_v2', names, docs, stop=set())
+        kinds = {n: sorted({k for k, _ in v}) for n, v in N.items()}
+        assert kinds == dict(net_poll=['mention'], read_frame=['mention'], open_port=['mention'], net_open=['doc'], close_port=['mention']) and not loose, kinds
+        assert prov.classify('match', N['read_frame']) == 'confirmed' and prov.classify('align', N['net_poll']) == 'confirmed' and prov.classify('match', N['net_open']) == 'bytes-only'
+        assert prov.classify('diff', N['read_frame']) == 'unverified' and prov.marks(N['read_frame']) == [] and len(prov.marks(N['net_open'])) == 1
+        N1, _ = prov.doc_notes('app_v1', 'app_v1', names, docs, stop=set())
+        assert {n: [k for k, _ in v] for n, v in N1.items()} == dict(net_close=['doc']), N1                # the tag names the target: app_v2 gets nothing from that line
+        for k in prov.MARKS: assert prov.classify('match', [(k, 'x')]) == 'bytes-only', k
+        for k in prov.OTHER: assert prov.classify('match', [(k, 'x')]) == 'confirmed', k
+        note = prov.note_text(N['read_frame'] + [('placeholder', 'io.c:3 int pad_1;'), ('mention', 'Z1'), ('mention', 'Z2'), ('mention', 'Z3')])
+        assert note.startswith('placeholder: io.c:3') and note.count(' | ') == 4 and note.endswith('mention: (+1 more lines)') and 'gain / not applied' in note, note    # marks first, a `|` of the text is no separator
+        assert prov.kinds(note) == ['mention', 'placeholder'] and prov.kinds('doc: a | cut text: b | 자리표시: c') == ['doc', 'placeholder']
+    finally: prov.KW, prov._TMPNOISE, prov.TAG = keep
+
+def p2_prov_counts_functions():
+    """Provenance counts the function of the source: the clones of a function are one entry with the highest label of its symbols."""
+    T = prov.tally([('io', 'read_frame', 'confirmed'), ('io', 'read_frame.part.0', 'bytes-only'), ('io', '_Z4openi.constprop.3', 'confirmed'), ('io', '_Z4openi', 'unverified'),
+                    ('net', 'read_frame', 'confirmed'), ('net', 'poll.isra.2.constprop.5', 'confirmed'), ('net', 'gone', None)])
+    assert T == {('io', 'read_frame'): ('bytes-only', ['read_frame', 'read_frame.part.0']), ('io', '_Z4openi'): ('unverified', ['_Z4openi.constprop.3', '_Z4openi']),
+                 ('net', 'read_frame'): ('confirmed', ['read_frame']), ('net', 'poll'): ('confirmed', ['poll.isra.2.constprop.5'])}, T
+    assert prov.fname('f.part.12') == 'f' and prov.fname('plain') == 'plain'
+    assert 'tally(' in inspect.getsource(prov.counts) and 'tally(' in inspect.getsource(prov.functions) and 'functions(key)' in inspect.getsource(prov.summary)
 
 # ---------------------------------------------------------------- probe
 def g1_branches():
@@ -1076,6 +1231,129 @@ def h13_line_rows_of_fixture():
         assert d['pick_entry'] is d['kind_label'] is d['rate_limit'] is d['store_rec'] is d['gain_of'] is d['grow_len'] is None, d
     finally: shutil.rmtree(d_, ignore_errors=True)
 
+# ---------------------------------------------------------------- crossport: the line-table stage
+# One function in two variants. In v1 (the source) the line table agrees: the result of the call is compared on the next line, a blank
+# line follows, note() stands three lines below the store. In v2 (the destination, 200 lines further down) the code is the same and
+# the lines stand differently: call and compare on one line, no blank line, note() pinned five lines below the store.
+LS = '''@100
+int relay_set(int ch, int on)
+{
+	int ret;
+	ret = dev_ioctl(ch, on);
+	if (ret != 0) return -1;
+
+	state[ch] = on;
+@109
+	note(ch);
+	return 0;
+}'''.split('\n')
+LD = '''@300
+int relay_set(int ch, int on)
+{
+	int ret;
+	if ((ret = dev_ioctl(ch, on)) != 0)
+		return -1;
+	state[ch] = on;
+@310
+	note(ch);
+	return 0;
+}'''.split('\n')
+
+def h17_line_layout():
+    """The line-table stage carries the way the lines stand: where the text is the same and a line stands at another distance from the
+    line in front of it (blank lines, pins), that is a hunk of its own (g<n>), carried with the lines of the source in between. Form
+    layout puts the unchanged line behind a text hunk where the source has it; pins are moved by the distance between the variants
+    at the line in front, counted with the hunks above already carried. Without the stage nothing of this exists (the code stage
+    compares the code lines only)."""
+    S = LS[1:]; T = LD[1:]; sn = crossport.linenos(LS)[1:]; tn = crossport.linenos(LD)[1:]
+    assert (sn[0], sn[6], sn[8], tn[0], tn[5], tn[7]) == (100, 106, 109, 300, 305, 310)
+    assert not crossport.layout_same(T, tn, S, sn) and crossport.layout_same(S, sn, crossport._shift(S, 200), [n + 200 if n else n for n in sn])
+    H = crossport.Hunks(T, T, S, tn, sn, layout=True)
+    assert len(H.placed) == 2 and H.gaps == {1: (5, 3)} and H.order == crossport.LFORMS and H.label([1]) == 'g1' and H.label([0]) == 'h0' and H.label([0, 1]) == 'all2', (H.placed, H.gaps)
+    assert '3 line(s) below' in H.preview([1]) and H.preview([1]).startswith('~ note(ch);')
+    N = H.build([1], 'layout'); assert N[6] == '@308' and N[:6] == T[:6] and N[7:] == T[7:], N                    # alone: three lines below the store, where the store stands now (305)
+    A = H.build([0, 1], 'layout'); assert A == S[:7] + ['@309'] + S[8:], A                                          # all of it: the text of the source, its pin 109 + 200 (the store has moved down one line)
+    assert list(H.forms([0])) == ['layout', 'lines'] and list(H.forms([1])) == ['layout'] and H.forms([0])['layout'][3:7] == S[3:7] and H.forms([0])['lines'][3:6] == S[3:5] + S[6:7]     # forms pin and layout give the same text here: it has the name closest to the source. lines: without the blank line
+    cands, H2 = crossport.candidates(T, T, S, 16, tn, sn, None, True)
+    assert [c['tag'] for c in cands] == ['all2.layout', 'all2.lines', 'h0.layout', 'g1.layout', 'h0.lines'] and cands[0]['N'] == A, [c['tag'] for c in cands]
+    P = crossport.Hunks(T, T, S, tn, sn); assert len(P.placed) == 1 and P.gaps == {} and P.order == crossport.FORMS and set(P.forms([0])) <= set(crossport.FORMS)     # the code stage: the text hunk only, its forms as before
+    same = crossport._shift(S, 200); same[7] = '@311'; mn = crossport.linenos(['@300'] + same)[1:]                   # the same text, one pin elsewhere: nothing for the code stage, one layout hunk here
+    assert crossport.Hunks(same, same, S, mn, sn).placed == [] and crossport.candidates(same, same, S, 16, mn, sn)[0] == []
+    c3, H3 = crossport.candidates(same, same, S, 16, mn, sn, None, True); assert [c['tag'] for c in c3] == ['g0.layout'] and c3[0]['N'] == crossport._shift(S, 200), c3
+    # form pin keeps the pin of the destination on the unchanged line behind a text hunk, form layout takes the place the source gives it
+    T3 = T[:5] + ['@307'] + T[5:]; n3 = crossport.linenos(['@300'] + T3)[1:]; H4 = crossport.Hunks(T3, T3, S, n3, sn, layout=True); f4 = H4.forms([0])
+    assert list(f4) == ['layout', 'pin'] and '@307' in f4['pin'] and '@307' not in f4['layout'] and f4['layout'][5:7] == ['', '\tstate[ch] = on;'], f4
+    # two places that differ, the second only because of the first: carried together the second pin stays where it is
+    U = ['a();', 'b();', '@14', 'c();', 'd();', '@18', 'e();']; V = ['a();', 'b();', '@115', 'c();', 'd();', '@118', 'e();']
+    un = [10, 11, None, 14, 15, None, 18]; vn = [110, 111, None, 115, 116, None, 118]
+    H5 = crossport.Hunks(['f()', '{'] + V, ['f()', '{'] + V, ['f()', '{'] + U, [108, 109] + vn, [8, 9] + un, layout=True)
+    assert H5.gaps == {0: (4, 3), 1: (2, 3)} and H5.build([0], 'layout')[2:] == ['a();', 'b();', '@114', 'c();', 'd();', '@118', 'e();'] == H5.build([0, 1], 'layout')[2:]
+    assert H5.build([1], 'layout')[2:] == ['a();', 'b();', '@115', 'c();', 'd();', '@119', 'e();'] and crossport._renum(['x', '@7', 'y', 'z']) == [1, None, 7, 8]
+    # two candidates of one file: each directory holds the whole file with one of them, so the second copied over the first takes it back - the diffs do not
+    F0 = {'dev.c.src': '\n'.join(LD + ['@400'] + [l.replace('relay_set', 'relay_clr') for l in T]) + '\n'}; L0 = F0['dev.c.src'].split('\n'); k2 = len(LD) + 1
+    m1 = {'dev.c.src': '\n'.join(LD[:1] + H.build([0], 'layout') + L0[len(LD):])}; m2 = {'dev.c.src': '\n'.join(L0[:k2 + 3] + S[3:6] + L0[k2 + 5:])}
+    d1 = crossport.udiff(m1, F0); d2 = crossport.udiff(m2, F0)
+    assert d1.startswith('--- dev.c.src\n+++ dev.c.src\n@@ ') and '+\tret = dev_ioctl(ch, on);\n' in d1 and crossport.udiff({}, F0) == '' and crossport.udiff({'dev.c.src': 'a\nb'}, {'dev.c.src': 'a\nc'}).endswith('+b\n\\ No newline at end of file\n')
+    if shutil.which('patch'):
+        d_ = _tmp('udiff_')
+        try:
+            open(d_ + '/dev.c.src', 'w').write(F0['dev.c.src'])
+            for d in (d1, d2):
+                open(d_ + '/x.patch', 'w').write(d); r = subprocess.run(['patch', '-p0', '--batch', '--forward', '--no-backup-if-mismatch', '-d', d_, '-i', d_ + '/x.patch'], capture_output=True, text=True); assert r.returncode == 0, r.stdout
+            both = open(d_ + '/dev.c.src').read(); assert both.count('\tif (ret != 0) return -1;') == 2 and m2['dev.c.src'].count('\tif (ret != 0) return -1;') == 1, both
+        finally: shutil.rmtree(d_, ignore_errors=True)
+    assert "x['patch'] = x['diff'] if x['kind'] == 'line' else d" in inspect.getsource(crossport.run) and "patch=x.get('diff') or x['patch']" in inspect.getsource(cli.p_crossport)
+    src = inspect.getsource(crossport.run)
+    for k in ("current_changes(S, T, only, False, helpers, ok=dict(lok, **part), bad=lbad, layout=True)", "search.line_judge(b, r, fnT)", "('code',) if e['line'] else ()", "kind='line' if e['line'] else 'code'", "'crossport%s:%s:%s:%s' % ('-line'"): assert k in src, k
+    a = cli.build_parser().parse_args(['crossport', '--only-lines']); assert a.only_lines and not a.no_lines and "lines=not getattr(a, 'no_lines', False)" in inspect.getsource(cli.p_crossport)
+    for k in ('kind (code | line)', 'lines{before, after', 'lines{on, targets'): assert k in contracts.CONTRACTS['crossport'][2], k
+
+def h18_line_judge():
+    """A line-table candidate is judged by the code and by the rows: `code` as soon as a byte or relocation of any function of the CU
+    differs from the baseline (whatever the rows do), `better` when fewer rows of the line tables differ from the original, no
+    function has more than before and no row of the original is lost, `mixed` when one of the two does not hold. Which functions
+    are destinations and sources: every clone must match in code; a function is clean only when every clone is."""
+    assert core.line_dist(['0:10', '4:11', '8:12'], ['0:10', '4:11', '8:12']) == 0 and core.line_dist(['0:10', '4:11', '8:12'], ['0:10', '4:12', '8:11']) == 2
+    assert core.line_dist(['0:10', '4:11', '8:12'], ['0:10', '8:12']) == 1 and core.line_dist(['0:10', '4:11/d2'], ['0:10', '4:11']) == 1 and core.line_dist([], ['0:1', '4:2']) == 2
+    def res(dist, code=None, rows=None, **kw):
+        return dict(dict(match=2, total=3, numgap=0, line=len(dist), linebad=sorted(dist), linedist=dist, rows=rows or {}, fdiff={'f.part.3': (8, 8, 0)},
+                         funcs={'f.part.3': (8, 8, 'MATCH'), 'g': (8, 8, 'ALIGN'), 'h': (8, 8, 'DIFF')}, code=dict(all='A', funcs=dict({'f.part.3': '1', 'g': '2', 'h': '3'}, **(code or {})))), **kw)
+    b = res({'f.part.3': 3, 'g': 1}); J = lambda r: search.line_judge(b, r, 'f.part.3')
+    c, i = J(res({'g': 1})); assert c == 'better' and (i['before'], i['after'], i['cu_before'], i['cu_after'], i['fixed'], i['worse'], i['changed'], i['lost']) == (3, 0, 4, 1, ['f.part.3'], [], [], 0), (c, i)
+    c, i = J(res({'f.part.3': 1, 'g': 1})); assert c == 'better' and (i['after'], i['fixed']) == (1, [])                           # fewer rows, not all of them: better, not done
+    c, i = J(res({'g': 1}, code={'h': '9'})); assert c == 'code' and i['changed'] == ['h']                                          # the rows agree and another function compiles differently: out
+    c, i = J(dict(res({'g': 1}), code=dict(all='B', funcs=b['code']['funcs']))); assert c == 'code' and i['changed'] == ['(data)']
+    c, i = J(res({'f.part.3': 1, 'g': 2})); assert c == 'mixed' and i['worse'] == ['g']
+    c, i = J(res({'g': 1}, rows={'h': [1, 0, ['61'], []]})); assert c == 'mixed' and i['lost'] == 1                                 # a row of the original lost in a function that does not match
+    assert J(res({'f.part.3': 3, 'g': 1}))[0] == 'same' and J(res({'f.part.3': 3, 'g': 2}))[0] == 'worse' and J(res({'f.part.3': 2, 'g': 2}))[0] == 'mixed' and J(dict(error='cc: x')) == ('error', None)
+    K = lambda r: search.line_key(r, J(r)[1])
+    assert K(res({'g': 1})) > K(res({'f.part.3': 1, 'g': 1})) > K(res({'f.part.3': 1, 'g': 2})) > K(b)
+    import sqlite3
+    con = sqlite3.connect(':memory:'); con.execute('create table functions(target, cu, func, base, state)')
+    con.executemany('insert into functions values(?,?,?,?,?)', [('v2', 'dev', 'relay_set', 'relay_set', 'match'), ('v2', 'dev', 'scale', 'scale', 'match'), ('v2', 'dev', 'scale.part.2', 'scale', 'match'),
+                    ('v2', 'dev', 'probe', 'probe', 'match'), ('v2', 'dev', 'probe.constprop.1', 'probe', 'diff'), ('v2', 'dev', 'idle', 'idle', 'match'), ('v2', 'io', 'flush', 'flush', 'match')])
+    now = crossport.Now({'relay_set': 'MATCH', 'scale': 'MATCH', 'scale.part': 'ALIGN', 'probe': 'MATCH', 'probe.constprop': 'DIFF', 'idle': 'MATCH'})
+    now.cus = {'dev': {'relay_set': 'MATCH', 'scale': 'MATCH', 'scale.part.4': 'ALIGN', 'probe': 'MATCH', 'probe.constprop.1': 'DIFF', 'idle': 'MATCH'}}
+    assert crossport._line_funcs(con, 'v2', now) == ({}, {}, {})                                                                   # no line state (no line tables, or the target could not be built)
+    now.linebad = {'dev': {'relay_set', 'scale.part.4', 'probe'}}
+    bad, clean, n = crossport._line_funcs(con, 'v2', now, {'dev': {'relay_set': 5, 'scale.part.4': 2}})
+    assert bad == {'relay_set': 'relay_set', 'scale': 'scale.part.4'} and clean == {'idle': 'idle'} and n == {'relay_set': 5, 'scale': 2}, (bad, clean, n)      # probe: a clone does not match in code - the code stage; flush: its CU was not compiled
+    from . import demo
+    if not demo.have_fixtures(): return
+    from elftools.elf.elffile import ELFFile
+    d_ = _tmp('code_')
+    try:
+        o = d_ + '/util.obj'; shutil.copyfile(demo.fix('util.o'), o); st = core.code_state(o); assert st['funcs'] and len(st['all']) == 16
+        with open(o, 'rb') as f:
+            e = ELFFile(f); dl = e.get_section_by_name('.debug_line'); tx = next(s for s in e.iter_sections() if s.name.startswith('.text') and s['sh_size'])
+            off_l = dl['sh_offset'] + dl['sh_size'] - 2; off_t = tx['sh_offset']
+            fn = min((s['st_value'] & ~1, s.name) for s in e.get_section_by_name('.symtab').iter_symbols() if s['st_info']['type'] == 'STT_FUNC' and s['st_size'] and e.get_section(s['st_shndx']).name == tx.name)[1]
+        def poke(path, off):
+            raw = bytearray(open(o, 'rb').read()); raw[off] ^= 0x40; open(path, 'wb').write(bytes(raw)); return core.code_state(path)
+        assert poke(d_ + '/lines.obj', off_l) == st                                                                                 # another line table: the same code
+        t = poke(d_ + '/text.obj', off_t); assert t['all'] != st['all'] and [k for k in st['funcs'] if st['funcs'][k] != t['funcs'][k]] == [fn], fn      # one byte of the first function
+    finally: shutil.rmtree(d_, ignore_errors=True)
+
 # ---------------------------------------------------------------- running commands in parallel
 def k1_locks():
     """Locks between processes: a lock file is held by one holder at a time (exclusive) or by several readers (shared), nesting in one
@@ -1409,7 +1687,42 @@ def r5_contracts():
     md = contracts.markdown(ps); assert md.count('\n| `') == len(contracts.commands(ps)) and '`probe`' in md and '`scrub-check`' in md
     for c in contracts.CONTRACTS: assert hasattr(cli, 'p_' + c.replace('-', '_')), c
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g10_line_numbers, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h14_error_reasons, h15_port_arg_count, h16_port_structure, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, k1_locks, h5_patch_names, l1_guard_relations,
+def l2_value_source_rules():
+    """lint value sources, the parts that need no binary: the argument words of a call by its format string (64-bit and double values take
+    two words that begin at an even word, `*` one more, scanf one pointer per stored conversion) and by a mangled C++ name (this
+    pointer, 64-bit integers, doubles by float ABI, a class result of a template instance); comparing two sets of sources - an
+    unknown on one side hides what the other has more, computed against base + offset is no finding, neither are the steps of a
+    count next to computed on both sides, nor a member against a load through a pointer that was not followed; which registers
+    carry the returned value; the texts of the items."""
+    from .. import lint
+    W = lint._fmtwords
+    assert W(b'plain', 1) == 1 and W(b'%d %s', 1) == 3 and W(b'a %lld', 1) == 4 and W(b'a %lld', 2) == 4 and W(b'%f', 2) == 4 and W(b'%f', 3) == 6 and W(b'%d %g %c', 1) == 5
+    assert W(b'100%% %*d %.*s', 1) == 5 and W(b'%-08.3lx|%hhu|%zu|%p', 3) == 7 and W(b'%m %%', 2) == 2 and W(b'%d %*d %s %[a-z]', 2, True) == 5
+    M = lint._mangled_words
+    assert M('_Z3fooi') == 1 and M('_Z3foov') == 0 and M('_ZN3Box4pushEPKci') == 3 and M('_ZNK3Box4sizeEv') == 1 and M('_ZN3BoxC1ERKS_') == 2 and M('_ZN3BoxD1Ev') == 1
+    assert M('_Z3fooxd') == 4 and M('_Z3fooxd', True) == 2 and M('_Z3fooixi') == 5 and M('_Z3foofd', True) == 0 and M('_Z3foofd') == 4 and M('_Z3logPKcz') == 1
+    assert M('_ZNSs6assignERKSs') == 2 and M('_ZNKSs7compareEPKc') == 2 and M('_ZNSs4_Rep9_S_createEjjRKSaIcE') == 3 and M('_ZSt18_Rb_tree_incrementPSt18_Rb_tree_node_base') == 1
+    assert M('_ZN9__gnu_cxx18__exchange_and_addEPVii') == 2 and M('_ZStplIcSt11char_traitsIcESaIcEESbIT_T0_T1_ERKS6_PKS3_') == 3 and M('_ZL4procPv') == 1 and M('_ZdlPv') == 1
+    assert M('printf') is None and M('_ZN3Box4pushEi.isra') is None and M('_Z') is None and M('_ZN3Box4pushEPM1Xi') is None and lint.cbase('_ZN3Box4pushEi.isra') == '_ZN3Box4pushEi'
+    D = lint._srcdiff; c = lambda v: ('c', v); op = ('op',); stk = ('ld', ('stk',)); call = ('call', 'find', 0); mem = lambda n: ('ld', ('+', n)); arg = lambda r, n=0: ('off', ('in', r), n) if n else ('in', r)
+    assert D({c(0)}, {op}) == ([c(0)], [op]) and D({c(0), call}, {c(0), mem(8)}) == ([call], [mem(8)]) and D({call}, {call}) == ([], [])
+    assert D({c(0), stk}, {call}) == ([c(0)], []) and D({c(0)}, {call, ('unk',)}) == ([], [call]) and D({c(0), ('junk',)}, {mem(4)}) == ([c(0)], [])       # an unknown hides what the other side has more
+    assert D({arg(2, 24040), op}, {arg(2, 22472), op}) == ([], []) and D({arg(2, 8)}, {op}) == ([], []) and D({('&',)}, {op}) == ([], []) and D({arg(2, 8)}, {arg(2, 12)}) == ([arg(2, 8)], [arg(2, 12)])
+    assert D({c(0), c(4), op}, {c(5), op}) == ([], []) and D({c(0), c(4)}, {op}) == ([c(0), c(4)], [op]) and D({c(1), call, op}, {c(2), op}) == ([call], [])     # steps of a count next to computed
+    assert D({('ld', ('?',))}, {mem(0), mem(4)}) == ([], []) and D({mem(0)}, {mem(4)}) == ([mem(0)], [mem(4)]) and D({('ld', ('g', 'tab', 8))}, {('ld', ('g', 'tab', 12))})[0] == [('ld', ('g', 'tab', 8))]
+    assert D({('ld', ('gw', 'tab', 8))}, {('ld', ('g', 'buf', 0))}) == ([], []) and D({('amb', 0x12345, ('s', b'text'))}, {('s', b'text')}) == ([], [])    # position-independent code: a global, not which one
+    K = lambda **kw: dict(rk={k: set(v) for k, v in kw.items()})
+    assert lint._retregs(K(r0=['set'], r1=[('call', 'f')]), K(r0=['temp'])) == ['r0'] and lint._retregs(K(r0=['set'], r1=['set']), K()) == ['r0', 'r1'] and lint._retregs(K(r0=['temp', ('call', 'f')]), K(r0=['entry'])) == []
+    assert lint._retregs(K(r0=['set'], d0=[('call', 'f')]), K(r0=['temp'], d0=['set'])) == ['d0'] and lint._retregs(K(r1=['set']), K()) == []
+    assert lint._alufold('rsb', 0, 1) == 1 and lint._alufold('mvn', 0, 0) == 0xffffffff and lint._alufold(lint._ID['EOR'], 0, 1) == 1 and lint._alufold(lint._ID['LSL'], 3, 4) == 48 and lint._alufold(lint._ID['ASR'], 0x80000000, 31) == 0xffffffff
+    T = lint._fmt_item; sg = ((0, ('c', 1)), (2, ('s', b'start(%d)')))
+    assert T('asrc', ('put', sg, 3, c(0))) == "put(arg0=1,arg2='start(%d)') arg3=0" and T('asrc', ('put', None, 1, mem(-12))) == 'put arg1=[-0xc]' and T('asrc', ('put', None, 0, arg(1, 8))) == 'put arg0=argument r1+8'
+    assert T('rsrc', ('r0', call)) == 'r0=find()' and T('rsrc', ('d0', ('flt', ('d', bytes(8))))) == 'd0=0.0' and T('rsrc', ('r1', ('call', 'f', 1))) == 'r1=f() high word' and T('rsrc', ('r0', ('ld', ('g', 'tab', 4)))) == 'r0=[tab+4]'
+    assert T('rundef', ('d0', ('call', 'log', 'd'))) == 'd0 after log()' and T('rundef', ('r0', op)) == 'r0 left over (computed)' and T('rsrc', ('r0', ('junk',))) == 'r0=not set' and T('rsrc', ('r0', ('&',))) == 'r0=&local'
+    assert lint.GRADE['asrc'] == lint.GRADE['rsrc'] == lint.GRADE['rundef'] == 'B' and lint.GRADE['fint'] == 'C' and lint.VERSION >= 7 and {'asrc', 'rsrc', 'rundef', 'fint'} <= set(lint.CATS) == set(lint.CATNAME) == set(lint.GRADE)
+    assert lint.VARFMT['printf'] == 0 and lint.VARFMT['__snprintf_chk'] == 4 and 'printf' not in lint.ARGWORDS and 'free' in lint.VOIDFN and 'strtod' in lint.FPRET and lint.ARGWORDS2['__stack_chk_fail'] == 0
+
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g10_line_numbers, g11_case_guard_entries, g12_case_groups_that_run_on, p1_prov_marks_and_mentions, p2_prov_counts_functions, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h14_error_reasons, h15_port_arg_count, h16_port_structure, h8_port_helpers, h9_states_of_current_sources, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, h17_line_layout, h18_line_judge, k1_locks, h5_patch_names, l1_guard_relations, l2_value_source_rules,
          i3_cxx_names, i4_plugin_interface, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
 
 def run(verbose=False, out=print):
