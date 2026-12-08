@@ -1,6 +1,7 @@
 """The runner: generate variants -> compile and score the CU in copies (parallel, hash cache) -> improvement candidates and beam combinations. The real src is never touched."""
 import os, re, sys, json, time, hashlib, shutil, subprocess
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from . import core
 from .core import TARGETS, SP, P, db, now
 from . import patterns as PT
@@ -49,7 +50,7 @@ def diff_files(base, F): return {f: s for f, s in F.items() if base.get(f) != s}
 
 def jhash(t, cu, mods, extra=''):
     h = hashlib.sha1(('%s|%s|%s|' % (t, cu, extra)).encode())
-    for f in sorted(mods): h.update(f.encode()); h.update(mods[f].encode())
+    for f in sorted(mods): h.update(f.encode()); h.update(mods[f].encode('utf-8', 'surrogateescape'))      # (bytes of a source that are no text travel as surrogates - variants.read_sources)
     return h.hexdigest()[:16]
 
 # ---------------------------------------------------------------- evaluation (worker process)
@@ -57,18 +58,31 @@ def evaluate(job):
     """job = (t, cu, mods, fns, extra, base[, 'lint' | 'code']) -> result dict (cached). With the seventh item 'lint' the result also carries
     the semantic state of the compiled CU (res['lint'] = lint.state: lint items per function that does not match); with 'code' the state of
     the code itself (res['code'] = core.code_state: digests of what the object loads, per function) and res['linedist'] (rows of the line
-    table that differ, per function whose code matches) - what line_judge reads. Each is cached under a key of its own."""
+    table that differ, per function whose code matches) - what line_judge reads - and, where the target has line tables, the rows of
+    every function as the apply path counts them (core._linestate sig): res['rowsig'] = {function: [rows, rows by which its row
+    multiset - line, discriminator, `!` - differs from the original's, digest of the row list]} and for the wanted functions
+    res['rowbag'] = {function: dict(bag = the multiset, missing / surplus = the rows the original has more of / fewer of, by name)}.
+    Each is cached under a key of its own.
+    Where the original has debug information for functions every result carries the scope trees too (core.scope_state): res['scopes'] =
+    {function: [calls, blocks, extents, decls, kinds, digest]} for the functions whose inlined call sites (DW_AT_call_line), lexical
+    blocks, declaration lines or extents differ from the original's, res['scoped'] = the lines that name the differences of the
+    wanted functions.
+    An eighth item names a file the compiled object is copied to (`recoder variants --keep`), together with whatever else the compiler
+    wrote next to it (dump files of the extra options) and, when it said something, its output as <CU>.log: the CU is compiled again
+    when the result is cached and that file, or the note of what it was compiled from (keep_stamp), is not there or another one."""
     t, cu, mods, fns, extra, base = job[:6]; sem = len(job) > 6 and job[6] == 'lint'; cod = len(job) > 6 and job[6] == 'code'
+    keep = job[7] if len(job) > 7 else None
     from . import fcmp
     h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d' % fcmp.VERSION)   # a new comparer version invalidates the cache
     if sem:
         from . import lint; h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|lint%d' % (fcmp.VERSION, lint.VERSION))
     if cod: h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|code%d' % (fcmp.VERSION, core.CODE_VERSION))
     c = core.db().execute('select result from cache where hash=?', (h,)).fetchone()
-    if c:
+    if c and not (keep and not kept_is(keep, h)):
         r = json.loads(c[0])
-        if 'error' in r or r.get('rowsv') == core.ROWS_VERSION or not core.feat(t, 'lines'): r['cached'] = True; return h, r
-        # (a result stored before the line rows were kept, or with another form of them: scored again and stored under the same key)
+        rows_ok = not core.feat(t, 'lines') or (r.get('rowsv') == core.ROWS_VERSION and (not cod or 'rowsig' in r))
+        if 'error' in r or (rows_ok and (r.get('scopesv') == core._scopes.VERSION or not core.scopes_on(t))): r['cached'] = True; return h, r
+        # (a result stored before the line rows or the scope trees were kept, or with another form of them: scored again and stored under the same key)
     w = '%s/work/%s/v_%s_%d' % (SP, t, h, os.getpid())
     shutil.rmtree(w, ignore_errors=True)
     subprocess.run(['cp', '-al', base, w], check=True)
@@ -76,24 +90,37 @@ def evaluate(job):
     for f, s in mods.items():
         p = w + '/src/' + f
         if os.path.lexists(p): os.unlink(p)
-        open(p, 'w').write(s)
+        with open(p, 'w', errors='surrogateescape', newline='') as fh: fh.write(s)
         dst = dict(core.src_files(t, w + '/src')).get(f)
         if dst: err = err or core.gen_one(t, p, w + '/' + dst, f)
     if err: r = dict(error='gen: ' + err)
     else:
         if os.path.lexists(w + '/out'): shutil.rmtree(w + '/out')
         o, e = core.compile_cu(t, w, cu, extra)
+        if keep: keep_products(t, w, o, e, keep, h)
         if e: r = dict(error='cc: ' + e)
         else:
-            s = core.score(t, o, cu, fns)
+            said = option_notes(getattr(core.tc(t), 'last_output', '') or '') if extra else []
+            s = core.score(t, o, cu, fns, rowsig=cod)
             r = dict(match=s['match'], total=s['total'], numgap=s['numgap'], line=len(s['linebad']),
                      linebad=s['linebad'], rows=s['rows'], rowsv=core.ROWS_VERSION, fdiff=s['fdiff'], exact=s['exact'], align=s['align'], notes=s['notes'],
                      funcs={k: v for k, v in s['funcs'].items()})
             if 'weak' in s: r['weak'] = s['weak']
+            if core.scopes_on(t):
+                r['scopesv'] = core._scopes.VERSION
+                if 'scopes' in s: r['scopes'] = s['scopes']; r['scoped'] = s['scoped']
             if sem:
                 try: r['lint'] = lint.state(core.orig(t), o)
                 except Exception as ex: r['lint_error'] = repr(ex)[:200]
-            if cod: r['code'] = core.code_state(o); r['linedist'] = s['linedist']
+            if cod:
+                r['code'] = core.code_state(o); r['linedist'] = s['linedist']; r.update(row_state(s, fns))
+                try:
+                    from . import signs
+                    sg = signs.state(core.orig(t), o, s.get('fpick') or {})           # the sign-sensitive instructions of the wanted functions, original and rebuild
+                    if sg is not None: r['signs'] = sg
+                except Exception as ex: r['signs_error'] = repr(ex)[:200]
+            if said: r['optnote'] = said
+            fcmp.forget(o); core._scopes.forget(o)           # (the object goes with the work copy: a worker does not keep hundreds of them loaded)
     if not os.environ.get('RECODER_KEEP'): shutil.rmtree(w, ignore_errors=True)
     con = core.db()                      # the connection of this worker process (core.db opens one per process)
     for _ in range(5):
@@ -104,9 +131,102 @@ def evaluate(job):
             time.sleep(0.5)
     return h, r
 
-def pool(jobs, J):
+def row_state(s, fns=()):
+    """The rows of every function of a scored CU (core.score with rowsig=True) as a compile result keeps them -> dict(rowsig = {function:
+    [rows, rows by which its row multiset (line, discriminator, statement flag) differs from the original's, digest of its row
+    list]}, rowbag = {function: dict(bag, missing[], surplus[])} for the functions fns - the multiset itself and, by name, the rows the
+    original has more of / fewer of). {} for a target without line tables."""
+    from . import fcmp
+    sg = s.get('rowsig')
+    if sg is None: return {}
+    want = {fcmp.nclone(x) for x in fns}
+    return dict(rowsig={f: [v['n'], v['dist'], v['dig']] for f, v in sg.items()},
+                rowbag={f: dict(bag=v['bag'], missing=core.bag_less(v['obag'], v['bag']), surplus=core.bag_less(v['bag'], v['obag'])) for f, v in sg.items() if fcmp.nclone(f) in want})
+
+DUMP_NAME = re.compile(r'\.\d{3}[tri]\.[\w-]+$')       # a dump file of GCC: <source>.<pass number><t | r | i>.<pass>
+
+def keep_stamp(keep): return '%s/.%s.key' % (os.path.dirname(keep), os.path.basename(keep))
+
+def kept_is(keep, h):
+    """Is the object kept at `keep` the one of job hash h (keep_products wrote the hash next to it)? A directory of kept variants that
+    is used again holds the objects of whatever was compiled under the same names before."""
+    try: return os.path.exists(keep) and open(keep_stamp(keep)).read().strip() == h
+    except OSError: return False
+
+def keep_products(t, w, o, err, keep, h):
+    """Leave what a compile in work directory w made in the directory of `keep`: the object (as `keep`), every other file the compiler
+    wrote into its output directory (the dump files of -fdump-... / -d... options: GCC puts them next to the object) under its own
+    name, and the output of the compiler (-fopt-info, -Q, warnings, the errors of a compile that failed) as <object name>.log when
+    there is any. Files left there by an earlier compile of the same CU (other dumps, a log) are removed first."""
+    d = os.path.dirname(keep); stem = os.path.basename(keep)[:-2] if keep.endswith('.o') else os.path.basename(keep); os.makedirs(d, exist_ok=True)
+    try: old = open(keep_stamp(keep) + '.files').read().split('\n')
+    except OSError: old = []
+    for f in old + [os.path.basename(keep), stem + '.log']:
+        if f and os.sep not in f and os.path.isfile(d + '/' + f): os.unlink(d + '/' + f)
+    made = []; od = os.path.dirname(o) if o else w + '/out'
+    if o and os.path.exists(o): shutil.copyfile(o, keep)
+    for f in sorted(os.listdir(od)) if os.path.isdir(od) else ():
+        p = od + '/' + f
+        if not os.path.isfile(p) or (o and os.path.abspath(p) == os.path.abspath(o)) or f.endswith('.o'): continue
+        shutil.copyfile(p, d + '/' + f); made.append(f)
+    for f in sorted(os.listdir(w)):                         # (a compiler that names its dumps after the source alone writes them where it runs: new files there that are named like a dump)
+        p = w + '/' + f
+        if DUMP_NAME.search(f) and os.path.isfile(p) and not os.path.islink(p) and os.stat(p).st_nlink == 1 and f not in made: shutil.copyfile(p, d + '/' + f); made.append(f)
+    said = core.tc(t).last_output if hasattr(core.tc(t), 'last_output') else ''
+    if err and not said: said = err
+    if said and said.strip():
+        with open('%s/%s.log' % (d, stem), 'w', errors='replace') as fh: fh.write(said)
+    with open(keep_stamp(keep) + '.files', 'w') as fh: fh.write('\n'.join(made))
+    with open(keep_stamp(keep), 'w') as fh: fh.write(h)
+    return made
+
+OPTION_NOTE = re.compile(r'(?i)(unrecogni[sz]ed|unknown|ignoring|invalid|not supported|no such)\b.*\b(option|argument|parameter|param|switch|pass|dump)|command[- ]line')
+def option_notes(said, n=2):
+    """What a compiler that did compile said about its options -> the first n such lines ('warning: ignoring unknown option ...'):
+    extra options that are not taken leave a compile that looks like every other one, and the dump files they were given for are
+    not there."""
+    out = []
+    for l in said.splitlines():
+        l = l.strip()
+        if l and OPTION_NOTE.search(l) and l not in out: out.append(l[:200])
+    return out[:n]
+
+POOL_ROUNDS = 3         # how often the jobs a dead worker left behind are given to a new, smaller pool before each runs alone
+class PoolError(RuntimeError): pass
+
+def pool(jobs, J, fn=None, out=None):
+    """Run the jobs in J worker processes -> their results in the order of the jobs. A worker that dies (killed for memory, a crash of
+    the interpreter) breaks the whole pool of the standard library: the jobs that have no result yet are then run again in a new
+    pool with half the workers (POOL_ROUNDS times), at last one by one, each in a process of its own - so one job that kills its
+    worker costs its own result only: (None, dict(error='worker died ...')) for the compile jobs of evaluate. Results that were
+    finished are kept (and cached by evaluate), nothing is compiled twice. An exception a job raises is passed on as it is."""
     if not jobs: return []
-    with ProcessPoolExecutor(J) as ex: return list(ex.map(evaluate, jobs))
+    fn = fn or evaluate; say = out or (lambda s: print(s, file=sys.stderr))
+    core.toolchain.containers.ensure()                   # (before the workers are made: they name their containers in the session of this process, which removes what is left of it)
+    res = [None] * len(jobs); todo = list(range(len(jobs))); done = set(); j = max(1, J); rounds = 0
+    while todo:
+        alone = rounds >= POOL_ROUNDS
+        batches = [[i] for i in todo] if alone else [todo]
+        left = []
+        for batch in batches:
+            try:
+                with ProcessPoolExecutor(1 if alone else min(j, len(batch))) as ex:
+                    futs = {ex.submit(fn, jobs[i]): i for i in batch}
+                    for f in as_completed(futs):
+                        i = futs[f]
+                        try: res[i] = f.result(); done.add(i)
+                        except BrokenProcessPool: pass
+            except BrokenProcessPool: pass
+            dead = [i for i in batch if i not in done]
+            if alone:
+                for i in dead: res[i] = (None, dict(error='worker died: the process that ran this job was killed (out of memory?) - also when it ran alone')); done.add(i)
+            else: left += dead
+        if left:
+            rounds += 1; j = max(1, j // 2)
+            say('  ! a worker process died (killed - out of memory?): %d of %d job(s) have no result; running them again %s' % (
+                len(left), len(jobs), 'one by one' if rounds >= POOL_ROUNDS else 'with %d worker(s)' % j))
+        todo = left
+    return res
 
 # ---------------------------------------------------------------- baseline and the functions table
 _OCU = {}
@@ -219,9 +339,43 @@ def fill_diff_lines(t, J=8):
 # ---------------------------------------------------------------- search
 def key(r, fn):
     """(rank of a compile result - larger is better, diff lines of function fn). The rank: CU matches, diff of fn, numbered-symbol gaps,
-    functions with a line-table difference, and last the line rows that differ from the original over all functions (row_dist)."""
+    functions with a line-table difference, the line rows that differ from the original over all functions (row_dist) and last the
+    entries of the scope trees that do (scope_dist: inlined call sites, lexical blocks)."""
     fd = r.get('fdiff', {}).get(fn); d = fd[2] if fd else 10 ** 6
-    return (r['match'], -d, -r['numgap'], -r['line'], -row_dist(r)), d
+    return (r['match'], -d, -r['numgap'], -r['line'], -row_dist(r), -(scope_dist(r) or 0)), d
+
+def scope_dist(r):
+    """Entries of the scope trees of a compile result that differ from the original (inlined call sites, lexical blocks, declaration
+    lines, extents - core.scope_state), over all functions; None when the result carries no trees."""
+    sc = r.get('scopes')
+    return None if sc is None else sum(sum(v[:4]) for v in sc.values())
+
+def scopes_delta(b, r):
+    """What a candidate r does to the scope trees against the baseline b, per function
+    -> dict(known, before / after = [functions whose tree differs from the original, entries that differ],
+            worse / closer = [(function, entries before, entries after, kinds after)] for the functions that end farther from / closer
+            to the original, moved = functions with as many entries as before in another tree).
+    known is False (and the lists empty) when either result carries no trees."""
+    out = dict(known=False, before=[0, 0], after=[0, 0], worse=[], closer=[], moved=[])
+    sb, sr = b.get('scopes'), r.get('scopes')
+    if sb is None or sr is None or 'funcs' not in r: return out
+    out.update(known=True, before=[len(sb), sum(sum(v[:4]) for v in sb.values())], after=[len(sr), sum(sum(v[:4]) for v in sr.values())])
+    link = relink(b.get('funcs') or {}, r['funcs']); back = {v: k for k, v in link.items()}
+    for fr in sorted(set(sr) | {link.get(f, f) for f in sb}):
+        fb = back.get(fr, fr); x = sb.get(fb); y = sr.get(fr); nx = sum(x[:4]) if x else 0; ny = sum(y[:4]) if y else 0
+        if fb not in (b.get('funcs') or {}) or fr not in r['funcs']: continue          # a function one side alone has: nothing to compare
+        if ny > nx: out['worse'].append((fr, nx, ny, y[4]))
+        elif ny < nx: out['closer'].append((fr, nx, ny, y[4] if y else []))
+        elif x and y and x[5] != y[5]: out['moved'].append(fr)
+    return out
+
+def scopes_text(sd, r=None, n=3):
+    """scopes_delta -> one line naming the functions whose scope tree ends farther from the original (the first n), with the first line
+    of detail where the result r keeps it; '' when none does."""
+    if not sd['worse']: return ''
+    dt = (r or {}).get('scoped') or {}
+    one = lambda f, a, z, k: '%s %d -> %d%s%s' % (core.base_name(f), a, z, ' (%s)' % ', '.join(k) if k else '', (': ' + ' '.join(dt[f][0].split())) if dt.get(f) else '')
+    return '; '.join(one(*x) for x in sd['worse'][:n]) + (' … (+%d functions)' % (len(sd['worse']) - n) if len(sd['worse']) > n else '')
 
 def row_dist(r):
     """Line rows of a compile result that differ from the original: rows missing + rows the original does not have, over all functions."""
@@ -286,7 +440,8 @@ def classify(b, r, fn, touched=None):
     function newly matches (and the function diff did not shrink either) the result is 'illusory' - an effect of alignment nops /
     literal-pool alignment of the functions that follow.
     A smaller diff is 'better' only when nothing else moves away from the original - the numbered-symbol gaps, the line tables of the
-    matching functions, and the line rows of any function (rows_delta: a row of the original that is lost) - else 'mixed'."""
+    matching functions, the line rows of any function (rows_delta: a row of the original that is lost) and the scope trees of the
+    debug information (scopes_delta: an inlined call site whose call line, order or nesting moves away, a lexical block) - else 'mixed'."""
     if 'error' in r: return 'error', None
     kb, db_ = key(b, fn); kr, dr = key(r, fn)
     if r['match'] < b['match']: return 'worse', dr
@@ -294,6 +449,7 @@ def classify(b, r, fn, touched=None):
         if touched is None or touched or dr < db_: return 'better', dr
         return 'illusory', dr
     lost = rows_delta(b, r)['lost']                  # lines of the original the candidate leaves without code (also in functions that do not match: `line` counts matching functions only)
+    lost = lost or len(scopes_delta(b, r)['worse'])   # ... and functions whose inlined call sites / blocks end farther from the original (the line table does not show them)
     if dr < db_:
         return ('better' if (r['numgap'] <= b['numgap'] and r['line'] <= b['line'] and not lost) else 'mixed'), dr
     if dr == db_ and (r['numgap'] < b['numgap'] or r['line'] < b['line']) and r['numgap'] <= b['numgap'] and r['line'] <= b['line'] and not lost:
@@ -308,10 +464,14 @@ def line_judge(b, r, fn):
       code     the code is not the same any more - changed = the functions of the CU whose bytes or relocations differ ('(data)' when only
                something outside the functions does). Not a line-table candidate, whatever it does to the rows
       better   fewer rows of the line tables differ from the original over the functions of the CU whose code matches (cu_before ->
-               cu_after), no function has more differing rows than before (worse) and no line row of the original is lost in any
-               function (lost: rows_delta - what the apply path warns about)
-      mixed    the rows of the wanted function (before -> after) or of the CU get fewer, but a function gets worse or a row is lost
-      same     the same counts            worse  more rows differ
+               cu_after), no function has more differing rows than before (worse), no line row of the original is lost in any
+               function (lost: rows_delta - what the apply path warns about) and no scope tree of the debug information ends farther
+               from the original (calls_worse: scopes_delta - inlined call sites, lexical blocks); also when the rows stay as
+               they are and the scope trees come closer (calls = [entries that differ before, after] over the CU, fcalls = of
+               the wanted function)
+      mixed    the rows of the wanted function (before -> after) or of the CU get fewer, or the scope trees come closer, but a
+               function gets worse or a row is lost
+      same     the same counts            worse  more rows differ, or the same rows and a scope tree farther from the original
     fixed = the functions whose line table agrees with the original now."""
     if 'error' in r: return 'error', None
     cb = b.get('code') or {}; cr = r.get('code') or {}; fb = cb.get('funcs') or {}; fr = cr.get('funcs') or {}
@@ -320,15 +480,20 @@ def line_judge(b, r, fn):
     db_ = b.get('linedist') or {}; dr = r.get('linedist') or {}; k = verdict_in(r, fn, b)[0]
     info = dict(changed=changed, before=db_.get(fn, 0), after=dr.get(k if k is not None else fn, 0), cu_before=sum(db_.values()), cu_after=sum(dr.values()),
                 fixed=sorted(f for f in db_ if f not in dr), worse=sorted(f for f in dr if dr[f] > db_.get(f, 0)), lost=rows_delta(b, r)['lost'])
+    sd = scopes_delta(b, r); tot = lambda x, f: sum(((x.get('scopes') or {}).get(f) or [0])[:4])
+    info.update(calls=[sd['before'][1], sd['after'][1]], fcalls=[tot(b, fn), tot(r, k if k is not None else fn)], calls_worse=[x[0] for x in sd['worse']], calls_closer=[x[0] for x in sd['closer']])
     if changed: return 'code', info
-    if info['cu_after'] < info['cu_before'] and not info['worse'] and not info['lost']: return 'better', info
-    if info['cu_after'] < info['cu_before'] or info['after'] < info['before']: return 'mixed', info
-    return ('same' if dr == db_ else 'worse'), info
+    clean = not info['worse'] and not info['lost'] and not sd['worse']
+    if info['cu_after'] < info['cu_before'] and clean: return 'better', info
+    if info['cu_after'] == info['cu_before'] and sd['after'][1] < sd['before'][1] and clean: return 'better', info
+    if info['cu_after'] < info['cu_before'] or info['after'] < info['before'] or sd['closer']: return 'mixed', info
+    return ('same' if (dr == db_ and not sd['worse']) else 'worse'), info
 
 def line_key(r, info):
     """Rank of a line-table candidate (larger is better): differing rows over the CU, of the wanted function, rows of the original lost,
-    functions that got worse, and last the line rows that differ as sets over all functions (row_dist)."""
-    return (-info['cu_after'], -info['after'], -info['lost'], -len(info['worse']), -row_dist(r))
+    functions that got worse, the line rows that differ as sets over all functions (row_dist) and last the entries of the scope trees
+    that differ (inlined call sites, lexical blocks)."""
+    return (-info['cu_after'], -info['after'], -info['lost'], -len(info['worse']), -row_dist(r), -(info.get('calls') or [0, 0])[1])
 
 def gen_variants(ctx, pats=None):
     """Variants per pattern. When the same name (pattern@site) appears again the later ones get #1, #2 ... appended
@@ -439,11 +604,12 @@ def run(t, fns=None, J=12, beam=3, pats=None, quiet=False, combos=True):
         b = B[byf[fn][0]]; bd = key(b, fn)[1]
         L.sort(key=lambda x: x[0], reverse=True)
         for k, v, r, c in L[:5]:
-            rd = rows_delta(b, r)
-            print('  %-28s %-48s CU %d→%d  diff %d→%d  num %+d line %+d %s%s%s' % (
+            rd = rows_delta(b, r); sd = scopes_delta(b, r)
+            print('  %-28s %-48s CU %d→%d  diff %d→%d  num %+d line %+d %s%s%s%s' % (
                 core.base_name(fn)[:28], v.name[:48], b['match'], r['match'], bd, key(r, fn)[1],
                 r['numgap'] - b['numgap'], r['line'] - b['line'], c, ' (risky)' if getattr(v, 'risky', False) else '',
-                (' · line rows of the original lost: ' + rows_text(rd)) if rd['lost'] else ''))
+                (' · line rows of the original lost: ' + rows_text(rd)) if rd['lost'] else '',
+                (' · debug scopes farther from the original: ' + scopes_text(sd, r)) if sd['worse'] else ''))
     return good, stats, dt, len(jobs)
 
 def combine(t, files, fn, names):
@@ -469,7 +635,9 @@ def resolve(t, f):
 def fullbuild(t, root, lint=False):
     """Run the build script in root (the target directory or a copy; build settings of the target) -> matches per CU, link size, IDENTICAL.
     With lint=True the semantic state per function (audit.state_of: grade + lint A/B items) is put into res['lint'] (for the apply gate audit.gate)
-    and the line rows per CU that differ from the original into res['rows'] ({CU: dict(rows, funcs)} - rows_lost)."""
+    and the line rows per CU that differ from the original into res['rows'] ({CU: dict(rows, funcs)} - rows_lost), with the scope trees of
+    the debug information that differ ({CU: dict(..., scopes, scoped)} - scopes_state). Where the original has debug information for
+    functions res['scopes'] = {'calls': [functions, entries], 'blocks': ..., 'extents': ..., 'decls': ...} counts them over the target."""
     bd = core.C.build_dir; out = root + '/' + bd; shutil.rmtree(out, ignore_errors=True)
     B = TARGETS[t]['build']; env = core.build_env()
     fm = dict(root=root, out=bd if B['out'] == 'rel' else out)            # out='rel': a toolchain whose wrapper mounts only the current directory -> relative path
@@ -480,13 +648,21 @@ def fullbuild(t, root, lint=False):
     lib = out + '/' + core.product(t)
     if not os.path.exists(lib): return dict(error=(r.stdout + r.stderr)[-400:])
     res = dict(size=os.path.getsize(lib), identical=open(lib, 'rb').read() == open(core.orig(t), 'rb').read(), cu={})
-    tot = 0; lines = 0; num = 0; rows = {}
+    tot = 0; lines = 0; num = 0; rows = {}; sct = None
     for cu in TARGETS[t]['cus']:
         o = out + '/%s.o' % cu
-        s = core.score(t, o, cu, rownames=True if lint else None)
+        s = core.score(t, o, cu, rownames=True if lint else None, rowsig=bool(lint))
         res['cu'][cu] = (s['match'], s['total'], s['numgap'], len(s['linebad'])); tot += s['match']; lines += len(s['linebad']); num += s['numgap']
         rows[cu] = dict(rows=s['rows'], funcs=s['funcs'])
+        if 'scopes' in s:
+            rows[cu].update(scopes=s['scopes'], scoped=s['scoped'])
+            sct = core._scopes.add(sct, {k: [sum(1 for v in s['scopes'].values() if v[i]), sum(v[i] for v in s['scopes'].values())] for i, k in enumerate(core._scopes.COUNTS)})
+        if lint and 'rowsig' in s:                    # (rows_state: the rows of every function, and whether its code is the same)
+            rows[cu]['sig'] = s['rowsig']; rows[cu]['linebad'] = list(s['linebad'])
+            try: rows[cu]['code'] = core.code_state(o)['funcs']
+            except Exception: rows[cu]['code'] = {}
     res['match'] = tot; res['line'] = lines; res['numgap'] = num
+    if sct is not None: res['scopes'] = sct
     if lint: res['rows'] = rows                      # (for the apply path - rows_lost; left out of the plain result that `verify` prints)
     if lint:
         try:
@@ -507,7 +683,8 @@ def verify_copy(t, F=None, lint=False):
         else: subprocess.run(['cp', '-a', core.tdir(t), root], check=True)
         for x in core.C.verify_clean: shutil.rmtree(root + '/' + x, ignore_errors=True)
         if F:
-            for f, s in F.items(): open(core.srcroot(t, root) + '/' + f, 'w').write(s)
+            for f, s in F.items():
+                with open(core.srcroot(t, root) + '/' + f, 'w', errors='surrogateescape', newline='') as fh: fh.write(s)
         status.copy_aux(V, TARGETS[t].get('aux', ()))
         return fullbuild(t, root, lint=lint)
 
@@ -521,6 +698,51 @@ def rows_lost(b, v):
         rd = rows_delta(x, y)
         if rd['lost']: n += rd['lost']; txt.append(rows_text(rd))
     return n, '; '.join(txt)
+
+_rowkey = core.rowkey
+
+def rows_state(b, v):
+    """The line rows of every function in two full builds (fullbuild results with lint=True): before b, after v.
+    -> [dict(cu, func (symbol after), was (symbol before), before / after = rows by which the row multiset of the function differs
+    from the original's (core.bag_dist; None: the function is not there on that side), changed (its row list is another one - rows,
+    their discriminators, order or offsets), code_same (the bytes of the function and its relocations are the same before and after),
+    lost / new = rows the function had before and has no more / has now and had not, as multisets ('row' or 'row x3'))].
+    None when either build carries no row lists (a target without line tables). `line` counts the functions whose code matches the
+    original and whose table differs, rows_lost the source lines of the original that lose their code; this sees every other change
+    too: a row that moves to another line in a function whose code does not match, a discriminator, a row count."""
+    rb, rv = b.get('rows'), v.get('rows')
+    if not rb or not rv or not any('sig' in x for x in rb.values()) or not any('sig' in x for x in rv.values()): return None
+    out = []
+    for cu, x in rb.items():
+        y = rv.get(cu)
+        if not y or 'sig' not in x or 'sig' not in y: continue
+        sx, sy = x['sig'], y['sig']; cx, cy = x.get('code') or {}, y.get('code') or {}
+        link = relink(sx, sy)
+        for fb in sorted(sx):
+            fr = link.get(fb)
+            if fr is None or fr not in sy: out.append(dict(cu=cu, func=fb, was=fb, before=sx[fb]['dist'], after=None, changed=True, code_same=False, lost=[], new=[])); continue
+            p, q = sx[fb], sy[fr]; A, B = p['bag'], q['bag']
+            m = core.bag_less
+            out.append(dict(cu=cu, func=fr, was=fb, before=p['dist'], after=q['dist'], changed=p['dig'] != q['dig'], code_same=bool(cx.get(fb)) and cx.get(fb) == cy.get(fr), lost=m(A, B), new=m(B, A)))
+        for fr in sorted(set(sy) - set(link.values())): out.append(dict(cu=cu, func=fr, was=None, before=None, after=sy[fr]['dist'], changed=True, code_same=False, lost=[], new=[]))
+    return out
+
+def scopes_state(b, v):
+    """The scope trees of the debug information in two full builds (fullbuild results with lint=True): before b, after v
+    -> None when either carries none (a target whose original has no debug information), else dict(before / after = [functions whose
+    tree differs from the original, entries that differ], worse / closer = [dict(cu, func, before, after, kinds, detail[lines])] for
+    the functions that end farther from / closer to the original, moved = [dict(cu, func, n)] (as many entries, another tree))."""
+    rb, rv = b.get('rows'), v.get('rows')
+    if not rb or not rv or not any('scopes' in x for x in rb.values()) or not any('scopes' in x for x in rv.values()): return None
+    out = dict(before=[0, 0], after=[0, 0], worse=[], closer=[], moved=[])
+    for cu, x in rb.items():
+        y = rv.get(cu)
+        if not y or 'scopes' not in x or 'scopes' not in y: continue
+        sd = scopes_delta(x, y)
+        for k in ('before', 'after'): out[k] = [out[k][0] + sd[k][0], out[k][1] + sd[k][1]]
+        for k in ('worse', 'closer'): out[k] += [dict(cu=cu, func=f, before=p, after=q, kinds=ks, detail=(y.get('scoped') or {}).get(f) or []) for f, p, q, ks in sd[k]]
+        out['moved'] += [dict(cu=cu, func=f, n=sum(y['scopes'][f][:4])) for f in sd['moved']]
+    return out
 
 def lint_gate(b, v):
     """Compare the semantic state of the full builds before (b) and after (v) -> (functions that moved away [(function, new items)], number that came closer, JSON for attempts).

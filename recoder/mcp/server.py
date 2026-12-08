@@ -53,11 +53,14 @@ TOOLS = [
          description='Compare functions byte by byte, relocation aware. Give `target` (a build unit: every .o of its status build copy is compared, '
                      'rebuilt only when the sources changed) or `original` + `object` (paths of an original ELF and a rebuilt .o). `functions` limits the '
                      'comparison to those symbols. Grades: match, align (only padding differs), diff (with the offset and kind of the first difference), '
-                     'missing, extra, renum (only a clone number differs), foreign.',
+                     'missing, extra, renum (only a clone number differs), foreign. Where the original has debug information for functions each function also says how its scope tree '
+                     'differs (`scopes`: inlined call sites - call line DW_AT_call_line, order, nesting -, lexical blocks, declaration lines, extents): a matching function can differ there.',
          inputSchema=_schema(dict(target=_s('build unit / target name of the project configuration'), functions=_a('function symbols to compare (default: all)'),
                                   original=_s('path of an original ELF (instead of target)'), object=_s('path of a rebuilt .o (with original, or with target to compare one file)'),
                                   only_bad=_b('leave out matching functions'), verbose=_b('show notes (cause of align, unverified masks)'),
-                                  diff_lines=_b('add the number of differing lines of the normalised listing per function'), rebuild=_b('target form: rebuild the copy first'))),
+                                  diff_lines=_b('add per function the number of differing lines of the normalised listing (d), of branch targets that differ (bt: d 0 with bt > 0 is the same instructions in another block order - not alignment) and of literal loads in another pool slot (pool)'), rebuild=_b('target form: rebuild the copy first'),
+                                  calls=_b('list below each function the entries of its scope tree in the debug information that differ: the call line of an inlined call (original | rebuilt; paired by the offset its code begins at where the bytes of the function are the same), call order, lexical blocks, declaration lines'),
+                                  sites=_b('as calls, without a cut, and with the whole table of the inlined call sites and lexical blocks of both sides (funcs[].sites)'))),
          annotations=dict(readOnlyHint=True, openWorldHint=False)),
     dict(name='lint', title='Semantic comparison',
          description='For functions whose bytes differ: do they still do the same thing as the original? Compares strings, call targets, float and integer '
@@ -86,7 +89,7 @@ TOOLS = [
          description='Find out which branch probabilities would give the block layout of the original: in scratch copies `__builtin_expect` is put on each '
                      'conditional branch of `function` and --param builtin-expect-probability swept, then natural source forms with that effect are tried. '
                      'Diagnosis only - the markers never reach the sources; a natural form that matches can be sent with submit_patch. Compiles many variants.',
-         inputSchema=_schema(dict(target=_s('target name'), function=_s('function name'), probs=_a('probabilities to sweep, percent (default 55,65,75,85,90,95,99)', 'integer'),
+         inputSchema=_schema(dict(target=_s('target name'), function=_s('function name'), probs=_a('hit rates to sweep, percent (default 50,55,65,75,85,90,95,99; a value below 50 is the hit rate 100 - p of the other direction)', 'integer'),
                                   branches=_a('only these branch numbers', 'integer'), depth=dict(type='integer', enum=[1, 2], description='2 = also combinations of two branches (default)'),
                                   natural=_b('try natural source forms (default true)'), dump=_b('also summarise the compiler dumps (fnsplit, inline, IRA, profile_estimate)')),
                              ['target', 'function']),
@@ -143,7 +146,7 @@ def argv_for(name, a, tmp):
         return ['status'] + (_names(a['targets'], 'target') if a.get('targets') else ['--all']) + (['-v'] if a.get('verbose') else [])
     if name in ('fcmp', 'lint'):
         fl = []
-        if name == 'fcmp': fl = [f for k, f in (('only_bad', '-q'), ('verbose', '-v'), ('diff_lines', '-d'), ('rebuild', '--build')) if a.get(k)]
+        if name == 'fcmp': fl = [f for k, f in (('only_bad', '-q'), ('verbose', '-v'), ('diff_lines', '-d'), ('rebuild', '--build'), ('calls', '--calls'), ('sites', '--sites')) if a.get(k)]
         else: fl = [f for k, f in (('all_functions', '-a'), ('rebuild', '--build')) if a.get(k)] + (['-g', a['min_grade']] if a.get('min_grade') else [])
         fns = _names(a.get('functions') or [], 'function')
         if a.get('original'):

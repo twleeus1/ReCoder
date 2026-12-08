@@ -66,3 +66,31 @@ words = ["_ZNKSs7compareEPKc", "_ZNSs6assignERKSs", "_ZNSs4_Rep9_S_createEjjRKSa
 [[allow]]
 reason = "values of GCC's -mfpu option (e.g. -mfpu=vfpv3-d16)"
 words = ["vfpv3"]
+
+[[allow]]
+reason = "internal aliases the GNU C library gives its public functions (__libc_malloc, _IO_fopen, __strtol_internal, __open_nocancel ...) and its libm entry points - symbol names of every statically linked glibc program; `recoder exec` maps them to the public name"
+words = ["__access", "__calloc", "__malloc", "__cfree", "cfree", "__ceil", "__floor", "__sincos", "__closedir", "__opendir", "__readdir", "__readdir64", "__fcntl", "__fopen_internal", "__fprintf",
+         "__getpid", "__gettimeofday", "__ioctl", "__lseek", "__memcpy_arm", "__mkdir", "__nanosleep", "__open", "__poll", "__pthread_exit", "__recv", "__sleep", "__snprintf", "__sprintf",
+         "__strcasecmp", "__strncasecmp", "__strtol", "__strtoul", "__vsnprintf", "_xstat", "__cmpdf2", "__cmpsf2"]
+patterns = ["__libc_\\w+", "_IO_\\w+", "_{2,4}strto\\w+_internal", "__\\w+_nocancel", "__ieee754_\\w+", "__new_sem_\\w+"]
+
+[[allow]]
+reason = "mangled names of the members and operators of std::string in libstdc++ before GCC 5 (public C++ ABI names) - the optional cow-string model of `recoder exec` answers calls to them"
+patterns = ["_ZNK?Ss\\w+", "_ZStplIcSt11char_traitsIcESaIcEESbIT_T0_T1_E\\w+"]
+
+[[allow]]
+reason = "mnemonics of ARM VFP instructions (Arm Architecture Reference Manual) - the emulator of `recoder exec` names the instructions it models"
+words = ["vmul", "vadd", "vsub", "vdiv", "vmov", "vcmp", "vcvt", "vldr", "vstr", "vneg", "vabs", "vsqrt", "vmrs", "vpush", "vpop", "vmla", "vmls"]
+
+[[allow]]
+reason = "path of the Linux procfs file that tells free memory (proc(5)) - `recoder exec` reads it to choose how many processes to run"
+words = ["/proc/meminfo", "meminfo"]
+
+[[allow]]
+reason = "names every C++ program built with GCC and <iostream> carries: the stream objects and operators of libstdc++ (std::cout, operator<<, the ios_base initialiser), the run-time type information of the C++ ABI, the atomic helpers of libgcc (public ABI names) - in the C++ fixture of `recoder exec` and in the string-result table of its library layer"
+words = ["_ZSt4cout", "_ZNSolsEi", "_ZStL8__ioinit", "__sync_fetch_and_add_4"]
+patterns = ["_ZTVN10__cxxabiv1\\w+", "_ZNKSt1[589]basic_\\w+", "_ZNSt8ios_base\\w+", "_ZNSo\\w+"]
+
+[[allow]]
+reason = "name of a utility of the procps package (pgrep(1)) - the documentation of `recoder wait` says why a `pgrep -f` loop over command lines does not end"
+words = ["pgrep"]

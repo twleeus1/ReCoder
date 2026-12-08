@@ -59,33 +59,44 @@ def _bodies(lines, drop):
         if i not in gone: out[i] = r
     return out
 
-def strict(t, F0, F, b, v, name_of=None):
-    """F0 / F = {file: text} before / after, b / v = full-build results with the per-function state (res['lint'] of search.fullbuild).
-    -> dict(state (False = no per-function state: nothing can be judged), new_match, edited, scope_change, illusory, call_added)."""
+def src_namer(t):
+    """Symbol -> the name of its function in the source of target t (clone suffixes dropped; `Class::method` where the target has them)."""
+    import re; from . import core
+    return lambda sym: core.src_name(t, re.sub(r'\.(constprop|part|isra|clone|lto_priv)(\.\d+)?', '', sym))
+
+def edited_funcs(F0, F, linkage=False):
+    """F0 / F = {file: text} before / after -> (names of the functions whose text the edit changes - written, added or removed; blank
+    lines and pins aside -, does it change anything outside the functions (file scope: a declaration, a macro, a `#line`)).
+    linkage: functions inside `extern "C" { }` / `namespace { }` are functions too (srctext.func_spans)."""
     import difflib
     from . import srctext
-    if name_of is None:
-        import re; from . import core
-        name_of = lambda sym: core.src_name(t, re.sub(r'\.(constprop|part|isra|clone|lto_priv)(\.\d+)?', '', sym))        # state keys carry clone suffixes without their number
-    sb, sv = b.get('lint'), v.get('lint')
-    if sb is None or sv is None: return dict(state=False, new_match=[], edited=[], scope_change=False, illusory=False, call_added=[])
-    bad = {name_of(n) for n, s in sv.items() if not _ok(s)}                      # a source function is verified only when all its symbols (body, clones, pieces) are
-    okn = {name_of(n) for n, s in sv.items() if _ok(s)} - bad
-    newm = sorted({name_of(n) for n, s in sv.items() if _ok(s) and not (n in sb and _ok(sb[n]))})
-    edited = set(); scope = False
+    ed = set(); scope = False
     for f, s in F.items():
         o = F0.get(f, '')
         if o == s: continue
-        A = o.split('\n'); B = s.split('\n'); SA = srctext.func_spans(A); SB = srctext.func_spans(B)
+        A = o.split('\n'); B = s.split('\n'); SA = srctext.func_spans(A, linkage); SB = srctext.func_spans(B, linkage)
         ta = {n: A[h:k + 1] for h, hk, k, n in SA}; tb = {n: B[h:k + 1] for h, hk, k, n in SB}
         code = lambda L: [x for x in srctext._nocomment(L)]
         raw = lambda L: [x.split() for x in L if x.strip() and not x.startswith('@')]            # the text as written (strings included), blank lines and pins aside
-        edited |= {n for n in set(ta) | set(tb) if raw(ta.get(n, [])) != raw(tb.get(n, []))}
+        ed |= {n for n in set(ta) | set(tb) if raw(ta.get(n, [])) != raw(tb.get(n, []))}
         ina = {i for h, hk, k, n in SA for i in range(h, k + 1)}; inb = {i for h, hk, k, n in SB for i in range(h, k + 1)}
         CA = code(A); CB = code(B)
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes():
             if tag == 'equal': continue
             if any(i not in ina and CA[i].strip() for i in range(i1, i2)) or any(j not in inb and CB[j].strip() for j in range(j1, j2)): scope = True
+    return ed, scope
+
+def strict(t, F0, F, b, v, name_of=None):
+    """F0 / F = {file: text} before / after, b / v = full-build results with the per-function state (res['lint'] of search.fullbuild).
+    -> dict(state (False = no per-function state: nothing can be judged), new_match, edited, scope_change, illusory, call_added)."""
+    from . import srctext
+    if name_of is None: name_of = src_namer(t)          # (state keys carry clone suffixes without their number)
+    sb, sv = b.get('lint'), v.get('lint')
+    if sb is None or sv is None: return dict(state=False, new_match=[], edited=[], scope_change=False, illusory=False, call_added=[])
+    bad = {name_of(n) for n, s in sv.items() if not _ok(s)}                      # a source function is verified only when all its symbols (body, clones, pieces) are
+    okn = {name_of(n) for n, s in sv.items() if _ok(s)} - bad
+    newm = sorted({name_of(n) for n, s in sv.items() if _ok(s) and not (n in sb and _ok(sb[n]))})
+    edited, scope = edited_funcs(F0, F)
     calls = srctext.call_added({f: '\n'.join(_bodies(s.split('\n'), okn)) for f, s in F0.items() if F.get(f, s) != s},
                               {f: '\n'.join(_bodies(s.split('\n'), okn)) for f, s in F.items() if F0.get(f) != s})
     ill = bool(v.get('match', 0) > b.get('match', 0) and not (set(newm) & edited) and not scope)

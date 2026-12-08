@@ -54,6 +54,10 @@ recoder audit / prov                    반영 이력 재검사 / 출처 표시(
 `match` 바이트 일치(재배치 자리는 가리킨 대상이 같아야 함) · `align` 정렬 nop·리터럴 풀 패딩만 다름 · `diff` 명령이 다름 ·
 `missing` 원본에만 있음 · `extra` 재빌드에만 있음 · `renum` 클론 번호만 다름 · `foreign` 약한 심볼의 다른 CU 사본.
 
+**등급이 match 여도 디버그 정보까지 같은 것은 아니다.** 줄 표(`line`·`rows`)에 더해, 원본에 함수의 디버그 정보가 있으면 `.debug_info` 의 함수별 스코프 트리 —
+인라인 호출 자리(피호출 함수·호출 줄 `DW_AT_call_line`·순서·겹침), 렉시컬 블록, 선언 줄, 범위 — 도 견준다: `status` 의 `calls F/N`·`blk/d/x` 칸, `cmp <단위> -q --calls`(바이트가 같은 함수는 호출 자리를 시작 오프셋으로 짝지어 그 호출의 원본 줄을 낸다; `--sites` 는 양쪽 전체 표)
+([commands.md](commands.md) "디버그 스코프 읽는 법").
+
 ## 금지어 검사(공개 전 점검)
 ```
 recoder scrub-list <원본 바이너리 폴더> -o words.txt --common /usr/include --add i:회사이름

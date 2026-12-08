@@ -41,7 +41,8 @@ def image():
         for im in dict.fromkeys(x for x in cands if x):
             try:                                         # local images only: a name that is not there must never be fetched from a registry
                 if subprocess.run(['docker', 'image', 'inspect', im], capture_output=True, timeout=60, stdin=subprocess.DEVNULL).returncode: continue
-                r = subprocess.run(['docker', 'run', '--rm', '--pull=never', im, 'arm-linux-gnueabi-gcc-4.9', '--version'], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+                from ..toolchain import containers
+                r = containers.run(['docker', 'run', '--rm', '--pull=never', im, 'arm-linux-gnueabi-gcc-4.9', '--version'], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
             except (OSError, subprocess.TimeoutExpired): continue
             if r.returncode == 0 and BANNER in r.stdout: found = im; break
     _IMG.append(found); return found

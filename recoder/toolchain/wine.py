@@ -3,9 +3,11 @@
 WineDocker  runs `wine <exe> <args...>` in a Docker image that contains Wine. The work directory is mounted at the container's
             mount path and compiled there with relative paths. exe is a Windows path template with a {tool} placeholder
             (e.g. 'c:\\tc\\bin\\arm-linux-gnueabihf-{tool}.exe').
-WineScript  calls an existing wrapper script as is: `<script> <tool> <args...>`, current directory = work directory."""
+WineScript  calls an existing wrapper script as is: `<script> <tool> <args...>`, current directory = work directory.
+The containers are named (containers.py): WineDocker names its own, a container the wrapper script of WineScript starts is named by the shim on PATH."""
 import os, shlex, subprocess
 from .base import Toolchain
+from . import containers
 
 class _Flat(Toolchain):
     """All paths are relative to the work directory; the options are the single `flags` line of the target."""
@@ -27,7 +29,7 @@ class WineDocker(_Flat):
         for v in self.volumes: d += ['-v', v]
         return d + ['-v', '%s:%s' % (w, self.mount), '-w', self.mount, self.image, 'wine', self.exe.replace('{tool}', tool)] + rest
     def run(self, T, w, cmd):
-        return subprocess.run(self.argv(T, w, cmd), cwd=w, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
+        return containers.run(self.argv(T, w, cmd), cwd=w, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)      # (a named container - containers.py)
     def describe(self):
         d = Toolchain.describe(self); d['image'] = self.image; d['exe'] = self.exe; return d
 
@@ -37,7 +39,7 @@ class WineScript(_Flat):
         kw['caps'] = dict(dict(expect_prob=False), **(kw.get('caps') or {}))
         Toolchain.__init__(self, name, cc, cxx, **kw); self.script = script; self.env = env or {}
     def run(self, T, w, cmd):
-        env = dict(os.environ); env.update(self.env)
+        env = containers.child_env(); env.update(self.env)             # (a `docker run` of the wrapper script gets a name through the shim on PATH - containers.py)
         return subprocess.run([self.script] + shlex.split(cmd), cwd=w, env=env, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
     def describe(self):
         d = Toolchain.describe(self); d['script'] = self.script; return d

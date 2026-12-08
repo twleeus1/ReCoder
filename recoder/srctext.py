@@ -28,32 +28,58 @@ def _strip(line):
     line = re.sub(r"'(\\.|[^'\\])*'", lambda m: "'" + ' ' * (len(m.group(0)) - 2) + "'", line)
     return re.sub(r'//.*', '', line)
 
+_CTOK = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//.*|/\*.*?\*/|/\*.*''')
+def code_text(line, inc=False):
+    """One line as the compiler reads it, for counting brackets: strings and character constants blanked (their quotes stay), `//`
+    and `/* */` comments left out - read from left to right, so that a quote or a brace inside a comment, `//` inside a `/* */`
+    comment and a `"` inside a character constant are what they are. inc: the line begins inside a `/* */` comment an earlier
+    line opened. -> (text, whether a `/* */` comment is still open at the end of the line)."""
+    if inc:
+        j = line.find('*/')
+        if j < 0: return '', True
+        line = line[j + 2:]
+    if '/' not in line and '"' not in line and "'" not in line: return line, False
+    st = [False]
+    def rp(m):
+        t = m.group(0)
+        if t[0] in '"\'': return t[0] + ' ' * (len(t) - 2) + t[0]
+        if t[1] == '*' and not (len(t) >= 4 and t.endswith('*/')): st[0] = True
+        return ' ' if t[1] == '*' else ''
+    return _CTOK.sub(rp, line), st[0]
+
 def find_func(lines, name):
-    """Function definition in lines as [start, end] (0-based, end inclusive), or None."""
+    """Function definition in lines as [start, end] (0-based, end inclusive), or None. Brackets inside strings, character constants
+    and comments - also a `/* */` comment, on one line or over several - do not count."""
     nrx = r'\s*::\s*'.join(re.escape(x) for x in name.split('::')) if '::' in name else re.escape(name)
     pat = re.compile(r'^(?![\s#@/{}]).*(?<![\w~])%s\s*\(' % nrx) if '::' in name else re.compile(r'^(?![\s#@/{}]).*(?<![\w:])%s\s*\(' % nrx)      # the definition of a qualified name (Class::name) is looked up by the qualified name only
     for i, l in enumerate(lines):
         if not pat.match(l): continue
         # is it a definition: '{' comes before the next ';'
-        j = i; depth = 0; found = None
+        j = i; depth = 0; found = None; inc = False; pos = 0
         while j < len(lines) and j < i + 15:
-            s = _strip(lines[j]) if not lines[j].startswith('@') else ''
-            if j == i: s = s[re.search(nrx, s).start():] if '::' in name else s[s.index(name):]
-            for ch in s:
+            s, still = code_text(lines[j], inc) if not lines[j].startswith('@') else ('', inc)
+            if j == i:
+                m = re.search(nrx, s) if '::' in name else re.search(r'(?<![\w:])%s\s*\(' % nrx, s)
+                if m is None: break                         # (the name stands in a string or a comment of this line only)
+                s = s[m.start():]
+            pos = 0
+            for pos, ch in enumerate(s):
                 if ch == '(': depth += 1
                 elif ch == ')': depth -= 1
                 elif ch == ';' and depth == 0: found = 'proto'; break
                 elif ch == '{' and depth == 0: found = 'def'; break
             if found: break
-            j += 1
+            inc = still; j += 1
         if found != 'def': continue
-        d = 0; k = j; started = False
+        d = 0; k = j; started = False; s = s[pos:]; inc = still      # (from the opening brace on: the rest of its line, then line by line with the state of the comments)
         while k < len(lines):
-            if not lines[k].startswith('@'):
-                for ch in _strip(lines[k]):
-                    if ch == '{': d += 1; started = True
-                    elif ch == '}': d -= 1
-                if started and d == 0: return (i, k)
+            if k > j:
+                if lines[k].startswith('@'): k += 1; continue
+                s, inc = code_text(lines[k], inc)
+            for ch in s:
+                if ch == '{': d += 1; started = True
+                elif ch == '}': d -= 1
+            if started and d == 0: return (i, k)
             k += 1
     return None
 
@@ -63,15 +89,7 @@ def _nocomment(lines):
     out = []; inc = False
     for l in lines:
         if l.startswith('@'): out.append(''); continue
-        s = _strip(l); r = ''; i = 0
-        while i < len(s):
-            if inc:
-                j = s.find('*/', i)
-                if j < 0: i = len(s)
-                else: inc = False; i = j + 2
-            elif s.startswith('/*', i): inc = True; i += 2
-            else: r += s[i]; i += 1
-        out.append(r)
+        s, inc = code_text(l, inc); out.append(s)
     return out
 
 def _head_name(text):
@@ -88,19 +106,26 @@ def _head_name(text):
                 return m.group(1) if m else None
     return None
 
-def func_spans(lines):
+_LINKAGE = re.compile(r'^\s*(?:extern\s*"[^"]*"|(?:inline\s+)?namespace(?:\s+[\w:]+)?)\s*$')
+
+def func_spans(lines, linkage=False):
     """Every function definition at file scope -> [(first line of the header, line of the opening brace, last line, name)] (0-based, inclusive).
-    Blocks that are not functions (struct / enum / initialisers) and preprocessor lines are skipped; class bodies are not looked into."""
-    S = _nocomment(lines); out = []; depth = 0; head = None; open_at = None; cont = False
+    Blocks that are not functions (struct / enum / initialisers) and preprocessor lines are skipped; class bodies are not looked into.
+    linkage: the braces of `extern "C" { ... }` and `namespace X { ... }` are no blocks - the functions inside them are at file scope
+    too (a header wrapped in `extern "C"` has all its inline functions there)."""
+    S = _nocomment(lines); out = []; depth = 0; head = None; open_at = None; cont = False; wraps = 0
     for k, s in enumerate(S):
         if cont or s.lstrip().startswith('#'):
             cont = s.rstrip().endswith('\\'); continue
         if depth == 0 and head is None and s.strip(): head = k
         for n, ch in enumerate(s):
             if ch == '{':
+                if depth == 0 and linkage and _LINKAGE.match(' '.join(S[(head if head is not None else k):k] + [s[:n]])):
+                    wraps += 1; head = None; continue
                 if depth == 0: open_at = (k, n)
                 depth += 1
             elif ch == '}':
+                if depth == 0 and wraps: wraps -= 1; head = None; continue
                 depth -= 1
                 if depth == 0 and open_at is not None:
                     hk, hn = open_at; h0 = head if head is not None else hk
@@ -582,6 +607,36 @@ def presumed(lines, phys=None):
         if m:
             d = int(m.group(1)) - (g + 1)
             if m.group(2) is not None: f = m.group(2).replace('\\', '/').split('/')[-1]
+    return out
+
+def line_drift(lines, lm):
+    """`#line` directives that are still in force where a pin says which line it is. lines = the text of an edited file with '@N' pins,
+    lm = its LineMap. The text behind a pin '@N' is line N of the generated file; a `#line` in front of it that renumbers the lines
+    (the usual use: a copy of a function given the line numbers of another place) has to be ended by a `#line` that names the real
+    line again - else the compiler counts on from the wrong number and every row behind it, in the functions that follow too, is that
+    many lines off, with no change of code to show it.
+    -> [dict(line = the directive's line in the edited file (1-based), text, pin = N of the first pin it is still in force at, at = the
+    edited-file line of the pinned text, counted = (file, line) the compiler counts there, off = lines it is off (None: another file),
+    pins = how many pins it crosses, until = the edited-file line of the next directive - where the stretch it renumbers ends - or
+    None when it runs to the end of the file)] - one entry per directive. A text the generator rejects (lm.exact False) is not judged.
+    The source alone cannot say which of the two numbers is meant: a stretch may be renumbered on purpose and its pins written as
+    lines of the generated file (the directive lines themselves take up lines there). Whether the compiler's count is the one of
+    the original is a question for the line table of a build (cli._drift_verdict)."""
+    if not lm.exact: return []
+    S = _nocomment(lines); out = []; last = None; hit = {}
+    for i, l in enumerate(lines):
+        if S[i].lstrip().startswith('#') and _LINE_DIR.match(l):
+            if last in hit: hit[last]['until'] = i + 1
+            last = i; continue
+        if not l.startswith('@'): continue
+        try: n = int(l[1:].split()[0])
+        except (ValueError, IndexError): continue
+        j = next((k for k in range(i + 1, len(lines)) if not lines[k].startswith('@') and lm.gen[k] is not None), None)
+        if j is None or lm.gen[j] != n or last is None: continue
+        c = lm.cc[j]
+        if c == (lm.name, n): continue
+        if last in hit: hit[last]['pins'] += 1; continue
+        hit[last] = dict(line=last + 1, text=lines[last].strip(), pin=n, at=j + 1, counted=c, off=(c[1] - n) if c[0] == lm.name else None, pins=1, until=None); out.append(hit[last])
     return out
 
 class LineMap:

@@ -24,6 +24,7 @@
 ## [paths] (선택)
 `search` `status` `stage3` `audit` `backups` `tests_tmp` — 기본값은 `scratch` 아래. 환경 변수 `RECODER_DB` `RECODER_SCRATCH` `RECODER_SEARCH`
 `RECODER_STATUS` `RECODER_STAGE` `RECODER_AUDIT` `RECODER_BACKUPS` `RECODER_TESTTMP` 가 설정보다 앞선다.
+`RECODER_CONTAINER_PREFIX`(기본 `recoder_`)는 recoder 아래에서 뜨는 Docker 컨테이너 이름의 접두어다 — 작업마다 따로 주면 그 작업의 컨테이너만 골라 볼 수 있다([commands.md](commands.md) "컨테이너 이름").
 
 ## [tools] (선택)
 `ld`(줄 표 비교를 위한 `.o` 임시 링크용 ARM 크로스 링커), `readelf`, `nm`.
@@ -59,7 +60,7 @@
 | `prep` | 작업 폴더에 미리 복사할 것 `[[원본 경로, 상대 경로], …]`(툴체인 밖 머리 파일 등) |
 | `build` | 전체 빌드 방법 `{ cmd = ["sh", "{root}/build.sh"], env = { OUT = "{out}" }, cwd = "{root}", out = "abs"|"rel" }` |
 | `aux` | 빌드 스크립트가 부르는 다른 대상의 파일(`sources` 기준 상대 경로) — 사본에 같이 둔다 |
-| `features` | `lines`(줄 표 비교), `numgap`(번호 심볼 간격: true·`"order"`=함수 순서·false), `dwarf`(원본에 CU 정보), `weakpass`, `thumb_lines` |
+| `features` | `lines`(줄 표 비교), `numgap`(번호 심볼 간격: true·`"order"`=함수 순서·false), `dwarf`(원본에 CU 정보), `weakpass`, `thumb_lines`, `scopes`(디버그 스코프 비교 — 인라인 호출 줄·렉시컬 블록; 기본 켬, 원본에 함수의 디버그 정보가 없으면 저절로 꺼짐. 보고 단위는 `[unit.<이름>] scopes = false`) |
 | `cxxnames` | 맹글 이름을 `Class::method` 로 풀어 소스에서 찾는다 |
 | `line_defsym` | 줄 표 비교용 임시 링크에 넘길 `이름=값` |
 | `audit` | `false` 면 `audit` 기본 목록에서 뺀다 |
@@ -68,10 +69,53 @@
 `label`, `dir`, `cmd`, `env`(값에 `{root}`), `prod = [[원본 파일, 산출물 상대 경로], …]`(필수), `objs`(`.o` glob — 없으면 링크본끼리 비교),
 `clean`, `done`(원본과 같아진 단위: SHA 불일치면 경고), `split`(산출물마다 한 줄로 보고), `subdirs`, `aux`, `mode`. 적은 순서가 보고 순서다.
 
+## [exec] — 실행 대조(`recoder exec`)
+| 키 | 뜻 |
+|---|---|
+| `worlds`, `time`, `steps`, `seed` | 함수당 세계 수(기본 500)·초(기본 60, 0 = 무제한)·한 실행의 명령 수(기본 200000)·세계 생성 씨앗 |
+| `mem`, `stack`, `heap`, `events` | 프로세스당 메모리 상한 MB(기본 2048 + 두 파일의 주소 공간), 에뮬레이터 스택·힙 바이트, 한 실행의 사건 수 상한 |
+| `ctx`, `struct` | 세계 블록 인자(`ctx`)·값 전달 구조체(`v`)의 기본 크기(기본 0x4000) |
+| `protos` | 원형을 읽을 소스·머리 파일 glob 목록(`{target}` = 단위 폴더 이름). 인자 종류(문자열·포인터·실수·64비트·`char **`)와 반환 종류, 가변 인자의 형식 자리를 얻는다 |
+| `nargs`, `format` | `{함수 = 인자 워드 수}`, `{함수 = 형식 문자열 인자 번호}` — 원형이 없는 바깥 호출용. `ioctl`·`fcntl` 은 기본이 3워드에 셋째는 "남은 값일 수 있음"(그 워드만 다르면 `arity`)이다 — 프로젝트의 호출이 모두 셋째 인자를 넘기면 `nargs = { ioctl = 3 }` 으로 전부 인자로 견준다 |
+| `values`, `strings`, `alloc` | 스텁 반환 범위 `{함수 = [값…]}`, 문자열을 돌려주는 함수 `{함수 = ["글", …]}`, 할당자 `{함수 = 크기 인자 번호}` |
+| `noreturn`, `nofill`, `pure`, `stub` | 돌아오지 않는 함수, 출력 인자를 채우지 않을 함수, 사건으로 치지 않을 함수, 모델 대신 스텁으로 답할 라이브러리 함수 |
+| `words` | 문자열 인자·`argv` 낱말에 더할 프로젝트 낱말 |
+| `models` | 선택 모델(`"cow-string"`: GCC 5 앞 libstdc++ 의 COW `std::string`) |
+| `stop_at` | `["이름[:N]", …]` — 그 함수의 N 번째 호출(기본 첫 번째)에서 실행을 정상 끝으로 끝냄(끝나지 않는 함수: `["sleep:1"]`). 보통 `[[exec.func]]` 에 둔다 |
+| `weak` | 덮개가 이 % 미만이면 결과에 `WEAK` 표시(기본 30) |
+
+함수 이름을 키로 받는 항목(`values`·`strings`·`alloc`·`noreturn`·`nofill`·`pure`·`stub`·`stop_at`, 훅의 `rets`)은 별칭·fortify 꼴에도 적용된다
+(`read` → `__read`·`__read_chk`, `poll` → `__poll_chk`). `nargs`·`format` 은 인자 배치가 다르므로 적은 이름에만 적용된다.
+
+`[[exec.func]]` — 함수별 설정(여러 개; 맞는 항목을 차례로 적용, 뒤가 앞을 덮고 명령줄이 마지막):
+`target = ["app*"]`(단위 패턴), `match = ["parse_*"]`(심볼·소스 이름 패턴), `args = "argc argv ctx:0x9000"`, `follow`, `init`, `plant`, `returns`, `dump`,
+`ret`, `hook = "tools/exec/parse.py"`(프로젝트 기준 경로), `hook_args = { cls = "B" }`(훅 파일이 전역 `HOOK` 으로 받는 값 — `func`·`name`·`target` 은 늘 들어 있음),
+`stop_at = ["sleep:1"]`, `heap = 0x4000000`, 그리고 위 표의 키(`worlds`·`steps`·`time`·`ctx`·`struct`·`nargs`·`values` …).
+이 항목들이 **등록된 구동기**다: `recoder exec <단위>` 뿐 아니라 파일 꼴(`recoder exec <원본 ELF> --rebuilt <파일>`)도 원본이 그 단위의 것이면(같은 파일·같은 바이트, 또는
+`--target 단위`) 쓴다. 명령줄 `--hook` 은 그 훅이 맡은 함수에만 덧씌우고(`이름=파일`·훅 파일의 `HOOK_FOR = […]`·명령줄에 적은 함수) 나머지 함수는 등록된 그대로 돈다;
+`--no-registered` 는 `[[exec.func]]` 를 쓰지 않는다(`[exec]` 본문은 그대로). 여러 함수가 쓰는 훅 파일에는 `HOOK_FOR = ["parse_*", "key_event"]` 를 적어 두면 `--hook 파일` 만으로 그 함수에만 붙는다.
+
+```toml
+[exec]
+protos = ["src/{target}/*.h", "src/{target}/*.c"]
+format = { log_msg = 2 }
+values = { probe_level = [-1, 0, 1, 2] }
+[[exec.func]]
+match = ["*_cmd"]
+args = "argc argv ctx:0x2000"
+[[exec.func]]
+target = ["app"]
+match = ["key_event"]
+hook = "tools/exec/key_event.py"      # args(E, world) 가 사건열(인자 목록의 목록)을 돌려준다
+```
+
 ## 그 밖
 * `[families]` — crossport 묶음 `{이름 = [대상…]}`(같은 소스를 쓰는 판끼리).
+* `[crossport]` — 옮긴 줄의 주석 가운데 **원천 판 원본을 근거로 든 것**(오프셋 `+0x1c`·주소·명령 인용·낱말 `original`)의 처리: `evidence = "mark"`(기본 — 후보와
+  패치의 그 주석 머리에 표시를 단다: `/* [evidence of app_v1] original +0x1c … */`) `| "drop"`(그 주석을 뺀다) `| "keep"`(그대로), `evidence_mark = "evidence of {source}"`
+  (표시 글, `{source}` = 원천 대상), `evidence_words = ["원본"]`(근거 주석으로 볼 낱말·정규식 추가). 표시가 붙은 주석은 다음 실행에서 원천의 주석과 같은 글로 본다.
 * `[[rule]]` — 스킬 문서에 있어야 하는 규칙 `id`, `text`.
-* `[diag] markers` — 반영 경로에서 거부할 진단 표기. `[probe] probs, max_branch, max_combo`(두 분기 조합 단계의 컴파일 수 상한, 기본 240).
+* `[diag] markers` — 반영 경로에서 거부할 진단 표기. `[probe] probs`(적중률 격자, 기본 `50,55,65,75,85,90,95,99` — 방향 0/1 로 참 1~99 %, 50 은 한 번; 50 아래 값은 100−p 로 접는다. 적어 둔 격자에 50 이 없으면 probe 가 알린다)`, max_branch, max_combo`(두 분기 조합 단계의 컴파일 수 상한, 기본 240).
 * `[provenance]` — `keywords`(추정 표시 정규식), `noise`, `dead`, `placeholder`(자리표시 선언 접두어), `docs`(추정 기록 문서), `stop_names`, `skip`, `src_ext`, `subdirs`.
 * `[patterns.<패턴 이름>]` — 패턴별 옵션(예: `[patterns.ioctl_struct] helper_prefixes = ["drv_"]` — 호출되지 않아도 함께 바꿀 헬퍼 접두어).
 * `[knowledge] files` — 프로젝트 쪽 패턴 지식 TOML(패키지의 `knowledge/*.toml` 에 더하고, 같은 이름은 덮어쓴다). 항목: `name, kind, cause, evidence, gcc, arch, source`.

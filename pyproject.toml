@@ -25,8 +25,12 @@ classifiers = [
 [project.scripts]
 recoder = "recoder.cli:main"
 
+[project.optional-dependencies]
+# `recoder exec` (the emulator) needs nothing beyond the dependencies above; the extra names what it uses for installations that select by feature
+exec = ["capstone>=5.0", "pyelftools>=0.30"]
+
 [tool.setuptools]
 packages = ["recoder", "recoder.toolchain", "recoder.tools", "recoder.tests", "recoder.mcp"]
 
 [tool.setuptools.package-data]
-recoder = ["db/*.sql", "knowledge/*.toml", "tests/fixtures/demo/*", "tests/fixtures/paths/*", "tests/fixtures/regs/*", "tests/fixtures/cand/*", "tests/fixtures/wide/*", "tests/fixtures/vsrc/*"]
+recoder = ["db/*.sql", "knowledge/*.toml", "tests/fixtures/demo/*", "tests/fixtures/paths/*", "tests/fixtures/regs/*", "tests/fixtures/cand/*", "tests/fixtures/wide/*", "tests/fixtures/vsrc/*", "tests/fixtures/edges/*", "tests/fixtures/argw/*", "tests/fixtures/slots/*", "tests/fixtures/exec/*", "tests/fixtures/order/*", "tests/fixtures/scopes/*"]

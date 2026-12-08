@@ -13,6 +13,7 @@ entry) and the values of the [vars] table (a [vars] value can be overridden per 
   [unit.<name>]       unit of the full build / SHA report (status)
   [families]  crossport groups          [[rule]]  rules for the skill documents
   [probe] [diag] [provenance] [tests] [scrub] [knowledge]
+  [exec] and [[exec.func]]   settings and per-function drivers of `recoder exec` (read by execcmp.options from the raw table)
 The keys are described in docs/ko/config.md (Korean) and README.md."""
 import os, re, fnmatch, tomllib
 
@@ -21,7 +22,7 @@ ENV_VAR = 'RECODER_VAR_'
 NAME = 'recoder.toml'
 
 DEFAULT_DIAG = ('__builtin_expect', '__builtin_expect_with_probability', 'RECODER_PROBE', 'builtin-expect-probability')
-DEFAULT_PROBS = (55, 65, 75, 85, 90, 95, 99)       # values for --param builtin-expect-probability (with direction 0/1 they cover 1..99 %)
+DEFAULT_PROBS = (50, 55, 65, 75, 85, 90, 95, 99)   # hit rates for --param builtin-expect-probability: with the two directions of a marker they cover 1..99 %, 50 once (no direction)
 DEFAULT_RULES = (
     ('behavior-check', 'check that behaviour is unchanged before applying (lint semantic check passes, no added calls)'),
     ('no-diag-markers', 'diagnostic markers (__builtin_expect, --param) only in scratch copies - never applied'),

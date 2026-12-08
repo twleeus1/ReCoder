@@ -1,6 +1,8 @@
 """`recoder status --all`: build every report unit of the configuration ([unit.*]) in a copy -> record SHA equality and the grade
 counts (fcmp) per CU in the DB (status table) and warn when something got worse than the previous record. The source tree is
-only read (builds happen in copies; products live below the status work directory of the configuration)."""
+only read (builds happen in copies; products live below the status work directory of the configuration).
+Where the original has debug information for functions the scope trees are compared too (scopes.py: inlined call sites with their
+call lines, lexical blocks, declaration lines, extents - what the line table does not show) and counted in the record."""
 import os, sys, re, json, glob, time, shutil, hashlib, subprocess
 from concurrent.futures import ThreadPoolExecutor
 from . import core
@@ -63,13 +65,14 @@ def copy_lock(t):
     return core.lock('%s/locks/%s.lock' % (ST, t['name']))
 
 _IN_USE = [None]
-def use_copy(t, exclusive=False):
+def use_copy(t, exclusive=False, on_wait=None):
     """Take the lock of the build copy of unit t and keep it while this process works with the copy - until it asks for another unit or
-    ends. exclusive: to check whether the copy is stale and rebuild it; shared: to read the products. A process holds the copy of one
-    unit at a time (the previous one is let go first), so two processes never wait for each other."""
+    ends. exclusive: to rebuild the copy; shared: to read the products and to check whether the copy is stale (readers run side by
+    side, nobody rebuilds meanwhile). A process holds the copy of one unit at a time (the previous one is let go first), so two
+    processes never wait for each other. on_wait(): called when the lock is not free at once (see core.Lock.acquire)."""
     L = copy_lock(t)
     if _IN_USE[0] is not None and _IN_USE[0] is not L: _IN_USE[0].release()
-    _IN_USE[0] = L; L.acquire(shared=not exclusive); L.keep = True
+    _IN_USE[0] = L; L.acquire(shared=not exclusive, on_wait=on_wait); L.keep = True
     return L
 
 def build(t, log=None):
@@ -105,17 +108,25 @@ def _target_missing(O, rows, have):
         out.append(n)
     return sorted(set(out))
 
+def _dnote(x):
+    """What `status -v` adds to the first difference of a function that differs: the diff line count d and the branch targets that
+    differ bt (fcmp.body_diff), with the sentence for it when the instructions are the same - d0 with bt > 0 is another block order."""
+    if x.get('grade') != 'diff' or 'diff' not in x: return ''
+    s = '  d%d bt%d' % (x['diff'], x.get('bt', 0)) + (' pool%d' % x['pool'] if x.get('pool') else '')
+    return s + (' {%s}' % x['layout'] if x.get('layout') and (not x['diff'] or x.get('bt_swap')) else '')
+
 def grade(t, origf, prodrel, root=None):
-    """Grade counts per CU of one report unit. -> dict(total={...}, cu={CU: {...}}, unver, bad=[(CU, function, grade, note)])"""
-    from . import fcmp
+    """Grade counts per CU of one report unit. -> dict(total={...}, cu={CU: {...}}, unver, bad=[(CU, function, grade, note)],
+    scopes = None | dict(total = scopes.totals over the unit, cu = {CU: totals}, paired, bad = [(CU, function, grade, brief, [detail lines])]))"""
+    from . import fcmp, scopes
     root = root or root_of(t); orig = EB + '/' + origf
-    tot = {k: 0 for k in KEYS}; cu = {}; bad = []; unver = 0; rows = []; have = set()
+    tot = {k: 0 for k in KEYS}; cu = {}; bad = []; unver = 0; rows = []; have = set(); res = []
     objs = objs_of(t, root) if t.get('objs') else [root + '/' + prodrel]       # a unit without .o files: linked file against linked file
     O = fcmp.load(orig)
     for o in objs:
-        r = fcmp.compare_obj(orig, o); R = fcmp.load(o)
+        r = fcmp.compare_obj(orig, o, diff=True); R = fcmp.load(o)
         name = os.path.basename(o)[:-2] if o.endswith('.o') else os.path.basename(o)
-        cu[name] = {k: r['count'][k] for k in KEYS}; unver += r['unver']
+        cu[name] = {k: r['count'][k] for k in KEYS}; unver += r['unver']; res.append((name, o, r))
         for k in KEYS: tot[k] += r['count'][k]
         for x in r['funcs']:
             g = 'foreign' if x.get('foreign') else ('renum' if x['renum'] else x['grade'])
@@ -124,7 +135,7 @@ def grade(t, origf, prodrel, root=None):
                 x['main'] = not sn.startswith(('.text.startup', '.text.unlikely', '.text.exit', '.text.hot'))
                 have.add(fcmp.nclone(x['name'])); x['weaksym'] = R.syms[x['si']][5] == 'STB_WEAK'; x['cuname'] = name
             x['_cu'] = name; rows.append(x)
-            if g in ('align', 'diff', 'missing', 'renum'): bad.append((name, x['name'], g, x.get('note') or (('@+0x%x %s' % (x['at'], x['why'])) if x.get('at') is not None else '')))
+            if g in ('align', 'diff', 'missing', 'renum'): bad.append((name, x['name'], g, (x.get('note') or (('@+0x%x %s' % (x['at'], x['why'])) if x.get('at') is not None else '')) + _dnote(x)))
     # weak symbols (the linker keeps one copy): when the copy of another CU matches the original, the mismatch of this CU is a 'foreign copy'
     okw = {x['name'] for x in rows if x['grade'] in ('match', 'align')}
     for x in rows:
@@ -139,9 +150,19 @@ def grade(t, origf, prodrel, root=None):
         ms = _target_missing(O, rows, have)
         tot['missing'] += len(ms); bad += [('(target)', n, 'missing', 'inside the user-code range of the original but in no .o') for n in ms]
         if ms: cu['(missing from the whole target)'] = dict({k: 0 for k in KEYS}, missing=len(ms))
+    sc = None                                              # the scope trees of the debug information (after the weak symbols are sorted out: a foreign copy is not compared)
+    if t.get('scopes', True):                              # (a unit can switch the comparison off: scopes = false)
+        for name, o, r in res:
+            try: x = scopes.compare(orig, o, r)
+            except Exception as e: x = None; sc = sc or dict(total=None, cu={}, paired=0, bad=[]); sc['error'] = repr(e)[:160]
+            if x is None: continue
+            sc = sc or dict(total=None, cu={}, paired=0, bad=[]); T = scopes.totals(x['funcs']); sc['total'] = scopes.add(sc['total'], T); sc['paired'] += x['paired']
+            if any(v[0] for v in T.values()): sc['cu'][name] = T
+            sc['bad'] += [(name, f, d['grade'], scopes.brief(d), scopes.lines(d, head=False)) for f, d in sorted(x['funcs'].items())]
+        if sc is not None and sc['total'] is None: sc = None
     funcs = [(x.get('cuname') or x.get('_cu') or '', x['name'], 'foreign' if x.get('foreign') else ('renum' if x['renum'] else x['grade']), x.get('osize'), x.get('rsize')) for x in rows]
     funcs += [('(target)', n, 'missing', None, None) for n in (ms if (t.get('objs') and not O.rel and not getattr(O, '_cu_dwarf', False)) else [])]
-    return dict(total=tot, cu=cu, unver=unver, bad=bad, funcs=funcs)
+    return dict(total=tot, cu=cu, unver=unver, bad=bad, funcs=funcs, scopes=sc)
 
 SCHEMA = core.SCHEMA
 
@@ -164,6 +185,9 @@ def worse(prev, cur):
         for n, v in cur['cu'].items():
             q = prev['cu'].get(n)
             if q and (v.get('match', 0) + v.get('align', 0) < q.get('match', 0) + q.get('align', 0)): w.append('CU %s match+align %d → %d' % (n, q.get('match', 0) + q.get('align', 0), v.get('match', 0) + v.get('align', 0)))
+        ps, cs = p.get('scopes'), c.get('scopes')          # the scope trees of the debug information: entries that differ from the original, per kind
+        for k, what in (('calls', 'inline call sites that differ (call line, order, nesting)'), ('blocks', 'lexical blocks that differ'), ('decls', 'declaration lines that differ'), ('extents', 'inline / block extents that differ')):
+            if ps and cs and cs[k][1] > ps[k][1]: w.append('%s %d → %d' % (what, ps[k][1], cs[k][1]))
     return w
 
 def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
@@ -186,6 +210,10 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
             cur['sha_ok'] = int(sha(prod) == sha(orig)); cur['rsize'] = os.path.getsize(prod)
             try:
                 g = grade(t, origf, prodrel, root); cur['total'] = g['total']; cur['cu'] = g['cu']; cur['bad'] = g['bad']; cur['unver'] = g['unver']; cur['funcs'] = g['funcs']
+                if g.get('scopes'):                         # (kept in the record with the grade counts: total['scopes'], and per CU where something differs)
+                    cur['scopes'] = g['scopes']; cur['total']['scopes'] = g['scopes']['total']
+                    for n_, T in g['scopes']['cu'].items():
+                        if n_ in cur['cu']: cur['cu'][n_]['scopes'] = T
             except Exception as e:
                 note = 'comparison error: %r' % (e,)
         else:
@@ -204,24 +232,40 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
     return rows, warns
 
 def table(rows, verbose=False):
-    L = ['%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s  %-16s %s' % ('target', 'state', 'SHA', 'match', 'align', 'diff', 'missing', 'renum', 'foreign', 'extra', 'prov confirmed/bytes/unverified', 'vs previous')]
+    from . import scopes
+    L = ['%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s  %-16s %s' % ('target', 'state', 'SHA', 'match', 'align', 'diff', 'missing', 'renum', 'foreign', 'extra', 'calls', 'blk/d/x', 'prov confirmed/bytes/unverified', 'vs previous')]
     try: from . import prov
     except Exception: prov = None
     for key, label, done, cur, prev, note in rows:
         c = cur['total']; d = ''
         if prev and prev['total'] and c:
             dd = ['%s%+d' % (k, c.get(k, 0) - prev['total'].get(k, 0)) for k in ('match', 'align', 'diff', 'missing') if c.get(k, 0) != prev['total'].get(k, 0)]
+            ps, cs = prev['total'].get('scopes'), c.get('scopes')
+            if ps and cs: dd += ['%s%+d' % (k, cs[k][1] - ps[k][1]) for k in scopes.COUNTS if cs[k][1] != ps[k][1]]
             if bool(prev['sha_ok']) != bool(cur['sha_ok']): dd.append('SHA changed')
             d = ' '.join(dd) or 'same'
         elif prev is None: d = '(first record)'
         elif prev is False: d = ''
-        L.append('%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s  %-16s %s%s' % (label, 'done' if done else 'wip', ('same' if cur['sha_ok'] else 'DIFF') if cur['built'] else 'no-build',
-                 c.get('match', '-'), c.get('align', '-'), c.get('diff', '-'), c.get('missing', '-'), c.get('renum', '-'), c.get('foreign', '-'), c.get('extra', '-'),
-                 (prov.short(key) if prov else '') or '-', d, ('  ' + note) if note else ''))
+        L.append('%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s  %-16s %s%s' % ((label, 'done' if done else 'wip', ('same' if cur['sha_ok'] else 'DIFF') if cur['built'] else 'no-build',
+                 c.get('match', '-'), c.get('align', '-'), c.get('diff', '-'), c.get('missing', '-'), c.get('renum', '-'), c.get('foreign', '-'), c.get('extra', '-')) + scopes.cells(c.get('scopes')) +
+                 ((prov.short(key) if prov else '') or '-', d, ('  ' + note) if note else '')))
         if verbose:
             for n, v in cur['cu'].items():
-                if any(v.get(k) for k in ('align', 'diff', 'missing', 'renum')): L.append('      %-24s match %d align %d diff %d missing %d renum %d' % (n, v['match'], v['align'], v['diff'], v['missing'], v['renum']))
+                if any(v.get(k) for k in ('align', 'diff', 'missing', 'renum')) or v.get('scopes'):
+                    L.append('      %-24s match %d align %d diff %d missing %d renum %d%s' % (n, v['match'], v['align'], v['diff'], v['missing'], v['renum'], '   calls %s blk/d/x %s' % scopes.cells(v['scopes']) if v.get('scopes') else ''))
+    if any(cur['total'].get('scopes') for key, label, done, cur, prev, note in rows):
+        L.append('(calls F/N: functions whose inlined call sites differ from the original in the debug information - call line, order, nesting - / sites that do;'
+                 ' blk/d/x: functions whose lexical blocks / declaration lines / inline extents differ. `status -v` and `cmp <unit> --calls` name them)')
     return '\n'.join(L)
+
+def scope_lines(rows, detail=3):
+    """`status -v`: the functions whose scope tree differs, with the first lines of detail -> text lines."""
+    L = []
+    for key, label, done, cur, prev, note in rows:
+        for cu, fn, g, brief, det in (cur.get('scopes') or {}).get('bad', ()):
+            L.append('  %-20s %-14s %-48s %-7s %s' % (label, cu, fn[:48], g, brief))
+            L += ['      %s' % x for x in det[:detail]] + (['      ... %d more line(s): recoder cmp %s %s --calls' % (len(det) - detail, key, fn)] if len(det) > detail else [])
+    return L
 
 def show_last():
     con = db(); con.executescript(SCHEMA); rows = []

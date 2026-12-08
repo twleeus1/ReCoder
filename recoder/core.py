@@ -12,6 +12,8 @@ DB = C.db
 SP = C.search_dir
 PY = sys.executable
 _lt.LD = C.ld; _lt.READELF = C.readelf; _lt.NM = C.nm; _numsyms.READELF = C.readelf; _funcorder.READELF = C.readelf
+from . import scopes as _scopes
+_scopes.CACHE = SP + '/cache'
 toolchain.load(C)
 from . import patterns as _patterns
 _patterns.OPTIONS.update(C.pattern_options)
@@ -24,7 +26,8 @@ def tc_name(t):
     return TARGETS[t]['tc']
 def tc(t): return toolchain.get(tc_name(t))
 def feat(t, k, default=True):
-    """Scoring features per target: lines (line-table comparison), numgap (numbered-symbol gaps: True | 'order' = function order | False), dwarf (CU table of the original), weakpass."""
+    """Scoring features per target: lines (line-table comparison), numgap (numbered-symbol gaps: True | 'order' = function order | False), dwarf (CU table of the original), weakpass,
+    scopes (the scope trees of the debug information - inlined call sites, lexical blocks: scopes.py; on wherever the original has them)."""
     return TARGETS[t].get('features', {}).get(k, default)
 def is_flat(t): return TARGETS[t].get('layout') == 'flat'
 
@@ -178,7 +181,27 @@ def line_dist(A, B):
     import difflib
     return sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes() if tag != 'equal')
 
-def _linestate(t, o, ok, pairs=None, named=(), dist=None):
+def row_bag(L):
+    """The rows of a function (linetable.fmt: offset:[file:]line[/d<discriminator>][!]) without their offsets, as a multiset
+    {'[file:]line[/dN][!]': how many}. The offsets follow the code; which rows there are, and how many of each, follows the source
+    lines and the blocks - what an edit elsewhere must leave alone."""
+    import collections
+    return dict(collections.Counter(x.split(':', 1)[1] for x in L))
+
+def bag_dist(A, B):
+    """Rows by which two row multisets differ: those of A that B lacks + those of B that A lacks (each as often as it is missing)."""
+    return sum(max(n - B.get(k, 0), 0) for k, n in A.items()) + sum(max(n - A.get(k, 0), 0) for k, n in B.items())
+
+def rowkey(k):
+    """Sort key of a row '[file:]line[/dN][!]': file, line, the text."""
+    f, _, ln = k.split('/')[0].rstrip('!').rpartition(':')
+    return (f, int(ln) if ln.isdigit() else 0, k)
+
+def bag_less(A, B):
+    """The rows of multiset A that B lacks, by name in the order of file and line: ['row', 'row x3' (three times more in A), ...]."""
+    return ['%s%s' % (k, ' x%d' % (n - B.get(k, 0)) if n - B.get(k, 0) > 1 else '') for k, n in sorted(A.items(), key=lambda kv: rowkey(kv[0])) if n > B.get(k, 0)]
+
+def _linestate(t, o, ok, pairs=None, named=(), dist=None, sig=None):
     """Line table of a rebuilt .o against the original -> (bad, rows).
     bad  = the functions of ok (code matches) whose rows differ - compared row by row with the offsets (linetable.fmt).
            dist (a dict, when given) receives for each of them the number of rows that differ (line_dist).
@@ -187,7 +210,12 @@ def _linestate(t, o, ok, pairs=None, named=(), dist=None):
            a change that leaves a line of the original without code (two statements joined on one line) shows there.
            pairs = {rebuilt symbol: (symbol in the original, its address, size)} from the comparer (a clone may carry another number
            in the original); without it the functions of ok under their own names.
-           named = the functions whose rows are kept by name (True: all; clone numbers ignored), the others in the short form."""
+           named = the functions whose rows are kept by name (True: all; clone numbers ignored), the others in the short form.
+    sig (a dict, when given) receives for every paired function dict(n = its rows, dist = rows by which its row multiset differs from
+           that of the original (bag_dist: line, discriminator and the `!` of a row that is no statement start, each row as often
+           as it is there - finer than rows, which is a set of lines), dig = digest of its row list with the offsets, bag = the
+           multiset, obag = that of the original) - what the apply path compares before and after an edit for the functions the edit
+           does not touch (search.rows_state), and the row distance `recoder variants` shows."""
     from . import fcmp
     ds = tuple(TARGETS[t].get('line_defsym', ())); main = _line_main(t); thumb = feat(t, 'thumb_lines', False)
     Ro, Fo = _orig_lines(t); Ko = [r[0] for r in Ro]
@@ -209,7 +237,33 @@ def _linestate(t, o, ok, pairs=None, named=(), dist=None):
         else: continue
         d = row_diff(_rowset(Ro, Ko, a, s, main), _rowset(Rx, Kx, Fx[f][0], Fx[f][1], main), want is True or fcmp.nclone(f) in want)
         if d: rows[f] = d
+        if sig is not None:
+            A = _lt.fmt(Ro, Ko, a & ~1, s, main=main); B = _lt.fmt(Rx, Kx, Fx[f][0] & ~1, Fx[f][1], main=main)
+            if thumb: A = [x for x in A if not x.startswith('%d:' % (s - 1))]; B = [x for x in B if not x.startswith('%d:' % (Fx[f][1] - 1))]
+            bg = row_bag(B); ob = row_bag(A); sig[f] = dict(n=len(B), dist=bag_dist(ob, bg), dig=hashlib.sha1('\n'.join(B).encode()).hexdigest()[:10], bag=bg, obag=ob)
     return bad, rows
+
+_SCOPES = {}
+def scopes_on(t):
+    """Are the scope trees of the debug information compared for target t (scopes.py: inlined call sites with their call lines,
+    lexical blocks)? Yes when its original has debug information for functions, unless the feature `scopes` is switched off."""
+    if t not in _SCOPES:
+        try: _SCOPES[t] = bool(feat(t, 'scopes')) and bool(_scopes.load(orig(t), cache=True)['dwarf'])
+        except OSError: _SCOPES[t] = False
+    return _SCOPES[t]
+
+def scope_state(t, o, r, named=()):
+    """The scope trees of a rebuilt .o against the original (scopes.compare; r = the result of the comparer for the pair)
+    -> None when the target has none, else (short, detail): short = {function: [calls, blocks, extents, decls, kinds, digest]} for the
+    functions whose tree differs (entries that differ per kind - scopes.short), detail = {function: [lines]} for those of them that
+    are named (True: all; clone numbers ignored)."""
+    from . import fcmp
+    if not scopes_on(t): return None
+    sc = _scopes.compare(orig(t), o, r)
+    if sc is None: return None
+    want = named if named is True else {fcmp.nclone(x) for x in named}
+    return ({f: _scopes.short(d) for f, d in sc['funcs'].items()},
+            {f: _scopes.lines(d, head=False)[:_scopes.DETAIL] for f, d in sc['funcs'].items() if want is True or fcmp.nclone(f) in want})
 
 def fullname(names, short):
     """Turn a truncated name (prefix) back into the full symbol."""
@@ -225,12 +279,15 @@ def is_ok(state):
     """Is the function verdict 'code matches' (MATCH = same bytes, ALIGN = only alignment / padding differs)."""
     return state in ('MATCH', 'ALIGN')
 
-def score(t, o, cu, fns=(), lines=True, rownames=None):
+def score(t, o, cu, fns=(), lines=True, rownames=None, rowsig=False):
     """Whole CU: matches/total, per function (orig, rec, state), numgap, functions with line-table differences (linebad: matching
     functions, row by row, linedist: how many rows of each differ; rows: every function, the rows it lacks / has too many - _linestate;
     by name for the wanted functions fns, or for rownames when given - True = all), diff of the wanted functions.
     The verdict comes from fcmp (the one comparer). state: MATCH / ALIGN (alignment only - counted as match) / DIFF / RENUM (same code, only the clone number differs - not counted as match).
-    'Copies of another CU' of weak symbols (foreign) and functions absent from the original are left out. match = MATCH + ALIGN, exact = MATCH only."""
+    'Copies of another CU' of weak symbols (foreign) and functions absent from the original are left out. match = MATCH + ALIGN, exact = MATCH only.
+    Where the original has debug information for functions: scopes = {function: [calls, blocks, extents, decls, kinds, digest]} for the
+    functions whose scope tree differs (scope_state: inlined call sites - DW_AT_call_line -, lexical blocks, declaration lines, extents),
+    scoped = the lines that name the differences, for the same functions as the rows."""
     from . import fcmp
     r = fcmp.compare_obj(orig(t), o)
     funcs = {}; grades = {}; pairs = {}
@@ -245,16 +302,22 @@ def score(t, o, cu, fns=(), lines=True, rownames=None):
     if lines and feat(t, 'lines'):
         rel = fcmp.load(orig(t)).rel                     # a relocatable original: its addresses are those of the temporary link of linetable, not the comparer's
         res['linedist'] = {}
-        res['linebad'], res['rows'] = _linestate(t, o, ok, {k: (on, None if rel else oa, osz) for k, (on, oa, osz) in pairs.items()}, fns if rownames is None else rownames, res['linedist'])
+        if rowsig: res['rowsig'] = {}                  # (rows of every function as a multiset with a digest - _linestate; for the apply path)
+        res['linebad'], res['rows'] = _linestate(t, o, ok, {k: (on, None if rel else oa, osz) for k, (on, oa, osz) in pairs.items()}, fns if rownames is None else rownames, res['linedist'], res.get('rowsig'))
     else: res['linebad'] = []; res['rows'] = {}; res['linedist'] = {}
+    if lines:
+        try:
+            sc = scope_state(t, o, r, fns if rownames is None else rownames)
+            if sc is not None: res['scopes'], res['scoped'] = sc
+        except Exception as ex: res['scopes_error'] = repr(ex)[:200]
     if feat(t, 'weakpass', False):          # names of weak symbols (inline / template copies) - used when the target is looked at as a whole (search.baseline)
         R = fcmp.load(o); res['weak'] = sorted({x['name'] for x in r['funcs'] if 'si' in x and R.syms[x['si']][5] == 'STB_WEAK'})
-    res['fdiff'] = {}
+    res['fdiff'] = {}; res['fpick'] = {}                 # fpick: which body of the original each wanted function was compared with (fcmp.difflines picked)
     if fns:
-        for fn, v in fcmp.difflines(orig(t), o, list(fns)).items(): res['fdiff'][fn] = v  # (orig, rec, diff lines)
+        for fn, v in fcmp.difflines(orig(t), o, list(fns), res['fpick']).items(): res['fdiff'][fn] = v  # (orig, rec, diff lines)
     return res
 
-CODE_VERSION = 1        # form of code_state (part of the cache key of the results that carry it)
+CODE_VERSION = 3        # form of code_state (part of the cache key of the results that carry it)
 def code_state(o):
     """What a relocatable object loads, as digests: dict(all = one digest over every section that is loaded (SHF_ALLOC: code, literal
     pools, data, read-only data, unwind tables - not the debug sections, not the symbol table) with its relocations, funcs = {function
@@ -269,7 +332,9 @@ def code_state(o):
     rel = {i: sorted((off, ty, rname(si), ad) for off, (ty, si, ad) in d.items()) for i, d in O.relocs.items()}
     for i, s in enumerate(O.secs):
         if not (s['sh_flags'] & 2) or not s['sh_size']: continue                 # SHF_ALLOC
-        H.update(('%s|%d|%s|' % (s.name, s['sh_size'], s['sh_type'])).encode()); H.update(O.sdata(i)); H.update(repr(rel.get(i, [])).encode())
+        H.update(('%s|%d|%s|' % (s.name, s['sh_size'], s['sh_type'])).encode())
+        if s['sh_type'] != 'SHT_NOBITS': H.update(O.sdata(i))                    # (.bss has a size and no bytes: a gigabyte of zeros is not made to be hashed)
+        H.update(repr(rel.get(i, [])).encode())
     for n, si in O.func_syms():
         _, sh, v, sz, t, bd = O.syms[si]
         if not isinstance(sh, int): continue
@@ -317,11 +382,16 @@ class Lock:
     converts by letting go first, so a process never deadlocks on its own lock); with keep set, leaving `with` does not let go.
     The lock goes away with the process (or with the last worker process forked while it was held)."""
     def __init__(self, path): self.path = path; self.fd = None; self.depth = 0; self.keep = False
-    def acquire(self, shared=False):
+    def acquire(self, shared=False, on_wait=None):
+        """on_wait(): called once when the lock is not free at once (another process holds it) - before waiting for it."""
         if fcntl is None: return self
         if self.fd is None:
             os.makedirs(os.path.dirname(self.path), exist_ok=True); self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
-        fcntl.flock(self.fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX); return self
+        how = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        if on_wait is not None:
+            try: fcntl.flock(self.fd, how | fcntl.LOCK_NB); return self
+            except OSError: on_wait()
+        fcntl.flock(self.fd, how); return self
     def release(self):
         self.keep = False
         if self.fd is not None: os.close(self.fd); self.fd = None
@@ -381,6 +451,7 @@ def now(): return time.strftime('%Y-%m-%d %H:%M:%S')
 def build_env():
     """Environment of build / gen scripts: the caller's environment plus RECODER_PYTHON (the interpreter recoder runs with) and a PYTHONPATH
     that finds this package, so that a script can call `$RECODER_PYTHON -m recoder.tools.linepad ...` whether or not recoder is installed."""
+    toolchain.containers.ensure()                         # (a `docker run` of a build script gets a name through the shim on PATH)
     env = dict(os.environ); env['RECODER_PYTHON'] = PY
     root = os.path.dirname(HERE); pp = [x for x in env.get('PYTHONPATH', '').split(os.pathsep) if x]
     if root not in pp: env['PYTHONPATH'] = os.pathsep.join([root] + pp)

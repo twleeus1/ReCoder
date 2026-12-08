@@ -99,6 +99,7 @@ class Toolchain:
             from ..tools import expectpatch
             return None, 'expect-patch: %s' % (str(e) if isinstance(e, (OSError, expectpatch.ExpectPatchError)) and str(e).strip() else exc_text(e))
         r = self.run(T, w, self.command(T, cu, extra))
+        self.last_output = (getattr(r, 'stdout', '') or '') + (getattr(r, 'stderr', '') or '')        # (what the compiler said in the last compile of this process: kept with the object by `recoder variants --keep`)
         if r.returncode or not os.path.exists(o):
             err = r.stderr or ''
             return None, ' / '.join([l for l in err.splitlines() if 'error' in l][:2])[:300] or err.strip()[-300:] or 'compile fail rc=%s (no compiler output)' % r.returncode

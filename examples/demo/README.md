@@ -16,6 +16,7 @@ src/demo/             the target directory
   src/                  editable sources: util.c  main.c  demo.h  codec.c.src   <- edit here (through recoder)
   gen.sh                src/ -> lib/ ('@N' line pins of *.src files are resolved by recoder.tools.linepad)
   build.sh              gen.sh, then compile and link inside the container at /src/demo
+variants_example.py   a few hand-written variants for `recoder variants` (step 5)
 patches/              the two manual edits of the walk-through
 original_src/         the sources demo.elf was really built from - the answer key; a real project has no such directory
 regen.sh              rebuilds orig/demo.elf and the package test fixtures from original_src/ and src/demo/
@@ -116,7 +117,7 @@ recoder run demo find_slot pick_entry
 ```
 
 ```
-find_slot    single_return@goto                               CU 2→3  diff 12→0  better
+find_slot    single_return@goto                               CU 2→3  diff 14→0  better
 pick_entry   cond_split@and:if_(idx_>=_0_&&_idx_<_n)_return_  CU 2→3  diff 6→0   better
 ```
 
@@ -130,6 +131,33 @@ recoder apply demo pick_entry 'cond_split@and:if_(idx_>=_0_&&_idx_<_n)_return_'
 rebuild in place, revert if the match count dropped. `recoder probe demo find_slot` reaches the same
 answer from the other side: no branch probability helps, a natural source form (`single_return`) matches.
 After this step `gain_of` is no longer `align` - nothing was changed in it.
+
+The `diff` of a function is its distance from the original: instructions that differ plus branches that lead to another place
+(`recoder cmp demo find_slot -d` shows them apart: `d12 bt2`).
+
+Variants of your own are tried the same way, many at once - `variants_example.py` lists a few as text replacements:
+
+```sh
+recoder variants demo variants_example.py            # nothing is written to the sources
+```
+
+```
+variants of demo: 6 - CU codec - watched: kind_label rate_limit
+  (base)              cu 2/8   kind_label DIFF d1 bt0 60/60 | rate_limit DIFF d1 bt0 52/52
+  overflow  match     cu 3/8 (+1)   kind_label MATCH | rate_limit DIFF d1 bt0 52/52
+  no-clip   worse     cu 2/8   kind_label DIFF d1 bt0 60/60 | rate_limit DIFF d11 bt0 52/24 rows 4 (+10)   rows +4 line +0   (2 more with other bytes, the same grade and size)
+  remark    no-change the code and the line rows are those of the baseline
+  free0     no-change = remark
+  free1     worse     cu 2/8   kind_label DIFF d2 bt0 60/64 (+1) | rate_limit DIFF d1 bt0 52/52   (2 more with other bytes, the same grade and size)
+  free-kind no-change = remark
+match 1 / worse 2 / no-change 3  (7 job(s))
+```
+
+`overflow` is the edit to keep; `free-kind` compiles to the code of the baseline (on that path `r->kind` is known to be 0).
+`--keep DIR` leaves each variant as a directory that `recoder apply-patch demo DIR/<name>` takes - with the compiled `codec.o`, the
+dump files of any dump options (`--dump -fdump-tree-optimized`) and, in `DIR/_base/`, the current sources compiled the same way.
+`rows N` counts line rows the way `apply-patch` does (line, discriminator, statement flag - each row as often as it is there);
+`--rows` names them.
 
 **6. Fix what lint found** - a manual edit, through the same gate
 

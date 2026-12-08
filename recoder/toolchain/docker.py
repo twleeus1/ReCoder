@@ -1,6 +1,8 @@
-"""gcc inside a Docker image. The work directory is mounted at the original absolute path (T['mount']) and compiled there, so the paths in the debug information are reproduced."""
-import os, subprocess
+"""gcc inside a Docker image. The work directory is mounted at the original absolute path (T['mount']) and compiled there, so the paths in the debug information are reproduced.
+The container of each compile is named (containers.py: <prefix><session>_<pid>_<n>) and removed by that name when it could not be started."""
+import os
 from .base import Toolchain
+from . import containers
 
 class DockerGcc(Toolchain):
     kind = 'docker'
@@ -13,6 +15,6 @@ class DockerGcc(Toolchain):
         return (['docker', 'run', '--rm', '-u', '%d:%d' % (os.getuid(), os.getgid()), '-v', w + ':' + U] + list(T.get('vols', [])) +
                 ['-w', U, T.get('image', self.image), 'sh', '-c', cmd])
     def run(self, T, w, cmd):
-        return subprocess.run(self.argv(T, w, cmd), capture_output=True, text=True, errors='replace')
+        return containers.run(self.argv(T, w, cmd), capture_output=True, text=True, errors='replace')
     def describe(self):
         d = Toolchain.describe(self); d['image'] = self.image; return d

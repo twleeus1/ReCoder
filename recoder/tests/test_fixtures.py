@@ -15,7 +15,7 @@ from .. import fcmp, lint, srctext, guards, scrub
 from .. import patterns as PT
 from . import demo
 
-TITLE = 'public fixture tests (comparer grades · lint findings · lint path facts · lint value tracking · lint 64-bit compares · lint value sources · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene)'
+TITLE = 'public fixture tests (comparer grades · diff line counts and branch targets · lint findings · lint path facts · lint value tracking · lint 64-bit compares · lint value sources · lint branch edges and traps · lint argument words · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene · scope trees of the debug information)'
 ELF = demo.fix('demo.elf')
 
 def _grades(o):
@@ -32,6 +32,14 @@ def f1_grades():
     assert by['store_rec']['why'] == 'target'                                                                      # the call goes to another function
     assert by['scale.constprop.0']['oname'] == 'scale.constprop.2' and 'clone number differs' in by['scale.constprop.0']['note']
     n = by['gain_of']['note']; assert n.startswith('alignment only') and 'size difference of preceding functions' in n and by['gain_of']['osize'] != by['gain_of']['rsize'], n
+    # ... and where the shift is taken up: the padding in front of the 8-byte aligned literal pool of gain_of (4 B in the original, none
+    # in the rebuild - its size 44 -> 40), what the shift in front of it is made of (two functions of other size and one the original
+    # does not have), and what is left of it behind the function
+    g = by['gain_of']; assert g['pads'] == [dict(at=0x1c, next='pool', align=8, orig=4, rebuilt=0)] and (g['osize'], g['rsize']) == (44, 40) and (g['shift'], g['shift_after']) == (12, 8), (g['pads'], g.get('shift'), g.get('shift_after'))
+    for k in ('taken up here: padding in front of the 8-byte aligned literal pool at +0x1c: 4 B in the original, 0 B in the rebuild', 'start shifted +12 B, size 44->40, shift behind this function +8 B',
+              'a multiple of 8', '+12 B in total, 2 preceding functions differ in size: find_slot -8, pick_entry +4; only in the rebuild: slot_free +16; nearest pick_entry 48->52'): assert k in n, (k, n)
+    assert g['cause'] == 'pick_entry' and 'pads' not in by['grow_len'] and 'pads' not in by['find_slot']
+    same = fcmp.compare_obj(demo.fix('codec.o'), demo.fix('codec.o')); assert same['count']['align'] == 0 and not any('pads' in x for x in same['funcs'])      # a file against itself: no padding differs
     t = fcmp.fmt(r); assert 'MATCH 1 / ALIGN 1 / DIFF 5 / MISSING 2 / not in original 1 / renumbered 1' in t, t.splitlines()[-1]
 
 def f2_complete_cus_and_self():
@@ -189,7 +197,10 @@ def f12_value_tracking():
     for f in (fo, fr):                                                                                          # the facts are there on both sides (not dropped on both)
         assert ('c', 261) in f('lr_compare').val and ('c', 33125) in f('lr_index').val, (sorted(f('lr_compare').val, key=repr), sorted(f('lr_index').val, key=repr))
         assert ('g', 'big', 65636) in f('far_element').val and not any(d[0] == 'c' and d[1] == 0x10044 for d in f('far_element').val), sorted(f('far_element').val, key=repr)
-        assert ('release', 0, ('+', 16)) in f('orphan_temp').arg and not any(d[0] == 'g' and d[2] == 16 for d in f('orphan_temp').val), sorted(f('orphan_temp').arg, key=repr)
+        assert not any(d[0] == 'g' and d[2] == 16 for d in f('orphan_temp').val), sorted(f('orphan_temp').val, key=repr)
+    for X, si in ((O, O.funcs['orphan_temp'][0]), (R, [i for m, i in R.func_syms() if m == 'orphan_temp'][0])):    # release is a stub that reads nothing (no argument word of it is looked at):
+        E = lint.Fn(X, si, O); E._capc = {'release': 1}; F = E.run()                                              # told that it takes one, the block passes the object + 16 - not table + 16
+        assert ('release', 0, ('+', 16)) in F.arg and lint.Fn(X, si, O)._argcap('release') == 0, sorted(F.arg, key=repr)
     assert O.e['e_type'] == 'ET_EXEC' and O.kind(None, 0x10044) == 'text' and O.kind(None, O.byname['big'][0]) == 'bss'
     for f in sorted(os.listdir(REGS)):                                                                          # hygiene as for the other fixtures
         b = open(REGS + '/' + f, 'rb').read(); t = scrub.binary_text(b, REGS + '/' + f) if b'\0' in b[:8192] else b.decode()
@@ -321,7 +332,7 @@ def f16_value_sources():
         for n in ('note', 'known_zero', 'tails', 'pick', 'mood', 'clear_gain'): assert new(n) == {}, (o, n, new(n))
         assert not lint.keyset(rows['pick']['diff']) and not lint.keyset(rows['mood']['diff']) and not lint.keyset(rows['known_zero']['diff'])
         O = fcmp.load(VSRC + '/' + o); fo = lambda n: lint.raw_facts(O, O.funcs[n][0], O)
-        assert lint._argwords(O, 'note') == (0, 4, 0) and lint._argwords(O, 'status_of')[:2] == (1, 0) and lint._argwords(O, 'reload')[:2] == (2, 0) and lint._argwords(O, 'put_mark') is None
+        assert lint._argwords(O, 'note')[:3] == (0, 4, 0) and lint._argwords(O, 'status_of')[:2] == (1, 0) and lint._argwords(O, 'reload')[:2] == (2, 0) and lint._argwords(O, 'put_mark') is None
         assert lint._novalue(O, 'note', 'd0') is hard and not lint._novalue(O, 'note', 'r0') and lint._novalue(O, 'free', 'r0') and not lint._novalue(O, 'find_part', 'r0')
         assert {(p_, d) for nm, sg, p_, d in fo('reload').asrc} == {(0, ('s', b'reload start(%d)\n')), (1, ('c', 0))}       # two words: the format and one conversion (no third register)
         assert {(p_, d) for nm, sg, p_, d in fo('known_zero').asrc if nm == 'note'} == {(0, ('s', b'same %d %d\n')), (1, ('c', 0)), (2, ('ld', ('+', 0)))}    # the result of same_word() is 0 here
@@ -350,7 +361,7 @@ def f17_told_values_and_decided_branches():
     assert lint.keyset(rows['reuse_zero']['diff']) == {('asrc', 'o', "say(arg0=1,arg1=255,arg2='start(%d)\\n') arg3=0"), ('asrc', 'r', "say(arg0=1,arg1=255,arg2='start(%d)\\n') arg3=[+0x4]")}
     assert rows['zero_const']['diff'] == {'small': ([], [0])} and not lint.keyset(rows['zero_const']['diff']) and rows['decided']['diff'] == {} and rows['say']['diff'] == {}, (rows['zero_const']['diff'], rows['decided']['diff'])
     O = fcmp.load(P); R = fcmp.load(Q)
-    assert lint._argwords(O, 'say') == (0, 2, 0) and lint._hardfp(O) is False
+    assert lint._argwords(O, 'say')[:3] == (0, 2, 0) and lint._hardfp(O) is False
     def facts(X, n):
         F = lint.Fn(X, [i for m, i in X.func_syms() if m == n][0], O); return F, F.run()
     Fo, fo = facts(O, 'decided'); Fr, fr = facts(R, 'decided')
@@ -358,8 +369,238 @@ def f17_told_values_and_decided_branches():
     assert {(p_, d) for nm, sg_, p_, d in facts(O, 'zero_const')[1].asrc} == {(p_, d) for nm, sg_, p_, d in facts(R, 'zero_const')[1].asrc} == {(0, ('c', 1)), (1, ('c', 255)), (2, ('s', b'start(%d)\n')), (3, ('c', 0))}
     for f in ('paths_orig.o', 'paths_wip.o'): assert all(not r['diff'] for r in lint.lint_obj(VSRC + '/' + f, VSRC + '/' + f, all_funcs=True)), f
 
+EDGES = os.path.join(os.path.dirname(demo.FIX), 'edges')
+
+def f18_branch_edges_and_traps():
+    """lint value sources on hand-written code (fixtures/edges/edges.S: the "original" linked and as an object, and a restoration): what
+    a branch tells about a value on each of its edges, and where a path ends. No finding where the two sides pass the same value
+    written two ways - a register that `cmp.w r8, #1 ; itt ne ; ... ; beq` (Thumb-2) or `cmp r5, #2 ; beq` has told against the
+    constant, in a block placed behind a path that ends in a trap (`udf`: nothing flows on from it); -1 behind `cmn r5, #1 ; beq`; a
+    conditional run that an unconditional instruction interrupts and whose branch of the same condition leads on (`movlt r4, r5 ;
+    ldr ... ; ldrlt ... ; blt`: on the taken edge r4 is r5, not what it held before); a pointer that is 0 on one way into a join and
+    tested behind it (`subs r0, r5, #0 ; beq`: 0 is no source on the other side - the restoration sends the 0 way straight past
+    the use); a pointer compared with an address (not that address on the unequal side, that address on the equal side - a number
+    in the linked file, a relocated symbol in the object); free(p) with p possibly 0 against `if (p) free(p)`. The control - an
+    argument that is 0 on one way with no test before the call - stays a grade B finding."""
+    names = {'it_told', 'trap_arm', 'told_minus_one', 'split_run', 'tested_nonzero', 'not_shared', 'null_free', 'still_zero'}
+    W = fcmp.load(EDGES + '/edges_wip.o'); arg = lambda X, n, L=None: {(nm, p, d) for nm, sg, p, d in lint.raw_facts(X, [i for m, i in X.func_syms() if m == n][0], L or X).asrc if p > 0 or nm == 'free'}
+    for o in ('edges.elf', 'edges_orig.o'):
+        rows = {x['name']: x for x in lint.lint_obj(EDGES + '/' + o, EDGES + '/edges_wip.o', all_funcs=True)}; new = lambda n: {k: v for k, v in rows[n]['diff'].items() if k in ('asrc', 'rsrc', 'rundef')}
+        assert set(rows) == names and all(r['grade'] == 'diff' for r in rows.values()), {n: r['grade'] for n, r in rows.items()}
+        for n in sorted(names - {'still_zero'}): assert new(n) == {}, (o, n, new(n))
+        for n in ('it_told', 'trap_arm', 'told_minus_one', 'split_run', 'tested_nonzero', 'not_shared'): assert rows[n]['diff'] == {} and rows[n]['top'] is None, (o, n, rows[n]['diff'])
+        sg = ((0, ('s', b'level %d\n')),)
+        assert new('still_zero') == {'asrc': ([('printf', sg, 1, ('c', 0))], [])} and rows['still_zero']['top'] == 'B', new('still_zero')
+        assert lint.keyset(rows['still_zero']['diff']) == {('asrc', 'o', "printf(arg0='level %d\\n') arg1=0")}, lint.keyset(rows['still_zero']['diff'])
+        O = fcmp.load(EDGES + '/' + o); lk = o.endswith('.elf')
+        assert arg(O, 'it_told') == arg(W, 'it_told', O) == {('printf', 1, ('c', 1))} and arg(O, 'trap_arm') == arg(W, 'trap_arm', O) == {('printf', 1, ('c', 2))}      # (not the 4 / the sum of the trap path)
+        assert arg(O, 'told_minus_one') == arg(W, 'told_minus_one', O) == arg(O, 'split_run') == arg(W, 'split_run', O) == {('printf', 1, ('c', -1))}, arg(O, 'split_run')
+        assert arg(O, 'tested_nonzero') == arg(W, 'tested_nonzero', O) == {('printf', 1, ('ld', ('+', 8))), ('printf', 1, ('ld', ('+', 16))), ('printf', 2, ('op', frozenset({('x',)})))}, arg(O, 'tested_nonzero')    # (computed from loaded values)
+        adr = {d for nm, p, d in arg(O, 'not_shared') if nm == 'printf'}                                                 # the equal side: that address (a number that is also an address, in the linked file)
+        assert {d for nm, p, d in arg(O, 'not_shared') if nm == 'free'} == {d for nm, p, d in arg(W, 'not_shared', O) if nm == 'free'} == {('ld', ('+', 0))}, arg(O, 'not_shared')
+        assert len(adr) == 1 and (next(iter(adr))[2] if lk else next(iter(adr))) == ('g', 'empty_rep', 0) and (next(iter(adr))[0] == 'amb') is lk, adr
+        assert arg(O, 'null_free') == {('free', 0, ('c', 0)), ('free', 0, ('call', 'malloc', 0))} and arg(W, 'null_free', O) == {('free', 0, ('call', 'malloc', 0))}       # the facts differ; free(0) is no finding
+        Fo = lint.Fn(O, [i for m, i in O.func_syms() if m == 'it_told'][0], O)
+        assert [I.flow for I in Fo.ins if I.k == 'udf'] == [('trap',)] and [I.thumb for I in Fo.ins if I.k == 'udf'] == [True]
+        Fo = lint.Fn(O, [i for m, i in O.func_syms() if m == 'trap_arm'][0], O); assert [I.flow for I in Fo.ins if I.k == 'udf'] == [('trap',)]
+    for f in ('edges.elf', 'edges_orig.o', 'edges_wip.o'): assert all(not r['diff'] for r in lint.lint_obj(EDGES + '/' + f, EDGES + '/' + f, all_funcs=True)), f
+    assert all(not r['diff'] for r in lint.lint_obj(EDGES + '/edges.elf', EDGES + '/edges_orig.o', all_funcs=True))     # the linked file against its own object: the same facts
+    for f in sorted(os.listdir(EDGES)):                                                                         # hygiene as for the other fixtures
+        b = open(EDGES + '/' + f, 'rb').read(); t = scrub.binary_text(b, EDGES + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
+ARGW = os.path.join(os.path.dirname(demo.FIX), 'argw')
+
+def f19_argument_words():
+    """lint call arguments on hand-written code (fixtures/argw/argw.S): a register beyond the argument words of a call that holds a
+    constant at the call - set early for the other path - is no argument. The words of a call come from the prototype tables, else
+    from the code of the function in the linked original where that is conclusive (set_mode reads r0 and r1; get_kind reads none),
+    and from the parameter list of a mangled C++ name where the code leaves it open - Dev::send only hands its registers on to a
+    jump through a pointer (one word read, up to three possible; the name says two) - or where there is no linked original. A
+    function of which neither tells (forward: C, a jump through a pointer) is looked at in every word, as before. The real
+    differences stay: send(1000) against send(2000), forward(.., .., 3000) against 4000."""
+    O = fcmp.load(ARGW + '/argw.elf'); c = lambda v: ('c', v)
+    assert lint._argwords(O, '_Z8set_modeih') == (2, 0, 0, 2) and lint._argwords(O, 'get_kind') == (0, 0, 0, 0) and lint._argwords(O, '_ZN3Dev4sendEi') == (1, 0, 0, 3) and lint._argwords(O, 'forward') == (0, 0, 0, 4)
+    assert lint._mangled_words('_Z8set_modeih') == 2 == lint._mangled_words('_ZN3Dev4sendEi') and lint._mangled_words('forward') is None
+    E = lint.Fn(O, O.funcs['early_half'][0], O)
+    assert [E._argcap(n) for n in ('_Z8set_modeih', 'get_kind', '_ZN3Dev4sendEi', 'forward', 'strlen', 'printf', 'close')] == [2, 0, 2, 12, 1, 12, 1]
+    rows = {x['name']: x for x in lint.lint_obj(ARGW + '/argw.elf', ARGW + '/argw_wip.o', all_funcs=True)}
+    assert all(rows[n]['grade'] == 'diff' for n in ('early_half', 'kind_user', 'member_arg', 'forward_arg')), {n: r['grade'] for n, r in rows.items()}
+    assert rows['early_half']['diff'] == {} == rows['kind_user']['diff'] and rows['early_half']['top'] is None, (rows['early_half']['diff'], rows['kind_user']['diff'])
+    assert rows['member_arg']['diff'] == {'num': ([1000], [2000]), 'arg': ([('_ZN3Dev4sendEi', 1, c(1000))], [('_ZN3Dev4sendEi', 1, c(2000))])} and rows['member_arg']['top'] == 'B', rows['member_arg']['diff']
+    assert rows['forward_arg']['diff'] == {'num': ([3000], [4000]), 'arg': ([('forward', 2, c(3000))], [('forward', 2, c(4000))])}, rows['forward_arg']['diff']
+    fo = lambda n: lint.raw_facts(O, O.funcs[n][0], O)
+    assert not any(q[2] == c(16944) for q in fo('early_half').arg | fo('member_arg').arg) and c(16944) not in fo('early_half').val      # the half is no argument and no value of its own
+    obj = {x['name']: x for x in lint.lint_obj(ARGW + '/argw_orig.o', ARGW + '/argw_wip.o', all_funcs=True)}         # no linked original: the names still tell, the code of a C function is not there
+    assert obj['early_half']['diff'] == {} and obj['kind_user']['diff'] == {'arg': ([('get_kind', 0, c(4660))], [])} and ('_ZN3Dev4sendEi', 2, c(16944)) not in obj['member_arg']['diff']['arg'][0], (obj['kind_user']['diff'], obj['member_arg']['diff'])
+    for f in ('argw.elf', 'argw_orig.o', 'argw_wip.o'): assert all(not r['diff'] for r in lint.lint_obj(ARGW + '/' + f, ARGW + '/' + f, all_funcs=True)), f
+    assert all(not r['diff'] for r in lint.lint_obj(ARGW + '/argw.elf', ARGW + '/argw_orig.o', all_funcs=True))
+    for f in sorted(os.listdir(ARGW)):                                                                          # hygiene as for the other fixtures
+        b = open(ARGW + '/' + f, 'rb').read(); t = scrub.binary_text(b, ARGW + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
+SLOTS = os.path.join(os.path.dirname(demo.FIX), 'slots')
+
+def f20_locals_slots_and_bit_tests():
+    """lint v10 (fixtures/slots: slots.c and bits.c built in ARM and Thumb-2 code, spill.S hand-written). Which local: both sides pass
+    the address of a local to the same call, but another one - the buffer the first snprintf fills against the one the other two
+    fill; a stack position says nothing across two builds, the other arguments the local is tell (grade B, each side named by
+    such a role); the same locals in another frame are no finding. A stack slot of the function's own is followed per path to the
+    stores that reach the load - also where no slot is trusted across a call (the function hands out one of two locals): three
+    calls read the spilled pointer back, on one way the original passes table + index (and uses the slot again); computed from a
+    loaded pointer is not the argument + offset the other side passes (grade B), while an element of an array inside the object
+    (computed from that argument) still is no finding. A value read back from its slot is the constant the branch behind the store
+    told; registers put away and read back through another register (`stm r4, {...}` / `ldm r4, {...}`) are stack slots, not loads
+    through a pointer. One bit test in two shapes reads the same: `tst` against a flag-setting shift (bit by sign or by carry, low bits, top
+    bits), against a compare with 0 of an extracted field - and its mask is no integer constant on one side only; another bit is
+    still a difference."""
+    S = lambda *a: tuple((i, (('s', v) if isinstance(v, bytes) else ('c', v))) for i, v in a)
+    for o, w in (('slots_orig.o', 'slots_wip.o'), ('slots_t2_orig.o', 'slots_t2_wip.o')):
+        rows = {x['name']: x for x in lint.lint_obj(SLOTS + '/' + o, SLOTS + '/' + w, all_funcs=True)}
+        assert {n: r['grade'] for n, r in rows.items()} == dict(is_free='match', launch='diff', launch_same='diff', place='diff', place_same='match'), {n: r['grade'] for n, r in rows.items()}
+        note = ('note', S((0, b'launch line : %s\n')), 1)
+        assert rows['launch']['diff'] == {'asrc': ([note + (('&', ('snprintf', S((1, 128), (2, b'%s/bin/%s')), 0)),)], [note + (('&', ('snprintf', S((1, 160), (2, b'%s &')), 0)),)])} and rows['launch']['top'] == 'B', rows['launch']['diff']
+        assert lint.keyset(rows['launch']['diff']) == {('asrc', 'o', "note(arg0='launch line : %s\\n') arg1=&local (arg0 of snprintf(arg1=128,arg2='%s/bin/%s'))"),
+                                                       ('asrc', 'r', "note(arg0='launch line : %s\\n') arg1=&local (arg0 of snprintf(arg1=160,arg2='%s &'))")}, lint.keyset(rows['launch']['diff'])
+        assert rows['launch_same']['diff'] == {} and rows['place_same']['diff'] == {} and rows['place']['diff']['asrc'] == ([('is_free', None, 1, ('op',))], []), (rows['launch_same']['diff'], rows['place']['diff'])
+        assert ('asrc', 'o', 'is_free arg1=computed') in lint.keyset(rows['place']['diff'])
+        O = fcmp.load(SLOTS + '/' + o); R = fcmp.load(SLOTS + '/' + w); fo = lambda X, n: lint.raw_facts(X, X.funcs[n][0], O)
+        loc = lambda X, n: {(nm, sg[-1][1][1] if sg else None, p_): d[0] for nm, sg, p_, d in fo(X, n).aloc}
+        assert {d for nm, sg, p_, d in fo(O, 'launch').asrc if nm == 'snprintf' and p_ == 0} == {('&',)} and len({d for nm, sg, p_, d in fo(O, 'launch').aloc if nm == 'snprintf' and p_ == 0}) == 2     # the source stays `&local`; which local is a fact of its own
+        a, b = loc(O, 'launch_same'), loc(R, 'launch_same')                                    # the frames differ, the roles do not
+        assert set(a) == set(b) and len(set(a.values())) == len(set(b.values())) == 2 and set(a.values()) != set(b.values()) and all(isinstance(v, int) for v in list(a.values()) + list(b.values())), (a, b)
+        assert {k for k in a if a[k] == a[('snprintf', b'%s/etc/%s', 0)]} == {k for k in b if b[k] == b[('snprintf', b'%s/etc/%s', 0)]} and len({k for k in a if a[k] == a[('snprintf', b'%s/etc/%s', 0)]}) == 4, (a, b)
+        assert {d for nm, sg, p_, d in fo(O, 'place').asrc if p_ == 1} == {('off', ('in', 0), 124), ('op', frozenset({('x',), ('in', 1)}))} and {d for nm, sg, p_, d in fo(R, 'place').asrc if p_ == 1} == {('off', ('in', 0), 124)}     # (from a loaded pointer and the index)
+        assert ('op', frozenset({('in', 0), ('in', 1)})) in {d for nm, sg, p_, d in fo(O, 'place_same').asrc if p_ == 1}       # an element of the array inside the object: computed from that argument
+    for a, b in (('slots_orig.o', 'slots_t2_orig.o'), ('slots_wip.o', 'slots_t2_wip.o'), ('slots_t2_orig.o', 'slots_orig.o')):     # the same source in the other instruction set: the same locals
+        for r in lint.lint_obj(SLOTS + '/' + a, SLOTS + '/' + b, all_funcs=True): assert 'asrc' not in r['diff'], (a, b, r['name'], r['diff']['asrc'])
+    # hand-written: a spill slot read on three ways and used again on the fourth; a value read back from its slot behind the test; shifts that test a bit
+    P = SLOTS + '/spill_orig.o'; Q = SLOTS + '/spill_wip.o'; rows = {x['name']: x for x in lint.lint_obj(P, Q, all_funcs=True)}
+    assert {n: r['grade'] for n, r in rows.items()} == dict(is_listed='match', seek_name='diff', keep_status='diff', keep_three='diff', shift_flag='diff', top_bits='diff', sign_bit='diff', other_bit='diff'), {n: r['grade'] for n, r in rows.items()}
+    assert rows['seek_name']['diff'] == {'asrc': ([('is_listed', S((2, 1)), 1, ('op',))], [])} and lint.keyset(rows['seek_name']['diff']) == {('asrc', 'o', 'is_listed(arg2=1) arg1=computed')}, rows['seek_name']['diff']
+    assert rows['keep_status']['diff'] == {} and rows['shift_flag']['diff'] == {} and rows['top_bits']['diff'] == {} and rows['sign_bit']['diff'] == {'small': ([], [0])}, [rows[n]['diff'] for n in ('keep_status', 'shift_flag', 'top_bits', 'sign_bit')]
+    assert rows['other_bit']['diff'] == {'num': ([], [1024]), 'path': ([('mark', None, ('&==0', 512))], [('mark', None, ('&==0', 1024))])}, rows['other_bit']['diff']
+    O = fcmp.load(P); R = fcmp.load(Q)
+    def facts(X, n):
+        F = lint.Fn(X, [i for m, i in X.func_syms() if m == n][0], O); return F, F.run()
+    Fo, fo = facts(O, 'seek_name'); Fr, fr = facts(R, 'seek_name'); a1 = lambda f: {d for nm, sg, p_, d in f.asrc if p_ == 1}
+    assert Fo.escaped and Fo.slow is None and Fo.slowk == Fr.slowk == -84 and lint._argwords(O, 'is_listed')[:2] == (3, 0)        # one of two locals is handed out: no slot survives a call
+    assert a1(fo) == {('off', ('in', 0), 64), ('op', frozenset({('x',)}))} and a1(fr) == {('off', ('in', 0), 64)}, (a1(fo), a1(fr))    # ... and still no load reads `[stack]`
+    assert {x for x in facts(O, 'keep_status')[1].rsrc if x[0] == 'r0'} == {x for x in facts(R, 'keep_status')[1].rsrc if x[0] == 'r0'} == {('r0', ('c', -1)), ('r0', ('c', 0)), ('r0', ('call', 'next_index', 0))}
+    k3 = lambda X: {(p_, d) for nm, sg, p_, d in facts(X, 'keep_three')[1].asrc}                # slots written and read through r4: content of the stack (not `[?]`, a load through a pointer)
+    assert rows['keep_three']['diff'] == {} and k3(O) == {(0, ('ld', ('stk',))), (1, ('ld', ('stk',))), (2, ('ld', ('stk',)))} and k3(R) == {(0, ('in', 0)), (1, ('in', 1)), (2, ('in', 2))}, (rows['keep_three']['diff'], k3(O), k3(R))
+    fk = lambda X, n: sorted(facts(X, n)[0].fk.values(), key=repr)
+    assert fk(O, 'shift_flag') == [('lsr', 10, False)] and fk(R, 'shift_flag') == [('tst', 512, False)] and fk(O, 'sign_bit') == [('lsl', 1, False)] and fk(O, 'top_bits') == [('lsr', 24, False)]
+    assert ('weak', ('c', 512)) in facts(O, 'shift_flag')[1].val and ('c', 512) in facts(R, 'shift_flag')[1].val and ('weak', ('c', -16777216)) in facts(O, 'top_bits')[1].val
+    # compiled: every test of bits.c reads the same in ARM (tst, movs with a shift) and in Thumb-2 (lsls + bmi / bpl, ubfx + cbnz, lsrs + bne)
+    names = {'on_flag', 'off_flag', 'low_bits', 'high_part', 'both_flags', 'kept', 'on_flag_wip'}
+    for a, b in (('bits_orig.o', 'bits_t2_orig.o'), ('bits_t2_orig.o', 'bits_orig.o'), ('bits_wip.o', 'bits_t2_wip.o')):
+        rows = {x['name']: x for x in lint.lint_obj(SLOTS + '/' + a, SLOTS + '/' + b, all_funcs=True)}
+        assert set(rows) == names and all(r['grade'] == 'diff' and r['diff'] == {} for r in rows.values()), (a, b, {n: r['diff'] for n, r in rows.items() if r['diff']})
+    X = fcmp.load(SLOTS + '/bits_t2_orig.o'); A = fcmp.load(SLOTS + '/bits_orig.o')
+    def keys(Y, n):
+        F = lint.Fn(Y, Y.funcs[n][0], Y); F.run(); return sorted(F.fk.values(), key=repr)
+    assert keys(X, 'on_flag') == [('lsl', 22, False)] and keys(A, 'on_flag') == [('tst', 512, False)] and keys(X, 'low_bits') == [('tst0', 4095, False)] and keys(A, 'low_bits') == [('lsl', 20, False)], (keys(X, 'on_flag'), keys(X, 'low_bits'), keys(A, 'low_bits'))
+    assert keys(X, 'high_part') == keys(A, 'high_part') == [('lsr', 5, False)] and ('lsl', 15, False) in keys(X, 'kept') and ('tst', 65536, False) in keys(A, 'kept')
+    for a, b, num in (('bits_orig.o', 'bits_t2_wip.o', ([512], [])), ('bits_t2_orig.o', 'bits_wip.o', ([], [256])), ('bits_orig.o', 'bits_wip.o', ([512], [256])), ('bits_t2_orig.o', 'bits_t2_wip.o', ([], []))):
+        rows = {x['name']: x for x in lint.lint_obj(SLOTS + '/' + a, SLOTS + '/' + b, all_funcs=True)}; d = rows['on_flag_wip']['diff']       # another bit: found in every pairing
+        assert d['path'] == ([('mark', None, ('&!=0', 512))], [('mark', None, ('&!=0', 256))]) and d.get('num', ([], [])) == num and set(d) <= {'path', 'num'}, (a, b, d)
+        assert all(not r['diff'] for n, r in rows.items() if n != 'on_flag_wip'), (a, b)
+    for f in sorted(x for x in os.listdir(SLOTS) if x.endswith('.o')): assert all(not r['diff'] for r in lint.lint_obj(SLOTS + '/' + f, SLOTS + '/' + f, all_funcs=True)), f
+    for f in sorted(os.listdir(SLOTS)):                                                                         # hygiene as for the other fixtures
+        b = open(SLOTS + '/' + f, 'rb').read(); t = scrub.binary_text(b, SLOTS + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
+ORDER = os.path.join(os.path.dirname(demo.FIX), 'order')
+def f21_branch_targets_and_block_order():
+    """cmp -d: the diff line count d aligns the instructions and does not see where a branch inside the function leads - that is counted
+    apart (bt), so the same instructions in another block order are not read as 'alignment only': d0 bt4 for two exchanged blocks of
+    equal instructions, d0 bt2 for the same behind a tbb table, d0 bt1 for one branch to another label, pool2 for two literals in
+    the other pool order. Code only one side has does not move the places behind it (d1 bt0, d2 bt0), and a function that is
+    alignment only (grade align) has d0 bt0 - as every match has, a function that calls itself included. Linked original and relocatable
+    original give the same counts."""
+    want = dict(swap_cold=('diff', 0, 4, 0, True), swap_tbb=('diff', 0, 2, 0, True), retarget=('diff', 0, 1, 0, False), extra_head=('diff', 1, 0, None, False),
+                pool_order=('diff', 0, 0, 2, False), grow=('diff', 2, 0, None, False), pad_only=('align', 0, 0, 0, False), recur=('diff', 1, 0, None, False))
+    for o in ('order.elf', 'order_orig.o'):
+        r = fcmp.compare_obj(ORDER + '/' + o, ORDER + '/order_wip.o', diff=True); by = {x['name']: x for x in r['funcs']}
+        got = {n: (x['grade'], x['diff'], x['bt'], x['pool'], x['bt_swap']) for n, x in by.items()}; assert got == want, (o, got)
+        assert by['swap_cold']['why'] == 'target' and by['swap_tbb']['why'] == 'table' and by['pool_order']['why'] == 'lit'
+        assert [(s['at'], s['to'], s['rto']) for s in by['swap_cold']['bt_sites']] == [(12, 36, 44), (24, 44, 36), (40, 16, 28), (48, 28, 16)], by['swap_cold']['bt_sites']
+        assert [(s['at'], s['why'], s['to'], s['rto']) for s in by['swap_tbb']['bt_sites']] == [(10, 'table', 12, 18), (11, 'table', 18, 12)], by['swap_tbb']['bt_sites']
+        assert by['swap_cold']['layout'] == 'the same instructions, 4 branch targets differ: blocks of equal instructions are in another order - not alignment', by['swap_cold']['layout']
+        assert by['retarget']['layout'] == 'the same instructions, 1 branch target differs: the branches lead to another place of the function - not alignment', by['retarget']['layout']
+        assert by['pool_order']['layout'] == 'the same instructions and branch targets, 2 literal loads use another pool slot (pool order)' and by['grow']['layout'] == '' == by['pad_only']['layout']
+        t = fcmp.fmt(r)
+        for k in ('DIFF @+0xc(target) d0 bt4  {the same instructions, 4 branch targets differ', 'DIFF @+0x18(bytes) d1 bt0\n', 'ALIGN d0 bt0  [alignment only', 'd0 bt0 pool2  {the same instructions and branch targets'): assert k in t, (o, k, t)
+        d = fcmp.difflines(ORDER + '/' + o, ORDER + '/order_wip.o', list(want))               # what a search minimises: d + bt + pool (so exchanged blocks are not 'diff 0')
+        assert {n: v[2:] for n, v in d.items()} == dict(swap_cold=(4, 0, 4, 0), swap_tbb=(2, 0, 2, 0), retarget=(1, 0, 1, 0), extra_head=(1, 1, 0, 0), pool_order=(2, 0, 0, 2), grow=(2, 2, 0, 0), pad_only=(0, 0, 0, 0), recur=(1, 1, 0, 0)), d      # (recur: the call of itself is not a difference)
+        assert 'd0' not in fcmp.fmt(fcmp.compare_obj(ORDER + '/' + o, ORDER + '/order_wip.o'))                 # without -d nothing is counted
+    for a in ('order.elf', 'order_orig.o', 'order_wip.o'):                                    # a file against itself: every function matches, nothing is counted
+        r = fcmp.compare_obj(ORDER + '/' + a, ORDER + '/' + a, diff=True); assert r['count']['match'] == len(r['funcs']) >= 8 and not any('diff' in x for x in r['funcs']), a
+    r = fcmp.compare_obj(ORDER + '/order.elf', ORDER + '/order_orig.o', diff=True); assert r['count']['match'] == 8, r['count']
+    O = fcmp.load(ORDER + '/order.elf'); Q = fcmp.load(ORDER + '/order_orig.o')                           # every function that matches is 0 away - also the one that calls itself
+    for n_, si in Q.func_syms(): x = fcmp.body_diff(O.body(O.funcs[n_][0]), Q.body(si), True); assert (x['d'], x['bt'], x['pool'], x['total']) == (0, 0, 0, 0), (n_, x)
+    # the strict comparison (the grades) is what it was: with no alignment given the places are compared by their ordinals
+    P = fcmp.Pair(None, None); assert P.cols is None and P.teq(None, (3, 0), None, (3, 0)) and not P.teq(None, (3, 0), None, (4, 0)) and P.teq(None, None, None, None) and not P.teq(None, None, None, (0, 0))
+    r = fcmp.compare_obj(ELF, demo.fix('codec.o'), diff=True); by = {x['name']: x for x in r['funcs']}        # the demo CU: the function that is alignment only has d0 bt0
+    assert (by['gain_of']['grade'], by['gain_of']['diff'], by['gain_of']['bt'], by['gain_of']['pool']) == ('align', 0, 0, 0) and by['find_slot']['diff'] > 0 and 'diff' not in by['grow_len']
+    for f in sorted(os.listdir(ORDER)):                                                                           # hygiene as for the other fixtures
+        b = open(ORDER + '/' + f, 'rb').read(); t = scrub.binary_text(b, ORDER + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
+SCOPES = os.path.join(os.path.dirname(demo.FIX), 'scopes')
+
+def f22_scope_trees():
+    """The scope trees of the debug information (fixtures/scopes: scopes.c compiled as it is - linked and relocatable - and as a
+    restoration that differs in one way per function, with -g1): a call that sits on another line, the same call sites in another
+    order, a call inlined on one side only, a nested scope the debug information keeps (a call without a prototype declares the
+    function there) and an inlined callee declared on another line are found, counted per kind and named - in functions whose
+    bytes match, which no line row tells. The functions are paired by address, in the object by section and offset; the original
+    against its own object agrees; fcmp.fmt says it behind the grade and keeps such a function under only_bad."""
+    from .. import scopes
+    want = dict(call_line=('match', 1, 0, 0, ['line']), call_order=('diff', 1, 0, 0, ['order']), extra_block=('match', 0, 1, 0, ['block']),
+                inline_only=('match', 1, 0, 0, ['inline']), decl_line=('match', 0, 0, 1, ['decl']))
+    for o in ('scopes.elf', 'scopes_orig.o'):
+        r = scopes.compare(SCOPES + '/' + o, SCOPES + '/scopes_wip.o', cache=False); F = r['funcs']
+        assert {n: (d['grade'], d['calls'], d['blocks'], d['decls'], d['kinds']) for n, d in F.items()} == want and r['paired'] == 6 and 'same' not in F, (o, F)
+        assert all(d['extents'] == 0 and len(d['dig']) == 8 for d in F.values())
+        assert F['call_line']['detail'] == ['call line   twice  original scopes.c:36 | rebuilt scopes.c:34'], F['call_line']['detail']
+        assert F['call_order']['detail'] == ['call order  original: twice:43 pick:43 twice:19 | rebuilt: pick:43 twice:19 twice:43', 'call moved  twice @scopes.c:43  original: call site 1 of 3 | rebuilt: 3 of 3'], F['call_order']['detail']
+        assert F['inline_only']['detail'] == ['- twice @scopes.c:58  (the original alone has it)'] and F['decl_line']['detail'] == ['declared    moved  original scopes.c:24 | rebuilt scopes.c:22']
+        assert F['extra_block']['detail'][0].startswith('lexical block  in the scope of the function: original 0 | rebuilt 1') and 'without a prototype' in F['extra_block']['detail'][0]
+        assert scopes.totals(F) == dict(calls=[3, 3], blocks=[1, 1], extents=[0, 0], decls=[1, 1]) and scopes.cells(scopes.totals(F)) == ('3/3', '1/1/0')
+        assert scopes.compare(SCOPES + '/' + o, SCOPES + '/scopes_orig.o', cache=False) == dict(paired=6, funcs={}, unpaired=0), o        # the original against its own object
+        res = fcmp.compare_obj(SCOPES + '/' + o, SCOPES + '/scopes_wip.o'); assert scopes.attach(SCOPES + '/' + o, SCOPES + '/scopes_wip.o', res, cache=False) is not None
+        t = fcmp.fmt(res, only_bad=True)
+        for k in ('MATCH  <calls 1 (line)>', 'DIFF @+0x0(bytes)  <calls 1 (order)>', 'MATCH  <blocks 1>', 'MATCH  <decls 1>', 'MATCH  <calls 1 (inline)>',
+                  'debug scopes: inline call sites differ in 3 function(s) (3 site(s)), lexical blocks in 1 (1), declaration lines in 1 (1), extents in 0 (0)  - of 6 function(s)'): assert k in t, (o, k, t)
+        tc = fcmp.fmt(res, only_bad=True, calls=True)                                                                       # the same bytes: the call site paired by the offset its code begins at - the call line the original has at that very call
+        assert 'same ' not in t and 'call line   twice' not in t and '      call line   twice +0x8  original scopes.c:36 | rebuilt scopes.c:34' in tc and '      by offset   1 of 1 call site(s) pair with the original' in tc and 'sites       original' not in tc, tc
+        bs = F['call_line']['bysite']; assert (bs['sites'], bs['paired'], bs['line'], bs['moved'], bs['only']) == ([1, 1], 1, 1, 0, [0, 0]) and 'bysite' not in F['call_order'] and 'bysite' not in F['inline_only'], bs      # (code that differs, a site without a partner: the reading by order)
+        r2 = fcmp.compare_obj(SCOPES + '/' + o, SCOPES + '/scopes_wip.o'); scopes.attach(SCOPES + '/' + o, SCOPES + '/scopes_wip.o', r2, cache=False, tables='all'); S = {x['name']: x['sites'] for x in r2['funcs'] if x.get('sites')}
+        assert set(S) == set(want) | {'same'} and S['call_line']['by'] == 'offset' and [(x['o'], x['r'], x['callee'], x['orig'], x['rebuilt'], x['at'], x['marks']) for x in S['call_line']['rows']] == [(1, 1, 'twice', 'scopes.c:36', 'scopes.c:34', [8, 8], ['line'])], S['call_line']
+        assert S['call_order']['by'] == 'order' and [(x['o'], x['r'], x['marks']) for x in S['call_order']['rows']] == [(1, 3, ['moved']), (2, 1, []), (3, 2, [])] and [x['marks'] for x in S['inline_only']['rows']] == [['original only']]
+        assert [(x['kind'], x['marks']) for x in S['extra_block']['rows']] == [('B', ['rebuilt only']), ('I', [])] and all(not x['marks'] for x in S['same']['rows']) and len(S['same']['rows']) == 3
+        ts = fcmp.fmt(r2, only_bad=True, sites=True); assert 'sites       original 1 | rebuilt 1 inlined call site(s), paired by where their code begins' in ts and 'paired by their order (the code differs' in ts and 'scopes.c:36 | scopes.c:34' in ts, ts
+        assert '<' not in fcmp.fmt(fcmp.compare_obj(SCOPES + '/' + o, SCOPES + '/scopes_wip.o'))                                   # nothing is said where nobody asked for the trees
+    T = scopes.parse(SCOPES + '/scopes.elf'); R = scopes.parse(SCOPES + '/scopes_wip.o')
+    assert T['dwarf'] and all(k[0] is None for k in T['funcs']) and all(isinstance(k[0], int) for k in R['funcs']) and len(T['funcs']) == len(R['funcs']) == 6
+    same = next(v for v in T['funcs'].values() if v['name'] == 'same')                                                            # a nested call site: pick > twice, then twice
+    assert [(e[0], e[1], e[2], e[3], e[4], e[7]) for e in same['ents']] == [(1, 1, 'I', 'pick', 'scopes.c:28', -1), (2, 2, 'I', 'twice', 'scopes.c:19', 0), (1, 1, 'I', 'twice', 'scopes.c:28', -1)], same['ents']
+    assert same['decl'] == 'scopes.c:28' and not same['abs'] and all(e[5] in ('scopes.c:18', 'scopes.c:19') and e[6] for e in same['ents'])
+    assert scopes.compare(demo.fix('demo.elf'), demo.fix('util.o'), cache=False)['funcs'] == {}                                    # the demo CUs that are restored completely agree here too
+    assert scopes.compare(SCOPES + '/scopes.elf', os.path.join(os.path.dirname(demo.FIX), 'order', 'order_wip.o'), cache=False) is None      # an object without debug information: nothing to compare
+    for f in sorted(os.listdir(SCOPES)):                                                                                           # hygiene: the only path inside is the directory the fixture was compiled in
+        b = open(SCOPES + '/' + f, 'rb').read(); t = scrub.binary_text(b, SCOPES + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert set(re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t)) <= {'/src/scopes'} and len(b) < 8192, (f, len(b))
+
 TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
-         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares, f16_value_sources, f17_told_values_and_decided_branches]
+         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares, f16_value_sources, f17_told_values_and_decided_branches, f18_branch_edges_and_traps, f19_argument_words, f20_locals_slots_and_bit_tests, f21_branch_targets_and_block_order, f22_scope_trees]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.have_fixtures():

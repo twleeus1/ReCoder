@@ -5,7 +5,7 @@
 
 Regenerate with `recoder contracts --write` (argparse definitions + the table in contracts.py). Common to all commands: `--json` prints one JSON document only,
 `{schema, command, argv, target, ok, exit, result{..., text[lines of the text output]}, evidence[{kind, what, ...}], limitations[{kind, what, ...}], versions{fcmp, lint}}`,
-`--no-evidence` omits the `Evidence:` / `Limitations:` lines after the text output. evidence.kind: bytes, insn, symbol, build, semantic, record, source, diag; limitations.kind: masked, approx, coverage, toolchain.
+`--no-evidence` omits the `Evidence:` / `Limitations:` lines after the text output. evidence.kind: bytes, insn, symbol, build, semantic, record, source, diag, run; limitations.kind: masked, approx, coverage, toolchain.
 
 | Command | What it does | Reads | Writes | --json result keys | Exit codes |
 |---|---|---|---|---|---|
@@ -14,27 +14,31 @@ Regenerate with `recoder contracts --write` (argparse definitions + the table in
 | `fn` | state, attempts and knowledge for a function | DB functions/attempts/patterns · review document (review_doc) | - | target, func, cu, state, osize, rsize, diff, note, attempts | 0 |
 | `todo` | list of mismatching functions | DB functions/attempts | - | target, counts{state: n}, rows[[function, CU, state, original size, rebuilt size, diff, attempts]] | 0 |
 | `pat` | patterns: list / show <name> / add <name> / search <word...> (search reads the knowledge files and needs no project) | DB patterns · knowledge/*.toml (search) | DB patterns(add) | patterns[{name, kind, cause, evidence, gcc, arch, score}] (search), query | 0 |
-| `log` | attempt log (adds a record when a pattern is given, lists otherwise) | DB attempts | DB attempts (when a pattern is given) | - | 0 |
+| `log` | attempt log: `log <target> <function> <name> [--result R] [--note TEXT]` adds a record, `log <target> <function>` lists the records (the options of a record without a name are an error) | DB attempts | DB attempts (when a pattern is given) | - | 0 / 1 (--result / --note / --hash without the name of what was tried: nothing is recorded) |
 | `note` | note / state of a function | - | DB functions(note/state) | - | 0 |
 | `run` | run the variant search | <sources>/<target> (read) · DB functions | DB attempts · DB cache · scratch copy | target, stats{verdict: n}, jobs, sec, candidates[{func, variant, judge, cu, diff}] | 0 |
 | `show` | show the diff of a variant | <sources>/<target> (read) | - | target, func, variant, changed[files] | 0 |
-| `verify` | full build of the current sources (in a copy) | <sources>/<target> (read) | scratch copy | match, line, numgap, size, identical, cu{CU: [matches, total, num, line]} | 0 |
-| `apply` | adopt a variant (after a full-build check) | <sources>/<target> (read) · DB functions | <sources>/<target> sources (when the checks pass) · backup · DB attempts | applied, reason, before, after, rows_lost (line rows of the original the variant loses - a warning, not a rejection) | 0 |
-| `apply-patch` | apply a manual edit (patch / .src / directory): check in a copy -> back up -> apply -> re-verify | <sources>/<target> (read) · patch / edited copy | <sources>/<target> sources (when the checks pass) · backup · DB attempts | applied, reason (applied, no-change, patch-failed, diag-marker, build-error, match-decreased, lint-rejected, lint-unavailable, illusory, call-added, reverted, dry-run), files, before, after, rows_lost (line rows of the original the edit loses - a warning, not a rejection), backup, gates{match_decreased, lint_state, lint_worse, illusory, call_added, new_match, edited, scope_change} (--strict) | 0 |
+| `verify` | full build of the current sources (in a copy) | <sources>/<target> (read) | scratch copy | match, line, numgap, size, identical, cu{CU: [matches, total, num, line]}, scopes{calls: [functions, entries], blocks, extents, decls} (where the original has debug information for functions: the scope trees that differ - inlined call sites with their call lines, lexical blocks, declaration lines, extents) | 0 |
+| `apply` | adopt a variant (after a full-build check) | <sources>/<target> (read) · DB functions | <sources>/<target> sources (when the checks pass) · backup · DB attempts | applied, reason, before, after, rows_lost (line rows of the original the variant loses - a warning, not a rejection), rows_changed, scopes, line_drift (as for apply-patch) | 0 |
+| `apply-patch` | apply a manual edit (patch / .src / directory): check in a copy -> back up -> apply -> re-verify | <sources>/<target> (read) · patch / edited copy | <sources>/<target> sources (when the checks pass) · backup · DB attempts | applied, reason (applied, no-change, patch-failed, name-mismatch (the input is no diff and is not named like a source file: input, closest[{file, likeness}] - the source files most like it), diag-marker, build-error, match-decreased, lint-rejected, lint-unavailable, illusory, call-added, reverted, dry-run), files, before, after, rows_lost (line rows of the original the edit loses - a warning, not a rejection), rows_changed{known, edited[{func, before, after, changed}], other[{func, cu, before, after, code_same, lost[], new[]}], worse, closer, same, unpaired[]} (line rows per function before / after as rows away from the original: the functions the edit writes, and - a warning, not a rejection - the functions it does not touch whose rows change), scopes{known, before[functions, entries], after[functions, entries], worse[{cu, func, before, after, kinds, detail[]}], closer[{...}], moved[{cu, func, n}]} (the scope trees of the debug information - inlined call sites with their call line DW_AT_call_line, order and nesting, lexical blocks, declaration lines: entries that differ from the original before / after; the functions that end farther from it are a warning, not a rejection - the line table does not show them), line_drift[{file, line, text, pin, counted, off, pins, verdict (intended \| consistent: the line rows of the build behind the directive are those of the original - a note; differs \| unverified - a warning), same[], shared[], weak[], differ[{cu, func, rebuilt_only[], original_only[], as_pinned}], shifted[], unjudged}] (`#line` directives of the edit that are still in force at a pin), backup, gates{match_decreased, lint_state, lint_worse, illusory, call_added, new_match, edited, scope_change} (--strict) | 0 |
 | `rescore` | score one variant again with illusory-match detection | <sources>/<target> (read) · DB functions | DB cache | variant, judge, cu_before, cu_after, diff_after, newmatch, touched | 0 |
-| `status` | build all units, record SHA and grades (--all); without arguments show the last record | all of <sources> (read) · DB status | DB status/functions.prov · scratch copy(status) | rows[{key, label, done, built, sha_ok, total, prev}], sha_ok, n, warns, unver | 0 / 2 (worse than the previous record) |
-| `cmp` | the comparer fcmp: <target\|original ELF> <.o> [function...], or <build unit> [function...] (the .o files of its status build copy) | original ELF · .o (unit form: the .o files of the status build copy) | scratch copy (unit form, rebuilt when the copy is stale) | count{grade: n}, unver, funcs[{name, grade, osize, rsize, why, cu}], unit, objects | 0 |
-| `lint` | semantic comparison (candidate behaviour differences): <target\|all> [function...] or <original ELF> <.o> [function...] | original · .o files of the status build copy | scratch copy (rebuilt when the copy is stale) | targets{target: {n, A, B, C, none}}, findings[{target, cu, func, grade, top}] | 0 |
+| `status` | build all units, record SHA and grades (--all); without arguments show the last record | all of <sources> (read) · DB status | DB status/functions.prov · scratch copy(status) | rows[{key, label, done, built, sha_ok, total (the grade counts; scopes{calls: [functions, entries], blocks, extents, decls} where the original has debug information for functions: the scope trees that differ from the original - inlined call sites with call line, order and nesting, lexical blocks, declaration lines, extents), prev, scopes[{cu, func, grade, brief, detail[]}] (the functions whose scope tree differs)}], sha_ok, n, warns, unver | 0 / 2 (worse than the previous record - also more scope entries that differ) |
+| `cmp` | the comparer fcmp: <target\|original ELF> <file.o> [function...], or <build unit> [--cu <CU>] [function...] (the .o files of its status build copy; the unit by its name, its label or the file name of its original - a CU name that one unit alone has stands for both) | original ELF · .o (unit form: the .o files of the status build copy) | scratch copy (unit form, rebuilt when the copy is stale) | count{grade: n}, unver, funcs[{name (the symbol - a function asked for by its source name is listed under it), grade, osize, rsize, why, cu, pads[{at, next (pool / table / code / end), align, orig, rebuilt}] + shift + shift_after (grade align: the padding that differs - where the function takes up the shift of the code in front of it -, the shift at its start and behind it), d + bt + pool + bt_swap + layout + bt_sites[{at, rat, why, to, rto}] (-d: instructions that differ, branch targets that differ through the alignment of the two bodies, with equal instructions the literal loads that use another pool slot, whether blocks of equal instructions changed places, the sentence for it, where), scopes{calls, blocks, decls, extents, kinds[line \| order \| inline \| block \| decl \| extent], detail[]} (the scope tree of the function in the debug information differs: inlined call sites - callee, call line DW_AT_call_line, order, nesting -, lexical blocks, declaration lines, extents; detail = the lines --calls prints (all of them with --sites); bysite{sites[original, rebuilt], paired, line, moved, only[original, rebuilt]} where the bytes of the function are the same: its call sites paired by the offset their code begins at - how many have another call line, stand at another place, have no partner), sites{by (offset \| order), n[original, rebuilt], rows[{o, r (place among the call sites of each side), depth, kind (I \| B), callee, orig, rebuilt (call line), at[offset in the original, in the rebuild], marks[line \| moved \| extent \| original only \| rebuilt only]}]} (--sites: the whole table of the entries)}], unit, objects, scopes{total{calls: [functions, entries], blocks, extents, decls}, paired} (null without debug information for functions) | 0 |
+| `lint` | semantic comparison (candidate behaviour differences): <target\|all> [function...] or <original ELF> <.o> [function...] | original · .o files of the status build copy | scratch copy (rebuilt when the copy is stale) | targets{target: {n, A, B, C, none}}, findings[{target, cu, func, grade, top}], source[{target, file, check (line-directive: a `#line` still in force at a pin), line, text, pin, counted, off, pins, verdict (differs: the line rows behind it are not those of the original \| unverified: no function can say), same[], shared[], weak[], differ[], shifted[], unjudged}], source_ok[{...}] (the same entries with verdict intended \| consistent: the rows behind the directive are those of the original - the pins there are lines of the generated file; printed with -v only) | 0 |
 | `audit` | review unverified applies (backup chain and attempts re-checked with lint) | backups · DB attempts · <sources>/<target> (read) | scratch copy(audit) | worse, unverified, with_items | 0 |
 | `prov` | provenance (confirmed / bytes-only / unverified) and guess notes: [target...] [--refresh] | DB functions · source comments · documents | DB functions.prov(--refresh) | counts{target: {confirmed, bytes, unverified}} | 0 |
-| `probe` | branch-probability diagnosis: sweep __builtin_expect + --param probabilities in copies and try natural forms | <sources>/<target> (read) · DB functions | DB probes/attempts/cache · scratch copy (diagnostic copy) | target, func, cu, base, expect (param \| patch \| fixed: how a probability reaches the compiler), expect_why (fixed), control{N: {ok, diff}} (patch: the unchanged source at each hit rate), probs, nbranch, gen_file, lines (exact \| approximate: why - how the line numbers were got), branches[{k, line, file (the line as the compiler counts it: the generated file with #line applied - the number of the dumps and the line table), src_line (the line in the edited file), at (the label of the output), kind, cond, cells, best}], best, pairs{tried, of, limit, stop (match \| limit \| all), tier} (the two-branch stage), combo{ok, diff, cu, N, window[N], cells{N: {ok, diff, cu}}, sets[{k, dir, p, ps, tried, line, file, src_line, at, cond, pred, hints}]} (a combination better than every single branch), natural{tried, found[…]}, hints, verdict, dump | 0 |
-| `crossport` | try a change that produced a match in one target on the same-named function of other targets (reports improvements only) | <sources>/<target> (read) · backups · DB functions/attempts | DB attempts · DB cache · scratch copy (with --apply the same as apply-patch) | found[{target, func, kind (code \| line), src, via, hunk, helpers, judge, ok, semantic, cu_before, cu_after, diff_before, diff_after, num_d, line_d, rows{lost, back, new, gone, known, funcs{function: {lost[rows], back[rows], new, gone}}}, rows_lost, lines{before, after, cu_before, cu_after, fixed[functions], worse[functions], lost, src_rows, code} (kind line: rows of the line table that differ from the original - the function, the CU), files, dir (the changed files, whole), diff (the same as a unified diff), patch (what cmd gives to apply-patch: dir, for kind line diff), cmd}], tried, pairs, changes, stats{judge: n}, na, reasons{na: {reason: n}, error: {reason: n}}, errors[{target, func, kind, name, src, via, hunk, reason, at, message, preview}], nobase[{target, cu, reason, at, message, candidates}], unported[{target, func, kind, src, tried, reasons}], lines{on, targets{target: {differ, sourced}}, pairs, helpers, candidates, tried, stats{judge: n}, na, reasons} (the line-table stage), applied | 0 |
+| `probe` | branch-probability diagnosis: sweep __builtin_expect + --param probabilities in copies and try natural forms | <sources>/<target> (read) · DB functions | DB probes/attempts/cache · scratch copy (diagnostic copy) | target, func, cu, base, expect (param \| patch \| fixed: how a probability reaches the compiler), expect_why (fixed), control{N: {ok, diff}} (the unchanged source at each hit rate: patch always, param when the CU holds a __builtin_expect), unstable[hit rates at which the control differs from the baseline - their columns are not read], foreign_expect{file: n} (where the preprocessed CU holds a __builtin_expect; with unstable), probs, nbranch, gen_file, lines (exact \| approximate: why - how the line numbers were got), branches[{k, line, file (the line as the compiler counts it: the generated file with #line applied - the number of the dumps and the line table), src_line (the line in the edited file), at (the label of the output), kind, cond, cells{p: {ok, diff, cu, dir, N, unstable, assumed (--bisect: not compiled - it lies between two hit rates that give the same function)}}, pred[{bb, comb, heur[[name, %]], how (first match: one prediction decides alone), ignored[[name, %]] (the predictions it leaves out)}], best}], best, pairs{tried, of, limit, stop (match \| limit \| all), tier} (the two-branch stage), combo{ok, diff, cu, N, window[N], cells{N: {ok, diff, cu}}, sets[{k, dir, p, ps, tried, line, file, src_line, at, cond, pred, hints}]} (a combination better than every single branch), inert[branch numbers --quick left out: both directions at the strongest setting left the function as it was], sweep{mode (grid \| bisect: --bisect compiles 50 %, the strongest hit rate and the middle of each direction, then the middle of every stretch whose ends give another function), compiled, grid (compiles of the full grid), rounds}, natural{tried, found[…]}, hints, verdict (probability-cause \| probability-partial \| not-probability \| no-branch \| control-unstable, +natural), dump | 0 |
+| `crossport` | try a change that produced a match in one target on the same-named function of other targets (reports improvements only) | <sources>/<target> (read) · backups · DB functions/attempts | DB attempts · DB cache · scratch copy (with --apply the same as apply-patch) | found[{target, func, kind (code \| line), src, via, hunk, helpers, judge, ok, semantic, cu_before, cu_after, diff_before, diff_after, num_d, line_d, rows{lost, back, new, gone, known, funcs{function: {lost[rows], back[rows], new, gone}}}, rows_lost, lines{before, after, cu_before, cu_after, fixed[functions], worse[functions], lost, src_rows, code, calls[before, after] (entries of the scope trees of the debug information that differ from the original over the CU), fcalls[before, after] (of the function), calls_worse[functions]} (kind line: rows of the line table that differ from the original - the function, the CU), files, dir (the changed files, whole), diff (the same as a unified diff), patch (what cmd gives to apply-patch: dir, for kind line diff), cmd}], tried, pairs, changes, stats{judge: n}, na, reasons{na: {reason: n}, error: {reason: n}}, errors[{target, func, kind, name, src, via, hunk, reason, at, message, preview}], nobase[{target, cu, reason, at, message, candidates}], unported[{target, func, kind, src, tried, reasons, heads[{src, here, there, tried}] (the function heads of the two variants where they differ - a head is not carried; tried: the return type of the source that was tried with the whole change, and how it was judged)}], review[{target, func, name, src, via, hunk, reason (drops-local \| needs-local \| redeclares-local: a local variable keeps the candidate from compiling), preview, dir, diff, files}] (such candidates written out as they stand, to finish by hand), skipped[{target, func, name, src, reason (source-differs \| same-text \| unlike \| no-change \| no-place \| no-text \| no-source), judged (now \| table), backup, text (differs \| same \| unlike), carry, last (when the function was last changed in the backup chain of the source \| now)}] (the pairs of a function that does not match and a source variant that got no candidate; the last five fields with source-differs: what --any-state would carry), skip{reason: n}, lines{on, targets{target: {differ, sourced}}, pairs, helpers, candidates, tried, stats{judge: n}, na, reasons} (the line-table stage), applied | 0 |
+| `exec` | run functions of the original and the rebuild in an emulator on the same inputs and compare what they do (calls out, stores, returned value): <build unit> [function...] or <original ELF> <rebuilt ELF \| .o> [function...] | original ELF · linked product / .o files of the status build copy (or the files named) · [exec] of the configuration · prototypes of the sources named there | scratch copy (rebuilt when the copy is stale) | target, original, rebuilt, jobs, differ, not_compared, not_run, weak, missing[], drivers{target, by (unit / original / --target: how the unit of the registered drivers is known; null: none), registered ([[exec.func]] entries of the configuration), off (--no-registered), used (functions an entry matched), functions, hooks[{file, names[], funcs[], replaced[]}] (--hook: the functions each file is laid over and the registered hooks it stands in for)}, funcs[{target, func, rebuilt, name, driver{entries, hook, hook_from (registered / command line), replaced}, worlds, same, differ, uninit, cut, arity, distinct, status{end of the original run: n}, stops{reason with its place: n}, cuts[{reason, build, n, world, input, status, func, offset, in_call, last_call, last_call_return, loop[[function, offset], [function, offset]]}], weak, weak_below, cov{orig: [instructions run, all], rebuilt: [..]}, args, ret, abi, open_calls{callee: n}, ignored{what was left out of the comparison (free(NULL) one side; open() mode without O_CREAT): n}, both_stopped{worlds (cut worlds in which both builds stopped early), same (the two stops alike: kind, reason, the call it came in, the last call out, the number of events), other, examples[{original, rebuilt, events[n, n], n, world, input}]}, first{kind, world, input, at, fills, before[], orig[], rebuilt[], trace{orig[], rebuilt[]} (--trace)}, examples[...], notes[], error, sec}] | 0 / 5 (a function behaves differently) / 1 (nothing could be run; a --hook that is for no function of the run) |
 | `export` | export a snapshot of per-target state, attempt history and patterns | DB · <sources>/<target> (read) (hashes) | snapshot file | file, sha256, targets, patterns, rows, bytes | 0 |
 | `import` | import a snapshot (merge) | snapshot file | DB patterns/functions/attempts/status/probes/provmeta | file, sha256, snapshot_at, added, skipped, drift, version_diff, dry_run | 0 |
 | `contracts` | generate the command list and I/O contract document (docs/commands.md) | argparse definitions | docs/commands.md (--write) | commands, in_sync | 0 / 1 (--check: the document is stale) |
 | `scrub-list` | build a forbidden-word list from original binaries (symbols, strings of 4+ characters, DWARF names / paths) | original binaries (symbols, strings, DWARF) | forbidden-word list file (-o) | words, sources{kind: n}, file | 0 |
 | `scrub-check` | forbidden-word check: do directories / files contain forbidden words (pre-publication check) | forbidden-word list · directories / files to check | - | files, binaries, not_looked_into[], hits, words, by_file[{file, hits, words}], allowed[{word, hits, reason}] | 0 / 3 (forbidden words found) |
 | `env` | build environment of an original: detect <ELF...> \| dockerfile <ELF\|detect.json> \| verify <target...> | original ELF (detect, dockerfile) · sources of one CU + toolchain (verify) | scratch copy (verify) · JSON / Dockerfile (-o) | op, files[{file, items[{key, value, confidence, evidence}]}] \| files[{dockerfile, notes}] \| results[{target, cu, rows[{item, original, rebuilt, verdict}]}] | 0 / 4 (verify: something differs) |
+| `variants` | compile hand-written source variants (a specification file: name -> text replacements in the sources) in copies and tabulate per variant the grade, diff line count, branch targets and line rows (line, discriminator, statement flag - as `apply-patch` counts them) of the watched functions, what else changed and which variants are the same code with the same rows | <sources>/<target> (read) · specification file (.py is run, .json is read) and / or --types FUNCTION (the type variants are made from the sources) | DB cache · scratch copy · --keep DIR (per variant the edited files, the .o, the dump files of its compiler options and <CU>.log, the output of the compiler; _base/: the current sources compiled the same way; _BASE/: BASE alone) · --emit FILE (the type variants as a specification) | target, spec, cus[], watched[function symbols], base{cu{CU: [matches, total]}, funcs{function: {state, osize, rsize, dist (d + bt + pool), d, bt, pool, rows (rows by which the line table differs from the original as a multiset of line, discriminator and statement flag - the measure of apply-patch), nrows, rows_missing[] + rows_surplus[] (the rows the original has more of / fewer of), lines + lost[] + surplus[] (the coarser measure: source lines with code on one side only), sign (instructions by which the sign-sensitive instructions - signed / unsigned conditions, asr / lsr, sxt / uxt, conversions, signed / unsigned helpers - differ from those of the original as a multiset), signs{key: [original, rebuild]}, sign_hint, scopes (entries by which the scope tree of the debug information differs from the original: inlined call sites - call line, order, nesting -, lexical blocks, declaration lines, extents), scope_kinds{calls, blocks, extents, decls, kinds[]}, scope_detail[]}}, line, rowdist (rows over all functions of the CUs), scopedist (scope entries over all functions of the CUs), optnote[] (what the compiler said about the options), full}, with_base (BASE alone, a variant record named (BASE)), notes[], variants[{name, judge (match \| better \| mixed (closer, a size further from that of the original) \| suspect (closer, the sign-sensitive instructions further from those of the original) \| same \| illusory \| worse \| rows-only \| scopes-only (the code and the rows of the baseline, another scope tree in the debug information) \| no-change \| error \| bad), why (error / bad), files[], edited[functions], file_scope, extra, types{func, file, line, kind (ret \| param \| local \| static \| for \| cast), what, old, new, flip (the signedness changes), was, now} (a variant of --types), optnote[], sign_away[], size_away[] (watched functions that still differ and moved away from the original), cu, dcu, funcs{as base + sign_delta{key: [baseline, variant, original]}, rows_changed, rows_lost[], rows_new[] (against the baseline)}, rowchg[functions whose row list is another one than in the baseline], scopechg[functions whose scope tree is another one than in the baseline], scopedist, dscopes (scope entries that differ from the original over the CUs, and against the baseline), other[{func, cu, before, after, rsize[before, after]}] (functions outside the watched ones whose grade or size changed), moved (functions with other bytes but the same grade and size - mostly shifted), newmatch[], lostmatch[], ddist, rowdist, drows, line, dline, same_as (an earlier variant with the same code and the same row list in every function), full{match, line, numgap, size, identical}}], counts{judge: n}, jobs, kept, kept_base, dump; --list: listed[{name, ok, why, files, types}], notes[] | 0 / 1 (the specification does not load, an edit of BASE does not fit, the baseline does not compile; --list: a variant does not fit) |
+| `containers` | Docker containers started below recoder commands are named <prefix><session>_<pid>[_<n>] (prefix: RECODER_CONTAINER_PREFIX, default recoder_): list them / rm those a recoder process that is gone left behind / run -- <command...> with the naming in force for every `docker run` below it | docker ps (names that start with the prefix) | docker rm -f of containers this scheme named (rm; run: what the command left behind) | op, prefix, containers[{name, state, status, image, mounts, session, owner, alive}], removed[] (list / rm); op, prefix, session, exit, removed[] (run) | 0 / 1 (docker is not there) / the exit code of the command (run) / 2 (any command: RECODER_CONTAINER_PREFIX is no container-name prefix) |
+| `wait` | wait until processes have ended: --pid PID..., and / or the other recoder commands whose arguments contain every WORD (`recoder wait status`), or every other recoder command (--any). recoder commands are found by their own argument vector, not by a pattern over command lines (a `pgrep -f` loop also finds the shell that runs it and never ends). Without arguments: list the recoder commands that run | /proc (the processes of this machine: argument vector, parent, state) | - | waited (seconds), ended[pid], left[pid], timeout; running[{pid, cmd, args}] (without arguments: the recoder commands that run) | 0 / 3 (--timeout passed and something still runs) |
 | `selftest` | self-test: pattern registration, example variants, package tests (fixtures, example project, MCP), project regression tests; without a project configuration it runs on a scratch copy of the example project | package tests/ (fixtures) · examples/demo (scratch copy) · [tests] directory of the configuration · DB (read) | scratch copies | failed | 0 / 1 (failures) |
 | `mcp` | MCP server over stdio: the tools status, fcmp, lint, search_patterns, env_detect, probe, submit_patch (each returns the --json document of its command) | JSON-RPC requests on standard input | JSON-RPC responses on standard output; whatever the called commands write (submit_patch = apply-patch --strict) | per tool call: the --json document of the command | 0 |
 
@@ -51,21 +55,25 @@ recoder run [-h] [--json] [--no-evidence] [-j J] [--beam BEAM] [--pat PAT] [--no
 recoder show [-h] [--json] [--no-evidence] target func variant
 recoder verify [-h] [--json] [--no-evidence] target
 recoder apply [-h] [--json] [--no-evidence] [--force] target func variant
-recoder apply-patch [-h] [--json] [--no-evidence] [--note NOTE] [--dry-run] [--force] [--strict] target patch [func]
+recoder apply-patch [-h] [--json] [--no-evidence] [--as FILE] [--note NOTE] [--dry-run] [--force] [--strict] target patch [func]
 recoder rescore [-h] [--json] [--no-evidence] target func variant
 recoder status [-h] [--json] [--no-evidence] [--all] [-j J] [-v] [--no-build] [--no-record] [targets ...]
-recoder cmp [-h] [--json] [--no-evidence] [-v] [-q] [-d] [--build] orig [obj] [funcs ...]
+recoder cmp [-h] [--json] [--no-evidence] [--cu CU] [-v] [-q] [-d] [--build] [--calls] [--sites] orig [obj] [funcs ...]
 recoder lint [-h] [--json] [--no-evidence] [-a] [-v] [-d] [-g G] [--build] [--no-build] target [funcs ...]
 recoder audit [-h] [--json] [--no-evidence] [-j J] [-v] [targets ...]
 recoder prov [-h] [--json] [--no-evidence] [--refresh] [-v] [--limit LIMIT] [targets ...]
-recoder probe [-h] [--json] [--no-evidence] [-j J] [--probs PROBS] [--depth DEPTH] [--combos COMBOS] [--branch BRANCH] [--top TOP] [--no-natural] [--dump] [--dump-only] [--keep] target func
+recoder probe [-h] [--json] [--no-evidence] [-j J] [--probs PROBS] [--depth DEPTH] [--combos COMBOS] [--branch BRANCH] [--top TOP] [--no-natural] [--dump] [--dump-only] [--keep] [--quick] [--bisect] target func
 recoder crossport [-h] [--json] [--no-evidence] [--to TO] [--func FUNC] [--from {backups,current,both}] [--all] [-j J] [--max MAX] [--limit LIMIT] [--apply] [--any-state] [--no-helpers] [--no-check] [--depth DEPTH] [--no-lines] [--only-lines] [sources ...]
+recoder exec [-h] [--json] [--no-evidence] [--rebuilt REBUILT] [--target UNIT] [--no-registered] [-n WORLDS] [--steps STEPS] [--time TIME] [--seed SEED] [-j J] [--mem MEM] [--args ARGS] [--cmd] [--follow FOLLOW] [--init INIT] [--plant PLANT] [--returns NAME=V[/V...]] [--nargs NAME=N] [--dump NAME:ARG:LEN] [--stop-at NAME[:N]] [--heap SIZE] [--ret {auto,r0,r0r1,d0,s0,none}] [--strict] [--hook [NAME[,NAME...]=]FILE] [--hook-arg KEY=VALUE] [--model MODEL] [--show SHOW] [--trace] [--build] [--no-build] [-v] target [funcs ...]
 recoder export [-h] [--json] [--no-evidence] [-o O] [--no-attempts] [targets ...]
 recoder import [-h] [--json] [--no-evidence] [--replace] [--dry-run] file [targets ...]
 recoder contracts [-h] [--json] [--no-evidence] [--write] [--check] [--file FILE]
 recoder scrub-list [-h] [--json] [--no-evidence] [-o O] [--min MIN] [--add ADD] [--add-file ADD_FILE] [--keep-common] [--common COMMON] inputs [inputs ...]
 recoder scrub-check [-h] [--json] [--no-evidence] [--words WORDS] [--top TOP] [--show SHOW] [--exclude EXCLUDE] [--allow ALLOW] [--no-default-allow] paths [paths ...]
 recoder env [-h] [--json] [--no-evidence] [--fast] [-w] [-o O] [--cu CU] {detect,dockerfile,verify} args [args ...]
+recoder variants [-h] [--json] [--no-evidence] [--types FUNCTION] [--kinds LIST] [--to {width,sign,both,all}] [--alias NAME=TYPE] [--with NAMES] [--emit FILE] [--fn FN] [--cu CU] [-j J] [--only ONLY] [--keep DIR] [--dump OPTIONS] [--rows] [--full {none,best,all}] [--sort] [-q] [--list] target [spec]
+recoder containers [-h] [--json] [--no-evidence] [--prefix PREFIX] [--force] [{list,rm,run}] [args ...]
+recoder wait [-h] [--json] [--no-evidence] [--pid PID] [--any] [--timeout TIMEOUT] [--interval INTERVAL] [WORD ...]
 recoder selftest [-h] [--json] [--no-evidence] [-v] [--no-toolchain]
 recoder mcp [-h] [--json] [--no-evidence] [--config CONFIG] [--timeout TIMEOUT] [--tools]
 ```
@@ -73,24 +81,28 @@ recoder mcp [-h] [--json] [--no-evidence] [--config CONFIG] [--timeout TIMEOUT] 
 ### Options
 * `scan`: `-j J`
 * `pat`: `--limit LIMIT` search: maximum number of patterns (0 = all); `--cause CAUSE`; `--evidence EVIDENCE`; `--source SOURCE`; `--variant VARIANT`
-* `log`: `--result RESULT`; `--note NOTE`; `--hash HASH`; `-n N`
+* `log`: `--result RESULT` of a record: better \| worse \| same \| partial ... (default manual); `--note NOTE` of a record: what was tried and seen; `--hash HASH` of a record: digest of the source tried; `-n N` records to list (default 15)
 * `note`: `--state STATE`
 * `run`: `-j J`; `--beam BEAM`; `--pat PAT`; `--no-combo`
 * `apply`: `--force` apply when match is equal even without a size / line-table gain; override the added-call and semantic (lint) rejections (the diagnostic-marker rejection cannot be overridden)
-* `apply-patch`: `--note NOTE`; `--dry-run`; `--force` override the match-drop and semantic (lint) rejections (never the diagnostic-marker rejection or the final revert); `--strict` no --force; also reject when the semantic state is unavailable, when the gain is illusory (no edited function newly matches) and when calls were added to a function that does not match (what the MCP tool submit_patch uses)
+* `apply-patch`: `--as FILE` the source file that the edited copy replaces, for a copy kept under another name (not for a diff or a directory); `--note NOTE`; `--dry-run`; `--force` override the match-drop and semantic (lint) rejections (never the diagnostic-marker rejection or the final revert); `--strict` no --force; also reject when the semantic state is unavailable, when the gain is illusory (no edited function newly matches) and when calls were added to a function that does not match (what the MCP tool submit_patch uses)
 * `status`: `--all`; `-j J`; `-v`; `--no-build` only compare the existing products of the copy; `--no-record`
-* `cmp`: `-v`; `-q` omit matches; `-d` diff line counts; `--build` unit form: rebuild the copy first
+* `cmp`: `--cu CU` unit form: only this CU of the unit (repeatable); `-v`; `-q` omit matches (a matching function whose debug scopes differ is kept); `-d` diff line counts: dN instructions that differ, btN branch targets that differ (the same instructions in another block order: d0 with bt > 0 is not alignment), poolN literal loads in another pool slot; also what --calls shows; `--build` unit form: rebuild the copy first; `--calls` below each function whose scope tree in the debug information differs (the <calls N ...> behind its grade): the inlined call sites whose call line (DW_AT_call_line), order or nesting differs - original against rebuild, with the callee -, lexical blocks, declaration lines and extents. Where the bytes of the function are the same the sites are paired by the offset their code begins at (`call line <callee> +0x<offset> original L \| rebuilt L`: the call line the original has at that very call), else by their order; `--sites` --calls without a cut, and below it the whole table of the entries of each function that differs (of every function asked for by name): each inlined call site and lexical block of both sides - place in the order of each side (o# / r#), offset, nesting, callee, call line of the original \| of the rebuild - paired by offset where the bytes are the same, else by order
 * `lint`: `-a` matching functions too; `-v` also show functions without differences; `-d` print the fact sets; `-g G` lowest grade to show, A\|B\|C (default C); `--build` rebuild the copy; `--no-build` use the copy even when it is stale
 * `audit`: `-j J`; `-v`
 * `prov`: `--refresh` recompute from the status copy, the sources and the records; `-v`; `--limit LIMIT`
-* `probe`: `-j J`; `--probs PROBS` probabilities (comma separated, default 55,65,75,85,90,95,99); `--depth DEPTH` 2 = up to combinations of two branches (default); `--combos COMBOS` compiles of the two-branch stage (default: as many as the single-branch stage, at least 64, at most [probe] max_combo = 240); `--branch BRANCH` only these branch numbers (comma separated); `--top TOP`; `--no-natural` skip the natural-form candidates; `--dump` also summarise the fnsplit / ipa-inline / IRA / profile_estimate dumps; `--dump-only` dump summary only; `--keep` keep the dump work directory
+* `probe`: `-j J`; `--probs PROBS` hit rates of the sweep (comma separated; default [probe] probs, else 50,55,65,75,85,90,95,99; a value below 50 is the hit rate 100 - p of the other direction); `--depth DEPTH` 2 = up to combinations of two branches (default); `--combos COMBOS` compiles of the two-branch stage (default: as many as the single-branch stage, at least 64, at most [probe] max_combo = 240); `--branch BRANCH` only these branch numbers (comma separated); `--top TOP`; `--no-natural` skip the natural-form candidates; `--dump` also summarise the fnsplit / ipa-inline / IRA / profile_estimate dumps; `--dump-only` dump summary only; `--keep` keep the dump work directory; `--quick` screen first: every branch in both directions at the strongest hit rate only (2 compiles a branch); the branches that leave the function as it is get no sweep and no place in the two-branch stage. For functions with many branches in a large CU - a branch that moves only between the extremes is missed; `--bisect` single-branch sweep by bisection instead of the whole grid: 50 %%, the strongest hit rate and the middle of each direction, then the middle of every stretch whose two ends give another function - what lies between two hit rates that give the same function is not compiled (shown with ~). For a function most of whose branches move, where --quick leaves nearly everything to sweep (the two go together): a quarter to a half fewer compiles; a change that comes and goes again between two swept hit rates is missed
 * `crossport`: `--to TO` targets to try (comma separated, default = the same family); `--func FUNC` only these function names (comma separated); `--from FRM` where changes come from: backup chain / text that matches now / both; `--all` also between targets outside a family; `-j J`; `--max MAX` maximum number of candidates per (function, change); `--limit LIMIT` maximum number of destination functions to try; `--apply` apply improvements (better) through the apply-patch path (lint and marker checks included); `--any-state` also take changes of source functions that do not match yet (default: only functions that match in the source target); `--no-helpers` do not carry the changes of helpers (called functions without a row of their own, merged into the function by the compiler); `--no-check` compile every candidate (default: a candidate that uses names the destination does not have is counted as na, not compiled); `--depth DEPTH` combination steps: join the best candidates of the function and its helpers, then add one hunk per step while it improves (0 = single candidates only); `--no-lines` skip the line-table stage (functions whose code matches and whose line table differs, tried with the text of a variant whose line table agrees); `--only-lines` run the line-table stage alone
+* `exec`: `--rebuilt REBUILT` rebuilt file to run instead of the product of the status build copy (a linked variant, a .o); `--target UNIT` with files: the build unit whose registered drivers ([[exec.func]]) and prototypes the run uses (default: the unit whose original the first file is); `--no-registered` do not use the [[exec.func]] entries of the configuration: only the command line drives the functions; `-n, --worlds WORLDS` worlds per function (default [exec] worlds, else 500); `--steps STEPS` instructions a run may execute (default 200000); `--time TIME` seconds per function, 0 = no limit (default 60); `--seed SEED` seed of the world generator (default 1); `-j J` processes (default: half the CPUs, one per 1.5 GB of free memory, at most 8; never more than 16); `--mem MEM` memory limit of one process in MB (default 2048); `--args ARGS` arguments of the function, separated by blanks or commas: N, ?, s:TEXT, S[:a\|b], b:SIZE, B:SIZE, ctx[:SIZE], v[:SIZE], d:X, D, F, Q, f:SYM, g:SYM, a, argc argv[:a\|b], cs, null (default: from the prototype / mangled name / code); `--cmd` the function takes (argc, argv, context): the same as --args "argc argv ctx"; `--follow FOLLOW` callees to run with the function instead of answering them (comma separated; for a callee one build has inlined); `--init INIT` functions to run once before the worlds (static initialisers; comma separated); `--plant PLANT` force a value in every world: NAME[+OFFSET][+STRIDE*COUNT][:SIZE]=VALUE[/VALUE...] - NAME a global or arg<k>; VALUE an integer, s:TEXT, &SYMBOL or blob (repeatable); `--returns NAME=V[/V...]` what a call out returns (repeatable); `--nargs NAME=N` argument words of a call out (repeatable); `--dump NAME:ARG:LEN` also compare LEN bytes at pointer argument ARG of the calls to NAME (a buffer on the stack; repeatable); `--stop-at NAME[:N]` end the run at the N-th call of NAME (default the first) as if the function returned there - for a function that never returns (a main loop: --stop-at sleep:1; repeatable); `--heap SIZE` heap of the emulator in bytes, with k / M / G (default [exec] heap, else 8M) - for a function that allocates more; `--ret RET` where the function returns its value (default auto: prototype, else what its code sets); `--strict` record every call as an event, also the modelled library functions (strlen, memcpy ...); `--hook [NAME[,NAME...]=]FILE` Python file with setup(E, world) / args(E, world) / rets(E, world) / observe(E, world), laid over the functions it is for - those named in front of `=` (patterns; `*` = all that run), else those its HOOK_FOR = [...] names, else the functions named on the command line; every other function keeps its registered driver (repeatable); `--hook-arg KEY=VALUE` an entry of the dict HOOK the hook file sees (repeatable); `--model MODEL` optional library models: cow-string (repeatable); `--show SHOW` differences to print per function (default 2); `--trace` print the whole event lists of the first difference (or of the first world); `--build` rebuild the copy; `--no-build` use the copy even when it is stale; `-v` also the symbols, argument specification and cut reasons
 * `export`: `-o O` file (.json or .json.gz); `--no-attempts`
 * `import`: `--replace` delete the existing rows of those targets first; `--dry-run`
 * `contracts`: `--write` update the document; `--check` is the document up to date; `--file FILE` document to write the reference into (default docs/commands.md)
 * `scrub-list`: `-o O` list file (standard output when omitted); `--min MIN` minimum word length (default 4); `--add ADD` word to add to the list (repeatable; i:substring w:word p:phrase, no prefix = i); `--add-file ADD_FILE` file with one word to add per line; `--keep-common` do not drop common words (C standard names, English words, ...); `--common COMMON` reference text of common words (files / directories: system headers, dictionaries, ...; repeatable)
 * `scrub-check`: `--words WORDS` forbidden-word list file (default: [scrub] words of the configuration); `--top TOP` number of rows in the file table; `--show SHOW` number of words shown per file; `--exclude EXCLUDE` path pattern to leave out of the check (repeatable); `--allow ALLOW` word to allow (repeatable; added to [scrub] allow of the configuration and the packaged allow list); `--no-default-allow` do not use the packaged allow list (knowledge/scrub_allow.toml)
 * `env`: `--fast` detect: skip the DIE walk (no --gc-sections / optimisation-shape evidence); `-w` detect: do not shorten values and evidence; `-o O` detect: also write the result as JSON; dockerfile: write the draft to this file; `--cu CU` verify: compile this CU instead of the shortest one
+* `variants`: `--types FUNCTION` make the type variants of these functions (repeatable, comma separated; names as in the source or symbols, `file.c:name` when several files define the name): every declaration of an integer type - return type with its prototypes, parameters (C), locals, for-declarations, casts - gets the other types of its width (int <-> long <-> unsigned int <-> unsigned long on a 32-bit target), one site per variant. With a specification file: on top of its BASE, next to its VARIANTS; `--kinds LIST` --types: the sites to vary, of ret,param,local,cast (default: all); `--to TO` --types: the alternatives - width = the other spelling of the same signedness (int <-> long), sign = the other signedness (int <-> unsigned int), both (default), all = every other type of the width; `--alias NAME=TYPE` --types: a typedef of the project that stands for an integer type (repeatable), e.g. --alias u32="unsigned int"; size_t, ssize_t, int32_t, uint32_t are known; `--with NAMES` make these variants (comma separated; of the specification or of --types) part of BASE and try the others on top of them: the next step after a variant that helped; `--emit FILE` --types: also write the variants as a specification file (Python) to edit and combine by hand; `--fn FN` function to watch (repeatable; default: FUNCS of the specification, else the functions the edits touch); `--cu CU` CU to compile (repeatable; default: CU of the specification, else the CUs of the edited files); `-j J`; `--only ONLY` only these variants (comma separated). A variant that --with made part of BASE is answered by the line (BASE): `--with X --only X` shows what X alone does, `--with X --only Y` tries Y on top of X; `--keep DIR` leave every variant in DIR/<name>/: the edited source files (a directory `apply-patch` takes), the compiled <CU>.o, the dump files of its compiler options and the output of the compiler (<CU>.log) - and the current sources compiled the same way in DIR/_base/; `--dump OPTIONS` compiler options for every compile, the baseline too (instead of DUMP of the specification) - dump options such as '-fdump-tree-optimized -fdump-rtl-expand': with --keep the dump files are left next to each <CU>.o; `--rows` name the line rows of the watched functions below each variant: what the original has more of / fewer of, and what the variant lost or gained against the baseline; `--full FULL` also run the full build in a copy for the variants judged match / better (best) or for all that compile (all): total matches, line, num, size, IDENTICAL; `--sort` best first instead of the order of the specification; `-q` leave out the variants that change nothing; `--list` only check that the edits fit the sources and list the variants (nothing is compiled)
+* `containers`: `--prefix PREFIX` the prefix to list / remove / name with (default: RECODER_CONTAINER_PREFIX, else recoder_); `--force` rm: also the containers of recoder processes that are still running
+* `wait`: `--pid PID` wait for this process (repeatable; any process); `--any` wait for every other recoder command; `--timeout TIMEOUT` give up after this many seconds with exit code 3 (default 3600; 0 = no limit); `--interval INTERVAL` seconds between two looks (default 2)
 * `selftest`: `-v`; `--no-toolchain` skip the tests that compile (they need the Docker image of the example project)
 * `mcp`: `--config CONFIG` project configuration for the tool calls (default: RECODER_CONFIG / recoder.toml found from the current directory); `--timeout TIMEOUT` seconds one tool call may run; `--tools` print the tool definitions as JSON and exit
 <!-- contracts:end -->
@@ -104,10 +116,10 @@ optimisation differences). Only A and B items count for the semantic check of `a
 | Grade | Categories |
 |---|---|
 | A | string · call target · float constant · global / function address · log line number |
-| B | integer constant · call count · call argument · **argument source** · **return value undefined** · **return value source** · global offset · read-only data · call always followed by · call condition reversed |
+| B | integer constant · call count · call argument · **argument source** · **argument width** · **return value undefined** · **return value source** · global offset · read-only data · call always followed by · call condition reversed |
 | C | call condition (with / without a constant) · small constant · **float constant as integer** · field offset · return constant · constant store · order of global stores · only in expanded body · address inside a string |
 
-**Value sources** (lint v7). The words a call receives and the value a function returns are followed back - through register copies,
+**Value sources** (lint v7; the edge rules below are those of v8, the argument words of the `call argument` category those of v9; which local, stack slots path by path, what a computed value is computed from and the shapes of a bit test are v10). The words a call receives and the value a function returns are followed back - through register copies,
 spills and joins - to what produced them, and the sources are compared between original and rebuild. A source is one of:
 
 | Written | Source |
@@ -116,14 +128,27 @@ spills and joins - to what produced them, and the sources are compared between o
 | `f()` · `f() high word` | what the call of `f` left in r0 (d0 for a floating-point result) · in r1 |
 | `argument r1` · `argument r2+24` | the value the function was entered with · plus an offset |
 | `[name+4]` · `[+0x10]` · `[stack]` · `[?]` | loaded from a global · from a member at that offset · from the stack · through a pointer that was not followed |
-| `computed` | the result of arithmetic (two computed values are not told apart) |
-| `&local` · `not set` | the address of a local · nothing wrote the register |
+| `computed` | the result of arithmetic (two computed values are not told apart; what it is computed from decides whether it may be the `argument + n` of the other side - below) |
+| `&local` · `&local (arg0 of f('fmt'))` · `not set` | the address of a local · the local whose address is also that argument of that call (v10: which local) · nothing wrote the register |
 
 * `argument source  original only: note(arg0='start(%d)') arg1=0 | rebuilt only: note(arg0='start(%d)') arg1=[+0x4]` - at the call of
   `note` with that format string the original passes 0 as word 1, the rebuild a member. The call is named by its target and its constant
-  arguments; without the parentheses (`note arg1=...`) the item holds for all calls of the target together. Where a branch has compared a
-  value with a constant, it is that constant on the equal side: a register that holds the result of a comparison function behind `beq`
-  reads `0`.
+  arguments; without the parentheses (`note arg1=...`) the item holds for all calls of the target together.
+* What a branch tells about a value holds on each of its edges:
+  * *equal side* - where a branch has compared a value with a constant, the value is that constant there: a register that holds the
+    result of a comparison function behind `beq` reads `0`, `cmn r5, #1 ; beq` tells `-1`, `cmp r4, r6` with r6 = `&object` tells that
+    address (in a linked file the address is a number, in an object a relocated symbol - both read the same);
+  * *unequal side* - the value is not that constant there. A pointer that is 0 on one way into a join and is tested behind the join
+    (`if (p) use(p)`) has no source `0` at `use`; so the shape with the test and the shape where the compiler sends the 0 way straight
+    past the use (jump threading) read the same;
+  * *conditional runs* - an IT block or a run of conditionally executed instructions is the arm that ran wherever the condition of
+    its flags is known: under the same condition, and on each edge of a conditional branch on the same flags - also when an
+    unconditional instruction separates the run from the branch (`cmp r0, #0 ; movlt r4, r5 ; ldr r2, [sp] ; blt L`: at L r4 is r5).
+* A path ends at a trap (`udf`, what the compiler emits for `__builtin_trap` and at the end of a path it has proved undefined) like at a
+  call that does not return: the block placed behind it is reached from elsewhere only, and the values of the trap path are no sources
+  there. For the path facts the trap is a way out of the function.
+* `free(0)` and `delete` of a null pointer do nothing: a `0` that only one side passes to `free`, `operator delete` or
+  `operator delete[]` is no finding (one side tests the pointer, or the compiler skips the call on that way).
 * `return value source  original only: r0=find() | rebuilt only: r0=argument r0` - the registers compared are those some instruction
   sets for the caller: d0 for a floating-point result of the hard-float calling convention (detected from the object), else r0, and r1
   with it for a double-word result. A function that sets none of them on either side returns nothing and is skipped.
@@ -136,7 +161,791 @@ spills and joins - to what produced them, and the sources are compared between o
   function of the original whose first instruction saves argument registers takes a variable list, its last named argument is the
   format), from the code of the callee in the linked original (argument registers read before written), or from a mangled C++ name.
   A call of which none of this is known - most calls through a pointer - is not looked at.
+* **Call arguments (v9).** The `call argument` category (constant arguments) and the key of a call site read the words the target
+  takes, not every register that holds a constant at the call: the prototype tables; every word for a function with a format
+  string; the code of the callee in the linked original where it is conclusive - no argument register can reach, unwritten, a
+  call whose own arguments are not known (through a pointer, to a function that is neither in the tables nor defined in the
+  original nor named with its parameter types); where the code leaves that open, or there is no such code, the parameter list of a
+  mangled C++ name (the larger of the two - a name may be one short for a class result and one long for a static member, the
+  code never reads too many); every word, as before v9, when none of these tells. A register beyond the words that holds a
+  constant set early for another path - `movw r2, #half` in front of a branch, `bl f(int, char)` on one side of it - is no
+  argument, no site key and no integer constant of the function. An argument word the callee never reads is no behaviour:
+  it is not compared (`recoder lint <target> <function> -d` shows the fact sets).
+* **Which local (v10).** `argument source  original only: log(arg0='shell message : %s') arg1=&local (arg0 of sprintf(arg1='%s/%s')) |
+  rebuilt only: log(arg0='shell message : %s') arg1=&local (arg0 of sprintf(arg1='%s &'))` - both sides pass the address of a local
+  in that word, but not the same local: the original passes the buffer the first `sprintf` fills, the rebuild the one the second
+  fills. A stack position says nothing across two builds (the frames differ), so a local is known by its *roles*: the argument
+  words that are the address of this local and of no other, at the sites of a call key both sides have (or of a target as a
+  whole). A role pairs the local of the original that has it with the one of the rebuild that has it. A role that pairs two
+  locals each of which shares **more** roles with another local is the finding; each side is named by a role of the local it
+  passes. Not found: a local that has no other such role (a buffer used once), one role against one (not told which of the two
+  differs), an address at a position that is not known (an element chosen at run time), and two variables of separate scopes that
+  share one stack slot on one side only (they read as one local there).
+* **Stack slots, path by path (v10).** A value read from a stack slot of the function's own - a spilled register, a local whose
+  address is never taken - is followed back to the stores that reach that load, one path at a time, where the state of the
+  emulation does not hold the slot: two ways join and one of them has not written it, or the function hands out the address of
+  a local at a position that is not known (`p = flag ? one : two`), after which no slot was trusted across a call and every such
+  load read `[stack]` - which hides whatever the other side passes there. A slot that holds one pointer for most of the function
+  and is written again on one way (the compiler uses a spill slot twice) gives each load what was stored on the ways to it. Own
+  slots are those below the lowest local whose address the function takes at a known position; a load at or above it still
+  reads `[stack]`. What a branch behind the store told of the stored value holds for the load (`str r0, [sp, #4] ; cmp r0, #0 ;
+  bne` ... `ldr r0, [sp, #4]` on the equal side reads `0`). `ldm` / `stm` through a register that holds a stack address
+  (`add r4, sp, #60 ; ldm r4, {r4, r5, sl}`) read and write slots like the `sp`-relative forms.
+* **Computed from (v10).** A computed value carries what it is computed from: an argument, a local, anything else that is known
+  (a loaded value, the result of a call, a global). `computed` on one side against `argument + n` or `&local` on the other is
+  no finding only when the computation starts from that argument / from a local, or it is not known what from - the element of
+  an array inside the object, addressed two ways. `argument source  original only: find(arg2=1) arg1=computed` with
+  `arg1=argument r0+64` on both sides elsewhere says: at one site the original passes an address computed from a loaded pointer
+  (`table[i]`) where the rebuild passes the member of the object every time. (`recoder lint ... -d` prints the fact sets - `aloc`
+  is the local behind every `&local` word, as a stack position of that build; the text of an item stays `computed`.)
+* **Argument width (v11).** `argument width  original only: send arg0: whole word | rebuilt only: send arg0: 8 bits (zero-extended)`
+  - the two sides hand the word over in different widths: one narrows the value on its way into the register (`uxtb` / `sxth`, a
+  byte or halfword load - also of a word spilled to a slot of the function's own -, `and` with 0xff / 0xffff, a shift left and back
+  by 24 / 16) where the other passes the whole word (`vcvt ; vmov r0, s15` against `vstr s15, [sp, #20] ; ldrb r0, [sp, #20]`: a
+  cast such as `(unsigned char)` in one source only - both sides read `computed` as their source). A value is as wide as where it
+  is made: copies and spills keep the width, a constant has none, a word with several widths on one side (merged sites, a join)
+  or an unknown one tells nothing. Per call site key and per target as a whole, like the argument source.
+* **One bit test, several shapes (v10).** The comparison that decides a call (`call condition`) reads a flag-setting shift by a
+  constant as the test of the bits it moves into the flags - the relation the `tst` / `cmp` of the same test gives:
+
+  | Code | Reads as |
+  |---|---|
+  | `lsls rY, rX, #31-k` + `mi` / `pl` | bit k set / clear - `tst rX, #1<<k` + `ne` / `eq` (`lsls r3, r0, #22 ; bmi` = `tst r0, #512 ; bne`) |
+  | `lsls rY, rX, #32-n` + `eq` / `ne` (ARM: `movs rY, rX, lsl #32-n`) | the low n bits - `tst rX, #(1<<n)-1` |
+  | `lsls rY, rX, #n` + `cs` / `cc` · `lsrs rY, rX, #k+1` + `cs` / `cc` | the last bit moved out: bit 32-n · bit k |
+  | `lsrs rY, rX, #n` / `asrs` + `ne` / `eq` | `rX u>= 2^n` / `u< 2^n` - the same as `cmp rX, #2^n-1 ; bhi` and `tst rX, #-2^n` |
+  | `tst rX, #0x80000000`, a carry that is bit 31, `asrs` + `mi` / `pl` | `rX < 0` / `>= 0` |
+  | `and` / `bic` / `ubfx` / `lsr` with a constant, then `cmp rZ, #0` or `cbz` / `cbnz` | the test of those bits of the source register (`ubfx r3, r0, #0, #12 ; cbnz r3` = `tst r0, #0xfff`) |
+
+  GCC 4.9 / 5 emit the `mi` / `pl` and `eq` / `ne` shapes (Thumb-2: `lsls` where a low scratch register is free, `tst.w` where
+  not; ARM: `tst`, `movs` with a shift); the carry shapes are read for hand-written code. The mask or bound of such a test is an
+  integer constant of the function only as far as the other side uses it (no `integer constant 512` on the `tst` side alone).
+  Still apart: a condition of a shift that is none of these (`lsls` + `hi`: reported as `lsls hi`), `bics` (reported as
+  `bics ne`), a narrowed copy (`uxtb r3, r0 ; cmp r3, #0` is the value of a byte variable, not a bit test), a value shifted
+  left and then compared (`lsl r5, r3, #3 ; cmp r5, #0`: a scaled count), and a chain of two such instructions.
 * Not a finding by design: the same value in another register or stack slot; a merged tail (the sources of all sites of a call are
-  compared as sets); `computed` against `argument + offset` or `&local` (an element address); the steps of a count next to `computed`
-  on both sides; a member against `[?]`; anything on a side that holds `[stack]` (content of the stack that was not followed) or
-  `not set`. Functions graded match / align show none of these items.
+  compared as sets); `computed` against `argument + offset` or `&local` where the computation may start from that argument or a
+  local (an element address); the steps of a count next to `computed` on both sides; a member against `[?]`; anything on a side
+  that holds `[stack]` (content of the stack that was not followed) or `not set`. Functions graded match / align show none of
+  these items.
+* Limits of the edge rules: a value is told only where one tracked value is compared with a constant or an address (`eq` / `ne`, `cbz` /
+  `cbnz`) - ranges (`<`, `>`) tell nothing; a register that holds a set of constants without a name of its own (`0` or `5`, joined) is
+  not narrowed by a test; a second test of an already tested value is still read as open (both edges are paths).
+
+## Comments `recoder crossport` carries
+A change is carried with its comments. A comment that cites the original of the SOURCE variant - an offset (`+0x1c`), an address, a
+quoted instruction, the word `original` - is evidence of another binary in the destination: it is marked in the candidate and the
+patch, `/* [evidence of app_v1] original +0x1c: cmp r0, #193 ... */` (check it against the destination's original before you keep
+it). `[crossport] evidence = "mark" | "drop" | "keep"`, `evidence_mark = "evidence of {source}"`, `evidence_words = [...]` (more
+words or patterns that make a comment evidence). A marked comment and the comment it came from are the same text for later runs.
+
+## What `recoder crossport` did not try
+
+The default mode carries the text of a function only when that function matches in its own target now (asked of the current sources,
+not of the functions table). Every pair of a function that does not match in the destination and a source variant that got no
+candidate is in `skipped[]` of the result with its reason, `skip{reason: n}` counts them, and the text names the pairs worth a second look:
+
+```
+crossport: 2 sources, 182 backup changes, 12 portable (destination function, change) pairs (0 of helpers), 26 candidates: 23 scored (2 parallel jobs), 3 not applicable
+  not tried (source-differs): 26 (function, source) pair(s) - the function does not match here and the same-named function of the source variant does not match there either; 26 of them have something to carry:
+      libnet_v1        net_send                       ← libnet_v2        1 backup change(s), text differs
+      …
+      `--any-state` tries them (add --func <name> to try one) - the text of a function that does not match is no proven solution: for a change the original backs
+  no candidate: no-place=6 unlike=4  (pairs with a source function that matches; no-source = functions no source variant has)
+```
+
+| Reason | The pair got no candidate because |
+|---|---|
+| `source-differs` | the same-named function of the source variant does not match in its own target either, so the default mode does not take its text. The record says what `--any-state` would have to carry: `backup` = changes of the function in the backup chain of the source (null with `--from current`), `text` = its text now against the text here (`differs` / `same` / `unlike`; null with `--from backups`), `carry` = one of the two is there; `judged` = `now` when the compile of the current sources gave the verdict, `table` when the functions table of the last scan did (the compile does not know the function: `recoder scan <source>`) |
+| `same-text` | the source function matches, its text is the same as here and its backup chain holds no change of it - the difference comes from the compiler, the surrounding code or a helper |
+| `unlike` | the same-named function of the source variant is another function (the texts are less than half alike) |
+| `no-change` | `--from backups`: the source function matches and its backup chain holds no change of it |
+| `no-place` | there is a change, and no hunk of it finds its place in the function here (the function here has it already, the lines around it differ, or the function / the helper is not found in these sources) |
+| `no-text` | the function was not found in the sources of one of the two variants |
+| `no-source` | no source variant has a function of this name (`src` is null) |
+
+A pair under `source-differs` is left out on purpose: a text that does not match in its own target proves nothing, so it is tried only
+on request (`--any-state`, usually with `--func`). The usual case: one difference is still open in every variant, and one variant
+already carries a change (a declaration order, a line break) that brings the others closer - until that variant matches, only
+`--any-state` carries it. The `not tried` line is what tells you so; a run without it left no such pair out.
+With `--from backups`, a destination is looked at for a source only when the backup chain of that source holds a change at all.
+
+A `source-differs` record also carries `last`: when the function was last changed in the backup chain of the source (`now` = since
+the last backup), and the text lists the pairs with the latest change first. A function that was improved in another variant
+in this very round and does not match there yet is such a pair - crossport does not read an old state (which functions match is
+asked of the sources as they are, compiled once per source state); `--any-state --func <name>` carries it.
+
+## What `recoder crossport` does about a local variable, a pin and a function head
+
+* **A declaration that is still needed.** When the carried text drops the declaration of a local and lines that were not carried
+  still use it, the candidate keeps that declaration (`h0.keep+keep(ret)`): of `int i, ret = -1;` the line `int ret = -1;`, where
+  it stood. Only a declaration without a call in its initialiser; otherwise the candidate stays `na` (`drops-local:ret`). The
+  fullest candidate that a local variable keeps from compiling is written out as it stands (`to review by hand (...): .../review_<function>_<hash>/crossport.patch`,
+  `review[]` of the result).
+* **A pin stays a pin.** In the forms `pin` and `layout` the `@N` the destination has in front of the replaced lines stays when
+  it names the very line the blank lines (or the moved pin) of the source give - the source having no pin there does not turn the
+  pin of the destination into a blank line.
+* **The head.** A function head is not carried over; where the heads of the two variants differ the output says so (`the head
+  differs from <source>: here `int f(...)` - there `unsigned int f(...)``, `unported[].heads`). When they differ in an integer
+  return type of the same width alone, the whole change is tried once more with the return type of the source in the definition
+  and its prototypes (`heads: 1 candidate(s) ...`, `all4.pin+head(return type int → unsigned int + its declaration in x.h.src)`);
+  a declaration the destination lacks and the header of the source has is taken along (no line of the header moves). Other
+  differences of a head are for `recoder variants <target> --types <function> --kinds ret,param`.
+* **The path of a `#line` directive is the destination's.** The file name of a directive is written as the destination writes
+  it before the two variants are compared: the file itself by the path the destination's own directives use, any other file
+  below the mount point of the source variant by the same path below that of the destination (`[target.*] mount`). A directive
+  that differs in the path of the variant alone (`#line 412 "<source>/x.c"` against `"<destination>/x.c"`) is therefore no
+  change: it is no hunk, the preview does not show it, and no form writes the path of the source variant.
+* **A definition the carried call needs (`needs-definition`).** A carried line may call a function that the source variant
+  defines with **another parameter list** as well - a C++ overload added there, a helper whose parameter became `const` - and
+  that definition is not in the destination. The compiler then reads the call against the definition that is there and says
+  `invalid conversion from 'const T*' to 'T*'` or `no matching function`, nothing of the cause. crossport names it:
+  `errors[].cause = "needs-definition:name(types)"` and `errors[].needs[]` (where the source defines it, the definitions the
+  destination has, the function the replaced lines called when the source no longer defines that one), in the text
+  `cause: the carried lines call f, and <source> defines f(const T*) (x.src:86) where this variant has only f(T*) ...`. In a
+  C++ unit the candidate is then tried once more with that definition written **in front of the definition of that name the
+  destination has, on the line of its head** - its text without comments, pins and `#line` directives, so no line of the file
+  moves (`definitions: N candidate(s) ... tried again ...`, candidate `...+def(name)`, `found[].defs`). That candidate answers
+  whether the change works once the definition is there; the lines of the definition (its declaration line, the rows of its
+  body) are those of the head line, so give it by hand the lines it has in the source variant (`! with a definition of <source>
+  the destination did not have: ...`).
+
+## Where a function ends, and `unbalanced:braces`
+
+The extent of a function definition - what `crossport`, `apply-patch`, `run` and `probe` take as the text of the function - is
+found by the brackets of the code alone: a `{`, `}`, `(`, `)` or `;` inside a string, a character constant or a comment does not
+count, a `/* */` comment on one line or over several included (`//` inside such a comment is part of it, a `"` inside `'"'` opens
+no string). A note such as `/* row of the closing } */` in front of the last brace is therefore just a comment. (Before, a brace
+in a `/* */` comment ended the function a line early or ran it on into the next ones, and every text `crossport` carried into or
+out of such a function was turned down as `unbalanced:braces`.) `unbalanced:braces` itself is given only when the text of the
+destination counts clean: a header line that also holds a type (`struct s { ... }; int f(void) {`) closes a brace in front of the
+body, and a candidate for such a function is left to the compiler.
+
+## What `recoder apply-patch` takes
+
+| Input | Read as |
+|---|---|
+| a unified diff (`--- file` / `+++ file` / `@@` lines; any path prefix: `a/src/x.c.src`, `<target>/src/x.c.src`, an absolute path) | a patch - each file is found by the longest source file name that ends its path |
+| a file whose path ends in the name of a source file (`/tmp/work/net.c.src`) | the edited copy of that file, whole |
+| a directory | the edited copies in it that are named like source files (other files are ignored) |
+| any other file with `--as FILE` | the edited copy of the source file `FILE` |
+
+An edited copy kept under another name (`net.c.src.new`, `net_v2.src`) is not a patch. Without `--as` it is rejected before anything
+is built, with reason `name-mismatch` (it used to reach patch(1), which reported garbage):
+
+```
+patch failed: /tmp/work/net_v2.src is neither a diff nor named like a source file of libnet_v1 (no source file net_v2.src)
+  an edited copy must carry the name of the source file it replaces (the names are those of <sources>/libnet_v1/src); a patch must be a unified diff (`--- file` / `+++ file` / `@@` lines)
+  closest by content: net.c.src (99% of the lines in common)
+  if it is the edited copy of net.c.src: rename it, or name the file with --as:  recoder apply-patch libnet_v1 /tmp/work/net_v2.src --as net.c.src
+```
+`closest[{file, likeness}]` of the result lists the source files most like the input (likeness = lines in common x 2 / lines of both;
+a file is named in the text from 0.5). The same holds for a directory in which no file is named like a source file (before: "no
+change"). `--as` is for one edited copy: it is refused for a diff and for a directory, and the copy goes through the same checks as
+every edit (full build in a copy, semantic check, backup, re-verification).
+
+### The line rows of an edit
+
+`line` in `now match M line L num N` counts the functions whose code matches the original and whose line table differs. An edit
+can change line rows where that number does not look: in a function whose code does not match, and in functions the edit does
+not touch at all - a `#line` that renumbers a stretch and is not ended, a pin that was passed, lines added above a function
+whose blank lines the generator then takes away. The code is the same, so nothing else shows it. `apply` and `apply-patch`
+therefore compare the rows of every function before and after the edit (the full builds they make anyway), as multisets: line and
+discriminator, each row as often as it is there, without the offsets.
+
+```
+line rows of the edited function(s) (rows away from the original, before -> after): net_send 3 -> 0
+warning: line rows changed in 1 function(s) the edit does not touch - 1 farther from the original, 0 closer, 0 as far as before (1 of them with their code unchanged: rows only)
+  poll_ports                               28 -> 34 rows away from the original   net.c:105 x3 -> net.c:103 x3
+  (the edit is not rejected for it: check the line numbers behind the edit - a `#line` that is not ended, a pin, lines added or joined above these functions)
+warning: net.c.src:89 `#line 97` is still in force at the pin @99 (line 92): the compiler counts line 97 there, so every row behind it is 2 line(s) low, over 2 pins - end the renumbered stretch with `#line 99` in front of the pin
+```
+*Rows away from the original* is the number of rows by which the multiset of the function differs from that of the original; for
+a function whose code does not match it also holds rows that follow the other block layout, so its change between before and
+after is what counts. The functions an edit writes are found by text (function spans by brace matching, also inside
+`extern "C" { }`); they get the summary line (`(farther)` marks one that moves away). Every other function whose rows change is
+listed under the warning, `(its code changed too)` when the bytes of the function changed as well (a helper it inlines was
+edited).
+
+**A `#line` that is still in force at a pin** is found in the source - the text behind a pin `@N` is line N of the generated
+file, so a directive that still renumbers there shows - and **judged by the line rows of the build**. The source alone cannot
+tell a directive that was not ended from a stretch that is renumbered on purpose and whose pins are written as lines of the
+generated file (the directive lines take up lines there too, so the compiler counts lower than the pins say). The rows on the
+lines behind the directive, up to the next one, are compared with the original's both ways - as the compiler counts them and
+as the pins number them:
+
+| verdict | meaning | printed as |
+|---|---|---|
+| `intended` | a function whose code matches has rows on lines of the stretch, and all such rows are the original's: the compiler's count is the count of the original | `note: ... - and so does the original: the line rows of N function(s) ... (nothing to do)` |
+| `consistent` | no row says otherwise, by weaker evidence: the rows stand on numbers a renumbered copy outside the stretch has too (the line table cannot tell the two apart), or only functions whose code differs have code there and the lines that have code are the original's | `note: ... - and no row of the line table says otherwise ...` |
+| `differs` | a function whose code matches has other rows there, or a function whose code differs has the lines of the original exactly when they are counted as the pins say | `warning: ... - end the renumbered stretch with `#line N` in front of the pin` |
+| `unverified` | no function has code there, or those that have differ in code and in lines (also: no build) | `warning: ... the line table cannot say which count is meant ...` |
+
+`recoder lint <unit>` judges the directives the sources have now by the line rows of the build copy: `differs` and `unverified`
+are `source: ...` lines (JSON `source[]`), `intended` and `consistent` show with `-v` only (`source (as the original has it):
+...`, JSON `source_ok[]`). The entries of `line_drift[]` in the result of the apply path carry the `verdict`.
+
+These are warnings, not rejections, like `rows_lost`: rows of a function nobody edited also move for good reasons (a helper it
+inlines, a correction of the helper's own lines), the match count and the semantic check are the gates of the apply path, and
+`--force` is one switch for all of them - asked for routinely because of line rows, it would also switch off the semantic
+check. The JSON result carries `rows_changed{known, edited[], other[], worse, closer, same}` and `line_drift[]`.
+
+## `recoder log`: a record needs a name
+
+`recoder log <target> <function> <name> [--result R] [--note TEXT]` adds a record of something tried by hand; `recoder log <target>
+<function>` lists the records. `--result`, `--note` or `--hash` without the name is an error (exit 1, nothing recorded): before,
+the command listed the records and ended with 0, and the note that was meant to be kept was gone.
+
+## The cause of an `align` grade (`recoder cmp`, `recoder status -v`)
+
+A function graded `align` has the instructions, constants and targets of the original and differs in padding only: nothing is to
+be fixed in the function itself. Its note says where the padding differs and why:
+
+```
+alignment only (start %8: original 4, rebuilt 0) - taken up here: padding in front of the 8-byte aligned literal pool at +0x1c:
+4 B in the original, 0 B in the rebuild; start shifted +12 B, size 44->40, shift behind this function +8 B (it ends when the size
+differences in front add up to a multiple of 8) - cause: size difference of preceding functions (+12 B in total, 2 preceding
+functions differ in size: find_slot -8, pick_entry +4; only in the rebuild: slot_free +16; nearest pick_entry 48->52)
+```
+
+* *taken up here* - the padding that differs, by what follows it (`literal pool` - data the code loads -, `jump table`, `code`,
+  the end of the function), its offset in the original and how it is aligned in both builds. A pool of 8-byte constants is
+  aligned to 8: when the function starts 4 bytes further on, the padding in front of the pool shrinks or grows by 4, the size of
+  the function changes by that much (`size 44->40`), and what follows the function is shifted by that much less or more (`shift
+  behind this function`). So one function between two others takes up a shift of ±4 B: the functions behind it start at the same
+  multiple of 8 again and match.
+* *cause* - what the shift at the start of the function is made of: the functions in front of it (in the section of the rebuilt
+  object) whose size differs, the last four by name with their difference - one that is itself graded align is marked `(align: its
+  padding)` -, the functions only the rebuild has, and what these do not account for (`N B besides`: functions only the original
+  has, another order, padding between functions). The align grade ends when these add up to a multiple of the alignment - not
+  only when every function in front matches.
+
+`recoder status -v` prints the note of an align row whole; `recoder cmp --json` has the same as `pads[{at, next, align, orig,
+rebuilt}]`, `shift` and `shift_after` of the function.
+
+## Diff line counts and branch targets (`recoder cmp -d`, `recoder status -v`)
+
+`cmp -d` adds to every function that differs how far it is from the original, in three numbers:
+
+```
+swap_cold      orig=52  rec=52  DIFF @+0xc(target) d0 bt4  {the same instructions, 4 branch targets differ: blocks of equal instructions are in another order - not alignment}
+extra_head     orig=32  rec=36  DIFF @+0x18(bytes) d1 bt0
+pool_order     orig=24  rec=24  DIFF @+0x0(lit) d0 bt0 pool2  {the same instructions and branch targets, 2 literal loads use another pool slot (pool order)}
+pad_only       orig=36  rec=32  ALIGN d0 bt0  [alignment only (start %8: original 4, rebuilt 0) - ...]
+```
+
+* `dN` - the diff line count: the two bodies are aligned instruction by instruction and the instructions that differ are counted
+  (a replaced stretch by its longer side). For this alignment a branch inside the function is its kind and condition only, and a
+  literal load is compared by what it loads - **where a branch leads is not part of d**.
+* `btN` - branch targets that differ: branches, entries of jump tables and label words that are equal as instructions and lead to
+  another place of the function. The place is taken through the alignment, so code that only one side has does not move the
+  places behind it (one instruction more at the head of a block is `d1 bt0`, not a `bt` for every branch to that block).
+* `poolN` - only with `d0`: literal loads of equal content that use another slot of the literal pools (the pool is in another order).
+
+**`d0` does not mean "alignment only".** With `bt > 0` the instructions are the same and the blocks are not where the original has
+them: two blocks with the same instructions changed places (`blocks of equal instructions are in another order` - the places the
+differing branches lead to are the same set on both sides), or a branch goes to another of several equal blocks. That is a
+difference of block layout to work on (`recoder probe`, the order of the statements), exactly like a function with `d > 0`.
+Alignment only is the grade `align` - its row shows `d0 bt0` - and nothing else.
+
+`recoder status -v` prints the same numbers behind the first difference of every `diff` row (`@+0xc target  d0 bt4 {...}`).
+`recoder cmp -d --json` has them per function as `d`, `bt`, `pool`, `bt_swap` (the exchange of equal blocks), `layout` (the
+sentence) and `bt_sites[{at, rat, why, to, rto}]` (offset of the branch in the original / the rebuild, `target` or `table`, where
+it leads in each). The distance a search minimises (`run`, `probe`, `variants`, the `diff` column of `todo`) is `d + bt + pool`:
+a variant that reaches `d0` by exchanging blocks is not "0 lines away".
+
+## The scope trees of the debug information (`status`, `cmp --calls`, `variants`, `apply-patch`)
+
+A build that matches the original byte for byte has the same `.debug_info`, and part of it follows the source in ways the line
+table does not show. Below the entry of every function that has code the compiler writes one `DW_TAG_inlined_subroutine` for each
+call it inlined - the callee, the file and **the line of the call** (`DW_AT_call_file`, `DW_AT_call_line`) - and one
+`DW_TAG_lexical_block` for each nested scope it keeps, nested as the scopes are and in the order of the code. Move the closing
+parenthesis of a call to the next line, join two statements, declare an inline function one line further down, call a function
+that has no prototype yet: every line row can stay where it is, the function still matches, and the debug information differs.
+Wherever the original has debug information for functions, recoder compares these trees too (`recoder/scopes.py`):
+
+```
+$ recoder status
+target        state SHA   match align diff missing renum foreign extra    calls  blk/d/x  ...
+app.lib       wip   DIFF    299     0   21       0     0       0     0    10/60    3/1/3
+$ recoder cmp app -q --calls
+call_line      orig=36  rec=36  MATCH  <calls 1 (line)>
+      by offset   1 of 1 call site(s) pair with the original by where their code begins (the bytes of the function are the same): 1 with another call line
+      call line   twice +0x8  original scopes.c:36 | rebuilt scopes.c:34
+call_order     orig=68  rec=76  DIFF @+0x0(bytes)  <calls 1 (order)>
+      call order  original: twice:43 pick:43 twice:19 | rebuilt: pick:43 twice:19 twice:43
+      call moved  twice @scopes.c:43  original: call site 1 of 3 | rebuilt: 3 of 3
+extra_block    orig=48  rec=48  MATCH  <blocks 1>
+      lexical block  in the scope of the function: original 0 | rebuilt 1  (a nested scope that declares something - ...)
+inline_only    orig=36  rec=36  MATCH  <calls 1 (inline)>
+      - twice @scopes.c:58  (the original alone has it)
+decl_line      orig=20  rec=20  MATCH  <decls 1>
+      declared    moved  original scopes.c:24 | rebuilt scopes.c:22
+debug scopes: inline call sites differ in 3 function(s) (3 site(s)), lexical blocks in 1 (1), declaration lines in 1 (1), extents in 0 (0)  - of 6 function(s) with debug entries on both sides
+```
+
+| what | meaning | what moves it |
+|---|---|---|
+| `calls N (line)` | the same callee at the same place of the tree, another `file:line` of the call | where the call sits in the source. **Which line a compiler records depends on the compiler**: g++ 4.9 takes the line the call *ends* on (its closing parenthesis), the C compiler of the same GCC the line of the function name - read the line of the original and put that part of the call there (a pin, a blank line, a statement joined or split) |
+| `calls N (order)` | the same call sites in another order (`call moved ... call site 3 of 11 \| rebuilt: 11 of 11`) | GCC writes the entries of one scope in the order of the address their code begins at - and a scope **that declares a variable** keeps the inlined calls inside it together, at the place its own code begins, even when the scope leaves no entry of its own (`-g1`). Same code, another order therefore says that a declaration sits in another scope: a variable declared inside an `if { }` block instead of at the top of the function (or the reverse) moves the calls of that block without changing a byte of code - try it with `variants` (`scopes-only`, `scopes -N`) |
+| `calls N (inline)` | a call that is inlined on one side only, or nested differently (`- callee @file:line (the original alone has it)`) | the inlining itself: usually the function differs in code too |
+| `blocks N` | a `DW_TAG_lexical_block` on one side only | a nested scope the debug information keeps. With `-g1` GCC keeps only a scope that **declares a function** - also implicitly, by calling one that has no prototype in sight - or a struct / union / enum type; with `-g2` any scope with declarations. A block the rebuild alone has under `-g1` is most often a call without a prototype: declare the function in the header the original must have had it in |
+| `decls N` | the line a function is declared on - the function itself, or an inlined callee (`declared  callee  original h.h:154 \| rebuilt h.h:150`) - or a function that is an instance of an inline function on one side only | where the name of the function sits (a declarator split over two lines); for the instance: the function is inlined somewhere in that CU on one side and nowhere on the other |
+| `extents N` | where the code of an inlined call or a block begins and ends inside the function. Compared only when the bytes of the function are the same and its tree agrees | which instructions belong to the inlined call: mostly it comes with a line row that differs; alone it says that an instruction carries the same line in another scope |
+
+* **Counts.** `status` shows `calls F/N` - functions whose call sites differ / call sites that do (a site with another line, one
+  that only one side has and one that sits at another place count once each; at another place with another line: twice) - and `blk/d/x`, the functions whose blocks /
+  declaration lines / extents differ. `status -v` names the functions with the first lines of detail, the record keeps the
+  counts (`total.scopes`), and more entries than at the last record are a warning like every other regression.
+* **`cmp`** says `<calls N (kinds) blocks N decls N extents N>` behind the grade of a function - also of a matching one, which
+  `-q` therefore keeps - and `--calls` (or `-d`) prints the lines below it. `--json`: `funcs[].scopes{calls, blocks, decls,
+  extents, kinds, detail, bysite}` and `scopes.total`.
+* **Paired by offset (a function whose bytes are the same).** The reading by order lays the two sequences side by side and
+  pairs the n-th site with the n-th; where the order differs as well it pairs a call with the line of another one. When the
+  bytes of a function are the same, the code of every entry sits at the same offset on both sides, so the call sites are also
+  paired by **callee, nesting and the offset their code begins at** (`DW_AT_entry_pc` / `DW_AT_low_pc`; the same ranges first,
+  then the same first instruction, then ranges that share code) - which names the call line the original has at that very call:
+  ```
+  render_page    orig=1972  rec=1972  MATCH  <calls 28 (line, order)>
+        by offset   37 of 37 call site(s) pair with the original by where their code begins (the bytes of the function are the same): 25 with another call line, 7 at another place in the order of the entries
+        call line   sprintf +0x444  original page.c:1103 | rebuilt page.c:1102
+        call moved  sprintf +0x472 @page.c:1104  original: call site 9 of 37 | rebuilt: 23 of 37
+  ```
+  Put the call (for g++ its closing parenthesis, for the C compiler the function name) on the line of the original. When no
+  line differs and only `call moved` lines are left, the head line says `every call line is the original's, only the order of
+  the entries differs`: moving lines will not help, the scope a declaration sits in will (`order` above). When every site
+  pairs, the lines of the reading by order are not printed; when some have no partner, both readings are (`by order` heads the
+  second). **The count (`calls N`) stays that of the reading by order** - the numbers of the head line are those of the
+  reading by offset and may differ. `status -v` and the warnings of the apply path print these lines too. A function whose
+  code differs has no comparable offsets: the reading by order alone.
+* **`cmp --sites`** prints the detail without the cut at 24 lines and, for every function that differs (for every function
+  asked for by name), **the whole table of the entries of both sides** - a row per entry in the order of the original:
+  `o#` / `r#` (the place among the call sites of each side), `at` (the offset the code begins at; `original | rebuilt` where
+  the code differs), the callee indented by its nesting (`{}` is a lexical block), the call line (once where both sides agree,
+  else `original | rebuilt`) and the marks `line`, `moved`, `extent`, `original only`, `rebuilt only`. Paired by offset where
+  the bytes are the same, else by order. `--json`: `funcs[].sites{by, n, rows[{o, r, depth, kind, callee, orig, rebuilt, at,
+  marks}]}`.
+* **`variants`** shows `scopes N` per watched function (all kinds together) and `scopes +N` for the compiled CUs against the
+  baseline; `--rows` prints the lines. A variant with the code and the line rows of the baseline and another scope tree is
+  `scopes-only` - it used to be `no-change`, and variants that differ in nothing else are no longer folded into one.
+* **`apply` / `apply-patch`** compare the trees of the full builds before and after: `debug scopes (...): 10 / 60 -> 10 / 61` and,
+  as a **warning** (not a rejection, like the line rows), the functions that end farther from the original with the entries.
+  `run` and `crossport` do not call a candidate `better` when a scope tree ends farther from the original (`mixed`), and the
+  line-table stage of crossport takes a candidate that leaves the rows as they are and brings the trees closer - a function
+  whose code and line table match and whose call lines or declaration lines differ is one of its destinations, so the line
+  layout of a sibling in which that function agrees is tried on it.
+* **How the functions are found.** The comparer pairs the functions; each is then looked up in the debug information by its
+  address - in a relocatable object by the section and offset its `DW_AT_low_pc` is relocated to. Clones (`.isra`, `.constprop`,
+  `.part`), static functions of one name and C++ functions without a linkage name (`-g1`) are therefore told apart. Functions
+  that only one file has, foreign copies of weak symbols and functions without an entry on both sides are left out.
+* **Scope.** Only what sits below a function with code: no types, variables, parameters, unit entries. In a function whose code
+  differs the entries also follow that code - fix the code first, then read what is left. `[target.<name>] features = { scopes
+  = false }` (or `scopes = false` in a `[unit.<name>]`) switches the comparison off; an original without debug information has
+  none (`-` in the table). The parsed tree of an original is cached below the scratch directory (`cache/scopes_*.pkl`).
+* `python -m recoder.scopes <original> <rebuilt .o | ELF> [function...] [--sites]` prints the comparison of two files without a project.
+
+## `recoder variants`: your own variants, in one table
+
+`recoder run` makes its variants from the pattern library. `recoder variants <target> <spec>` takes the ones you wrote: a
+specification file lists variants, each a few text replacements in the sources; every variant is applied to a copy, the CUs it
+concerns are compiled (in parallel, cached like the variants of `run`), and one table says what each does. The sources are not
+touched.
+
+```python
+# spec.py - a Python file is run as it is (loops, helpers); a .json file with the same names works too
+from recoder.variants import grid, insert_each
+FILE = 'codec.c.src'                         # default file of the edits (a name of the src directory; `codec.c` finds it too)
+FUNCS = ['find_slot']                        # functions to watch (default: the functions the edits touch)
+VARIANTS = {
+    'early':  [('    int r = -1;\n', '    int r = -1;\n    if (n == 0) return r;\n')],          # (old, new): old has to occur exactly once
+    'both':   [('    int r = -1;\n', '    int r = -2;\n'), ('util.c.src', 'x + 1', 'x + 2')],     # several edits, (file, old, new) for another file
+    'opt':    dict(edits=[('r = i;', 'r = i; break;')], extra='-fno-tree-vrp'),                     # compiler options for one variant
+}
+VARIANTS.update(grid('return r;', 'return {v};', v={'plain': 'r', 'cast': '(int)r', 'tern': 'r ? r : 0'}))        # one variant per choice
+VARIANTS.update(insert_each({'a': '    int r = -1;\n', 'b': '    r = i;\n'}, {'1': '    if (n < 0) n = 0;\n'}))   # a line behind each anchor
+```
+
+```
+$ recoder variants app spec.py -j 8
+variants of app: 8 - CU codec - watched: find_slot
+  (base)              cu 6/11   find_slot DIFF d9 bt2 48/56 rows 1
+  early     match     cu 7/11 (+1)   find_slot MATCH
+  both      worse     cu 6/11   find_slot DIFF d11 bt2 48/60 rows 1 (+2)   also changed: scale MATCH->DIFF
+  opt       better    cu 6/11   find_slot DIFF d4 bt0 48/52 (-7)
+  plain     no-change the code and the line rows are those of the baseline
+  cast      no-change = plain
+  tern      same      cu 6/11   find_slot DIFF d9 bt2 48/56 rows 1
+  a1        bad       edit 1: the old text occurs 2 time(s) in codec.c.src, expected 1: '    int r = -1;\n'
+  b1        worse     cu 6/11   find_slot DIFF d12 bt2 48/60 rows 2 (+3)   rows +1 line +0
+match 1 / better 1 / same 1 / worse 2 / no-change 2 / bad 1  (8 job(s))
+```
+
+* A cell is the grade of the function, `d` and `bt` as above, original / rebuilt size, `rows N` = line rows away from the original
+  (source lines of the original the function has no code for + lines it has code for that the original has not), and in brackets
+  the change of its distance (`d + bt + pool`) against the baseline.
+* Verdicts: `match` (a watched function newly matches), `better` / `worse` (the distance of the watched functions; worse also when
+  a function that matched no longer does), `same` (another code, the same distance), `illusory` (the CU has more matches, but
+  no watched function is among them or closer: functions behind the edit fell into place - alignment), `rows-only` (the same
+  code, other line rows), `no-change` (the same code and rows as the baseline), `error` (it does not compile), `bad` (an edit does
+  not fit: the old text is not there, or not as often as the edit says - such a variant is never built).
+  `= name`: the same code and rows as an earlier variant. `also changed`: functions outside the watched ones whose grade or size
+  changed (`N more with other bytes, the same grade and size` are mostly functions that only moved: padding, a branch to a neighbour).
+  Two more verdicts keep a smaller distance from being read as an improvement when it is none: `mixed` (closer, and the size of a
+  watched function is further from the original's: `size gap 4→12`) and `suspect` (closer, and the sign-sensitive instructions of
+  a watched function - signed / unsigned conditions, `asr` / `lsr`, `sxt` / `uxt`, narrow loads, divisions, int / float conversions
+  and the signed / unsigned run-time helpers, counted as a multiset - are further from the original's: `sign 0→1 [cc.s 6→5
+  (original 6)]`). A variant that turns `int len` into `unsigned len` has fewer differing lines when the compiler drops the
+  `len < 0` check: that is another program. The `(base)` line names what the original has more / fewer of (`sign N: cc.s 3/2, cc.u
+  1/2 (original/rebuild)`); a pair that moved in opposite directions says a declaration has the other signedness.
+* **Type variants** - `recoder variants <target> --types f[,g]` needs no specification: for every declaration of an integer type
+  in the functions (the return type with its prototypes, parameters in C, locals, `for` declarations, casts, `va_arg`) it makes
+  one variant per other type of the same width (`int` <-> `long` <-> `unsigned int` <-> `unsigned long` on a 32-bit target; the
+  data model is that of the original ELF). `--kinds ret,param,local,cast` and `--to width|sign|both|all` narrow them, `--alias
+  u32="unsigned int"` names a typedef, `--list` shows each (`codec.c.src:25 local i: int → long`), `--with <variant>` takes a
+  variant that helped into BASE and sweeps again on top of it (also a variant of a specification file: it is then no variant of
+  the list any more - `--with X --only Y` tries Y on top of X, `--with X --only X` prints the line `(BASE)`, what X alone does,
+  with a note; a name `--only` does not find is an error that lists the close names), `--emit FILE` writes the variants as a specification. Names:
+  `f.ret.long`, `f.arg.n.uint`, `f.L25.i.long`, `f.L40.cast_c21.uint`. With a specification file the type variants are made on top
+  of its BASE and listed next to its VARIANTS (`from recoder.variants import types` does the same inside a specification).
+* A specification with a `BASE` shows it: a `note: BASE: ...` line and the line `(BASE)` - those edits alone. A variant that repeats
+  the edits of BASE is an error (name a helper list `base`). What the compiler said about its options and still compiled
+  (`ignoring unknown option`) is shown as `! compiler: ...`. A worker process that dies (out of memory) no longer ends the run: the
+  jobs without a result run again in a smaller pool, and only a job that dies alone is an `error`.
+* `--list` only checks that every edit fits; `--only a,b` runs some; `--sort` puts the best first; `-q` leaves out what changes
+  nothing; `--fn` / `--cu` name the functions to watch and the CUs to compile (an edit in a header: the CUs that include it are
+  found by their include lines, else say `--cu`); `--full best|all` adds the full build of a copy (total matches, line, num,
+  size, IDENTICAL) for the best / all variants.
+* `--keep DIR` leaves each variant in `DIR/<name>/`: the edited source files - a directory `recoder apply-patch <target>
+  DIR/<name>` takes - and the compiled `<CU>.o` (for `recoder cmp`, `recoder lint`, `recoder exec --rebuilt`; two kept objects
+  are compared function by function with `recoder cmp DIR/a/<CU>.o DIR/b/<CU>.o -q -d`).
+* Files are read and written byte for byte: bytes that are no valid text and CRLF line ends stay as they are (an edit written with
+  `\n` fits a CRLF file). For a source that is not UTF-8, `ENCODING = 'cp949'` (or whatever it is) tells how the texts of the edits
+  are written into it.
+
+## Waiting for a command (`recoder wait`)
+
+A shell loop such as `while pgrep -f "recoder status"; do sleep 5; done` never ends: `-f` matches whole command lines, and the
+command line of the waiting shell itself (and of what started it) contains those words. `recoder wait` finds recoder commands by
+the **argument vector of the process itself** - `/proc/<pid>/cmdline` runs the package (`python -m recoder <command> ...`, what
+the launcher executes) - so a shell that merely carries the words is none.
+
+```
+recoder wait                       # the recoder commands that run now: pid, arguments, seconds
+recoder wait --pid 12345           # until that process has ended (any process; repeatable)
+recoder wait status                # until no other recoder command whose arguments contain every word runs (`recoder wait probe app`)
+recoder wait --any --timeout 600   # every other recoder command; after 600 s it names what is left and ends with 3 (default 3600, 0 = no limit)
+```
+This command itself, other waits, the worker processes of a pool and the processes above it (the shell that started it) are
+left out. With nothing to wait for it ends at once with 0.
+
+## Container names (`RECODER_CONTAINER_PREFIX`, `recoder containers`)
+
+`docker run --rm` removes a container when it ends, not when it could not be started or the process waiting for it was killed;
+what is left then has a random name. So every container started below a recoder command is named
+
+```
+<prefix><session>_<pid>[_<n>]          recoder_s48213t9f3a1_48377_2
+```
+
+* `prefix` - the environment variable `RECODER_CONTAINER_PREFIX` (default `recoder_`; 3 to 48 characters of `[A-Za-z0-9_.-]`).
+  Give every job its own (`RECODER_CONTAINER_PREFIX=job7_app_ recoder run app ...`): `docker ps -a --filter name=^job7_app_`
+  then shows what belongs to it.
+* `session` - one per top-level recoder process (`s<its pid>t<start time>`); everything it starts shares it.
+* The toolchain plug-ins name the containers of their compiles themselves. A `docker run` inside a build script or a toolchain
+  wrapper is named by a shim: recoder puts a small `docker` script first on `PATH` for everything it starts, which hands every
+  call on to the real program and adds `--name` to a `docker run` / `docker create` that has none.
+* Removal by name: at once when a start fails (exit code 125 and above) or the wait is cut off, and for everything of the
+  session when the recoder process ends - also by an error, Ctrl-C or SIGTERM. Only names of this form are ever removed - never
+  "everything that starts with the prefix".
+
+```
+recoder containers [--prefix P]            # containers this scheme named with the prefix, and whether their recoder process is still running
+recoder containers rm [--prefix P]         # remove those whose recoder process is gone (a killed run); --force: all of the prefix
+recoder containers run -- sh build.sh      # run any command with the naming in force (every `docker run` below it), remove what it leaves behind
+```
+
+## Reading `recoder exec`
+
+`recoder exec` runs a function of the original and the same function of the rebuild in an emulator (ARM and Thumb-2, soft and hard
+float - read from the build attributes of each file) and compares what a caller could observe. Nothing of the program runs natively
+and no file or device is touched: a call that leaves the function is answered by a model (the core of the C library) or by the
+*world*.
+
+```
+recoder exec <build unit> [function...]                    # original of the unit against the linked product (or the .o files) of its build copy
+recoder exec <original ELF> <rebuilt ELF | .o> [function...]   # two files, no project needed
+recoder exec app parse_cmd --rebuilt /tmp/variant/app.elf  # a variant you linked yourself
+recoder exec app main --stop-at sleep:1                    # a function that never returns: compared up to its first sleep()
+```
+Without function names the unit form takes every function the comparer does not grade as a match. One line per function:
+
+```
+parse_cmd   DIFFERS   worlds 500: same 468, differ 21, uninit 3, cut 8, arity 0   coverage original 212/234 (90%) rebuilt 214/236 (90%)   3.1s
+    difference in world 37 (argv=["@x", "-5", "-5"] seed=12 ret=0)
+          call get_size("@x")
+        - original: call message(0, text"<3>th argument <-5> array size is insufficient.")
+        + rebuilt:  call message(0, text"<3>th argument <-5> is not in the valid range.")
+```
+
+**A world** is everything the function can read that is not its own code: its arguments, the globals it refers to (found in literal
+words, `movw` / `movt` pairs, at a constant displacement from such an address - a section anchor - and, in position independent
+code, slots of the global offset table; the objects either build refers to are filled by symbol name, so both builds get the same
+values at their own addresses), what each call out returns and writes back. Worlds are drawn at
+random and then bred: a world that reaches instructions no world reached before is kept and varied (an argument, the value the n-th
+call of a function returns, what it writes through a pointer argument, the seed of the globals); strings that `strcmp` and friends
+compared become argument words. A write through a pointer argument of a call out never passes the length given by the argument
+that follows the pointer, a stack guard, or a word that holds an address. `--seed` makes a run repeatable; `-n` / `--time` set the budget.
+
+What a run shows about the world goes into the worlds after it (printed with the world as `mem={place: value}`):
+
+* **a constant a place is compared with.** When `strcmp`, `strncmp`, `memcmp`, `strstr` (and the case-blind forms) compare a
+  constant of the file with bytes inside a block argument or a writable object with a name - a channel name in a context
+  structure, a keyword at the start of a static receive buffer - later worlds hold that constant there
+  (`mem={arg2+0x6088: "spidev"}`, `mem={&rx_line+0x0: "VOLT"...}`).
+* **a number a place is compared with.** A world that reaches new code is run once more with every register's origin kept:
+  where the function compares a value it loaded from a block argument, a named object or a block behind a pointer of the world
+  with a constant (`cmp`, `cbz`, `tst`, also through `sub` / `uxtb`) or with another value, later worlds put the values that
+  decide the comparison at that place (`mem={arg0+0x0: 74565, &g_level+0x0: 9001}`); for the compare in front of a jump table,
+  any value of the table.
+* **a pointer where a run faulted on one.** A run that faults on a load, a store, a library call or a call through a register
+  whose pointer was a word of the world is run once more with every register's origin kept; the same world then follows with a
+  pointer at that place - a new block of zeros or of words of the world (named `p:<place>`, so places inside it can be filled
+  the same way), a string, a callback for a function pointer - or with a pointer as the result of that call out. A place where
+  the pointer got a world past the fault holds one in half of the fresh worlds from then on; a place where repairs lead nowhere
+  (the fault stays at the same instruction: a loop over a range whose end the world also gave) is left alone after a few tries,
+  and a line of repairs ends after twelve. A function of the program that returns an object returns the same block at every call.
+  A word of a class object a callee returned that the function then uses as a string or a pointer is filled as one from then on.
+
+* **the cases of a jump table.** The integers of a world are the constants the function compares with; for a compare that guards
+  a table jump these are all values of the table (`sub r3, #150; cmp r3, #73; ldrls pc, ...` gives 150 ... 223).
+
+An object with initial values (a table, a default) is left as the file has it in every second world - a difference between the
+tables of the two builds must show - and in the others the words that hold an address of the file stay; an object without
+initial values is zero, as at program start, in every third world.
+
+**C++.** A member function gets `this`: a block of words of the world whose first word is the virtual table of its class
+(`_ZTV<class>+8`, when both builds have that table), so a virtual call is a call of the method by name, answered like any call
+out. The block is as large as the offsets in the code reach. A callee that returns a class object through the address in its
+first argument word (seen when its code reads one word more than its mangled name tells) gets what its code writes there filled
+from the world: a `std::string` of the counted representation (GCC before 5) where a string constructor runs on that address or a
+string representation is stored there, integers (from the constants the function under test compares with) and doubles where it
+stores them; the address is returned. With `models = ["cow-string"]` every string of the world is at once a C string and a
+counted string, so a `std::string` member of an object of the world is valid whenever its word points to a string. Objects of the
+C++ library (`std::cout`, the shared empty string) and tables of the compiler are not filled.
+
+**What is compared**, in order: calls out with their arguments (a string by its text, a `printf`-like call by the formatted text, a
+pointer by what it points into: `&symbol+8`, `heap2+0`, `argv`, `stack`), text written to streams, the words outside the stack that
+changed between two calls (net effect - the order of two stores between calls is not behaviour), the returned value. A number inside
+a text that is an address of the run is shown by what it stands for (`<stack>`, `<&table+4>`), so a pointer printed with `%p` is no
+difference. In text the library layer formats itself (a `printf`-like call) every `%x` / `%d` / `%u` / `%p` of a 32-bit value is
+named by its conversion - digits alone do not tell a pointer printed with `%x` from a decimal number; in text of other origin `0x...`
+and decimal digits are read, and bare hexadecimal digits only when a letter is among them. The buffer handed to `read`, `recv`,
+`fgets`, `fread`, `readlink`, `getcwd` (and their fortified variants) is compared by its address: what it held before the call - a
+stale part of the stack - is no argument. A text that runs into bytes nothing wrote (a `%s` of a buffer that was not filled) is compared up to there and shown
+with `…` at its end. Library functions that only compute (`strlen`, `strcmp`, `memcpy`, `sprintf` ...) are executed by the model and are not
+events themselves - what they wrote shows where it is used; `--strict` records every call.
+
+**Verdict per world**
+
+| Class | Meaning |
+|---|---|
+| `same` | the same observations |
+| `differ` | a difference that is there with either junk pattern - the builds behave differently in this world |
+| `uninit` | one build passes / stores / returns a value nothing wrote, or the difference vanishes or moves with another junk pattern (the source reads an uninitialised variable there), or both builds show bytes that are neither a named object nor text (a world value used as an index beyond a table or as a pointer). Not a difference of the rebuild. An event of this kind does not end the comparison: the events behind it are compared as well, and a difference there - a call one build does not make, another constant argument - is `differ` when it is there, the same, with every junk pattern (what two events differ in is compared, not the whole events: a path printed from a buffer nothing filled may sit next to the real difference) |
+| `cut` | a run stopped early (step limit, a fault such as a null pointer of the world, an instruction that is not modelled) and the observations agree up to there. Worlds in which both builds stopped are counted apart (`both stopped`, below) |
+| `arity` | the only difference is in the second or a later argument register of a call whose argument count is not known, or in the third word of `ioctl` / `fcntl` (an argument in some calls, a left-over in others) - give the count (`--nargs`, `[exec] nargs` / `protos`) |
+
+A function *differs* when at least one world differs (exit code 5); it is *not compared* when every world was cut or set aside.
+**No difference is not equality**: the coverage figures say how
+many instructions of each build (the function with its `.part` / `.cold` pieces) the worlds reached; `-v` lists the address ranges of the original that were never reached and why
+runs were cut. A result whose worlds reached under 30% of the instructions of either build (`[exec] weak`) is marked `WEAK` on its
+line, with the cut reasons below it, counted in the summary line and `weak: true` in the JSON result: no difference found says
+little there. Raise coverage with a better driver before relying on a clean result.
+
+**Where a cut run stopped.** Every cut reason carries the place: `fault: address N at +0x1c4, last call strlen` (the instruction
+that faulted, as an offset in the function under test or `<function>+0x..` in a callee that is followed, and the last call out
+before it), `fault: string at N at +0x49c in the call of strlen` (the stop came while that call was being answered: the offset is
+the instruction after the call), `steps in the loop +0x29c to +0x2b4` (the stretch of the function the instructions after the
+step limit ran in). `-v` adds the first world of each reason; the JSON result has them as `cuts[{reason, build, n, world, input,
+func, offset, in_call, last_call, last_call_return, loop}]`.
+
+**When both builds stop.** A world in which the original and the rebuild both stop early is counted apart from a world in which
+one of them does: `both stopped: in 57 of the 57 cut world(s) the original and the rebuild both stopped early - 55 with the same
+kind of stop, 2 with another` (JSON: `both_stopped{worlds, same, other, examples[]}`). Two stops are alike when the kind and the
+reason (without its numbers), the call the stop came in, the last call out before it and the number of events up to it are the
+same - not the place, the two builds have other code. `another stop` lists the first world of each pair of kinds with both stops.
+What is compared in such a world: the calls out up to the stop, as always, and - when a fault ended both runs inside the same call -
+that call with its arguments, as the last event in front of `end fault`, where the order of the calls is the order of the source:
+a library function the model executes that writes memory or a stream (`memcpy` from a bad pointer, a size no block has), and a
+call through a pointer that is no function (`call indirect(N)`). Other arguments there are `differ` like those of every call. A
+function that only reads (`strlen`, `strtod` of a bad pointer) and a fault in the code of the function itself are compared by the
+kind of stop only - code that behaves the same may make two such reads in either order -, so another argument or address there
+shows as `another stop`, never as a difference. One build that stops while the other goes on is `cut` as before. Not compared in
+any cut world: the stores the function made after its last call out (the two builds may make them in another order around the
+instruction that faulted). A function with many such worlds needs a driver that keeps the worlds off the fault.
+
+**Argument words of a call out** come, as in lint v9, from: the prototype tables (the library models, prototypes read from the
+sources named by `[exec] protos`, lint's tables) - a format string (the words follow its conversions) - the code of the callee in
+the linked original where it is conclusive (a word below the count that the callee never reads, such as the padding in front of a
+64-bit argument, is not compared) - a mangled C++ name. A callee of which none tells takes the registers written since the previous
+call; then only the first word is taken as certain. System call wrappers hand their words to the kernel in the registers, so the
+code of a C library linked into the original reads none of them (taken from that code, `ioctl` had one word and its request was
+never compared): `open` (3), `openat` (4), `creat` (2), `mq_send` / `mq_receive` (4) and `ioctl` / `fcntl` (3) have their count
+from a table. Of `ioctl` and `fcntl` the first two words are arguments in every call and the third may be a left-over
+(`ioctl(fd, TIOCEXCL)`): the event is marked `[words after the first 2 may be left-overs]`, a difference in that word alone is
+`arity`, and `nargs = { ioctl = 3 }` (or `--strict`) makes it an argument where every call of the project passes it. A function with a known range (`access`, `open`, `close` ... and those of
+`[exec] values`) never returns another value; one declared to return a pointer returns a valid one unless the world plans a failure.
+
+**Drivers** - how the arguments of the function are made. Default: from the prototype in the project sources, else from the mangled
+name, else as many `a` as the code reads argument words. A class passed by value (`v`) whose size the name does not tell gets it from
+the code: the argument words the function reads - the registers and the stack words above its frame - less the words of the other
+arguments (`v:0x50 ctx  (from: mangled name + the stack words the code reads)`). An integer of the world is also drawn from the
+range tests of the function: `sub r3, r0, #193 ; cmp r3, #18` gives 192 ... 212, every value of a short range (a bit mask may pick
+single values). `--args` gives them explicitly:
+
+| Spec | Argument |
+|---|---|
+| `N` · `?` · `Q` | a fixed integer · an integer of the world (also the constants the function compares with) · a 64-bit integer |
+| `s:TEXT` · `S` · `S:a\|b` | a fixed string · a string of the world (words of the function, of `[exec] words`, seen by comparisons) · one of these |
+| `b:SIZE` · `B:SIZE` | a zeroed buffer · bytes of the world |
+| `ctx[:SIZE]` · `v[:SIZE]` | a block of words of the world (small integers, bytes, doubles, addresses of strings / of a block that points to itself / of callbacks) passed by address · the same passed by value (a struct argument) |
+| `d:X` · `D` · `F` | a fixed double · a double / float of the world (in VFP registers when the file passes them there) |
+| `f:SYM` · `g:SYM` · `null` | address of a function / object of each build · 0 |
+| `argc argv` · `argv:a\|b\|c` | a count and that many strings of the world · these strings |
+| `a` | anything: the world chooses an integer, a block or a string |
+| `cs` | a `std::string` object of libstdc++ before GCC 5 (counted representation) that holds a string of the world |
+| `this[:SIZE]` | the object a C++ member function is called on: a block like `ctx` with the virtual table of the class in its first word (the default for a member function) |
+
+`--plant NAME[+OFFSET][+STRIDE*COUNT][:SIZE]=V[/V...]` forces a value in every world (`NAME` a global or `arg<k>` / `ctx`, `V` an
+integer, `s:TEXT`, `&SYMBOL`, `blob`), `--returns NAME=V[/V...]` what a call out returns, `--follow NAME` runs a callee with the
+function (for a helper only one build has inlined; the `.part` / `.cold` pieces of the function itself always run with it),
+`--init NAME` runs functions once before the worlds (static initialisers), `--dump NAME:ARG:LEN` also compares bytes of a buffer on
+the stack, `--ret` says where the value is returned (default: the prototype, else what the callers in the original read after the
+call), `--stop-at NAME[:N]` ends the run at the N-th call of `NAME` (default the first) as if the function returned there - the
+call is still seen, then memory, hook observations and the end are compared; for a function that never returns (`main` with a
+loop around `sleep`, a thread around `poll` or `mq_receive`), which without it is cut in every world - and `--heap SIZE` gives the
+emulator a larger heap than 8 MB (`64M`; a request the heap cannot hold any more cuts the run, one larger than the whole heap
+fails like a failing `malloc`). The same settings per function live in `[[exec.func]]` of the configuration (`stop_at = ["sleep:1"]`,
+`heap` in `[exec]`); what cannot be said there goes into a hook - a
+Python file with any of `setup(E, world)` (plant state: `E.sym(name)`, `E.mem.w32(addr, v)` / `E.mem.wr(addr, bytes)`,
+`E.malloc(n, zero=True)`, `E.inbuf(name, bytes)`; `E.bufs[k]` is the address of block argument k - also of a `v` struct before it
+is spread over the argument words; `world['seed']` numbers the world), `args(E, world)` (the argument words, or a list of argument
+lists for several calls in one world),
+`rets(E, world)` (`{callee: value | [values] | function(lib, E, args)}`) and `observe(E, world)` (extra observations, compared as
+text). `E.sym(name)` finds a function or an object by its symbol and also by its source name: a static local `buf.1234` as `buf`,
+a C++ object `_ZL5table` / `_ZN2ns5tableE` as `table` / `ns::table`, a C++ static local as `count` / `run::count`. The file sees
+the dict `HOOK`: `func` (symbol of the function under test), `name` (its source name), `target` (the build unit) and the entries
+of `hook_args = {...}` of `[[exec.func]]` / `--hook-arg KEY=VALUE` - one file can serve several functions or editions.
+
+**Which functions a hook is for.** A hook given on the command line is laid over the functions it is written for; every other
+function of the run keeps the driver registered for it in the configuration (`[[exec.func]]`: its hook, `args`, `steps` ...):
+
+```
+recoder exec app --hook parse_cmd,net_*=/tmp/h.py     # NAME[,NAME...]=FILE: for the functions of those names (shell patterns)
+recoder exec app parse_cmd net_send --hook /tmp/h.py  # FILE alone: for the functions named on the command line
+recoder exec app --hook /tmp/h.py                     # FILE alone, no function named: for the functions the file names itself
+                                                      #   (a top-level `HOOK_FOR = ["parse_cmd", "net_*"]`) - refused when it names none
+recoder exec app --hook '*=/tmp/h.py'                 # for every function that is run, in place of their registered hooks
+recoder exec app --hook /tmp/h.py --no-registered     # without the [[exec.func]] entries at all: the command line alone drives the run
+```
+`--hook` may be given several times (a later one wins for a function both name). A name is the symbol or the source name of the
+function, as in `match` of `[[exec.func]]`. Laid over a function that has a registered hook, the file stands in for that hook and
+the other settings of the entry (`args`, `steps`, `init`, `follow`) stay. A hook that is for no function of the run is an error,
+not something to be found out from the coverage. (Before, `--hook FILE` was the hook of every function of the run: the `args()`
+of a hook written for one function chose the arguments of all the others, and their registered hooks were gone - coverage of
+80-90% fell to 12-18% without a word.) The run says what drives it, and the result carries it (`drivers{}`, `funcs[].driver{}`):
+
+```
+drivers: registered ([[exec.func]]) for app - used for 9 of 23 function(s)
+drivers: --hook h.py for 1 function(s): parse_cmd (in place of the registered parse_reg.py); the other 22 keep their registered drivers
+```
+
+**The registered drivers in a run on files.** `recoder exec <original ELF> --rebuilt <file>` uses the drivers and prototypes of the
+build unit whose original the first file is - the same file, or a copy with the same bytes - exactly as `recoder exec <unit>
+--rebuilt <file>` does; `--target UNIT` names the unit when the file is another one (a stripped copy, the original of another
+edition), `--no-registered` runs without them:
+
+```
+drivers: app.elf is the original of the build unit app - its registered drivers ([[exec.func]]) are used, for 1 of 1 function(s) (--no-registered: without them)
+drivers: variant.o is not the original of a build unit of the configuration - the [[exec.func]] entries registered for a unit are NOT used (name the unit: --target NAME)
+```
+
+With a hook the report shows what the function was called with - `hook args=[3, ["1", "@x", ""], arg2]` (integers, strings, `argc, argv`
+as the list of strings, blocks by their name; `hook calls=N: ...` for a list of calls) - read from the memory after `setup` and `args`
+ran, not what the world drew. Function names may follow the options: `recoder exec <original> --rebuilt X.o parse_cmd net_send`.
+
+**What is no difference, and what the result does not depend on.** `free(NULL)` (a `delete` of a null pointer) does nothing, so a
+call of it that one build makes and the other does not is no event; the result counts them - `ignored: free(NULL) one side ×22` -
+and `--strict` compares them like every other call (a block that is not freed stays a difference). The mode word of `open(path,
+flags, mode)` - the fourth word of `openat` - is read by the callee only when the flags make a file (`O_CREAT`, the bit of
+`O_TMPFILE`): in a call without them the word is whatever an earlier computation left in the register and is not compared (shown
+as `-`); where the two builds have other values there the result counts it - `ignored: open() mode without O_CREAT ×169` -, and
+`--strict` compares it. With `O_CREAT` the mode is an argument, and the flags always are (`open` takes three argument words,
+`openat` four, whatever the code of a C library linked into the original reads). A call whose argument count
+comes from the code of the callee is compared with its stack arguments too (a fifth argument the callee loads in front of its first
+branch is one). The same number that falls on the start of two different texts in the two files is a changed string constant only
+when the files are laid out alike in front of it; otherwise it is the number it is (a stored pixel, a length). The result of a
+function does not depend on what the same process ran before it: the heap is cleared between the runs. Commands on one build unit
+run side by side - whether the copy is stale is checked under the shared lock, the exclusive one is taken for a rebuild alone; a
+command that has to wait says so (`waiting for the build copy (...)`).
+
+**A `.o` against a linked file** is compared like two linked files: the sections of an object are laid out code first with the
+slots of the outside functions next to the code (a `bl` reaches them whatever the size of `.bss`), the callbacks a world plants have
+one address in every file (a word of a world that holds one is the same number in both builds), and text is the same text when one
+side only reads digits in it as an address. A value inside a function (not its start) is shown and compared as the number it is
+(`80000`, a length - not `function+516`). Whether a word *holds an address* - the word a write of an unknown callee leaves alone -
+is asked of both files: a number both builds hold (two characters of a text, `'E', 0, '2', 0` = 0x00320045) that falls inside the
+larger file only was a pointer in one build and none in the other, the callee's write was made in one build only, and the two
+went on with different memory (`call parse("2")` against `call parse("1")` for the same code). A number that is an address of
+either file is one for both. The same holds for two linked files of different size. And a store through a number of the world
+that lands inside a large object of each file (`mem &frame_pool+509191296=...` against `mem &frame_pool+510791732=...`: one
+address, an object that begins elsewhere in the .o) is paired by its address and compared by what is stored - between a .o and a
+linked file only, where no object lies at the same address in both and the same number therefore is no pointer to one; two
+linked files (or two objects) are laid out too much alike for that, so there the names decide as before.
+
+What a `.o` leaves open is settled as the linked file it is compared with has it (the object is read with that file as its
+*peer*; two objects are read each by itself):
+
+* **a weak reference** that the linked file resolved is an address in the object too, not 0. libstdc++ asks `pthread_cancel != 0`
+  to tell a threaded program; read alone, the object took the single-threaded branch at every reference count of a string while
+  the linked original took the atomic one.
+* **a name without a type** (an undefined symbol the object only takes the address of - a thread entry handed to
+  `pthread_create`) is a function when it is one in the linked file: `fn:worker` in both builds, not `&worker` in one.
+* **an object of another unit** (an undefined data symbol of the object) is as large as the linked file has it (1 KB - 1 MB) and
+  starts with the values it has there - a default, a table of numbers; words that are addresses of that file mean nothing in
+  the object and stay 0. Read alone it was 1 KB of zeros: a member behind the first kilobyte was other memory, and a world that
+  leaves a global as the file has it differed between the builds.
+* **an object only the linked file has** gets a zeroed block (as large as the object there, 1 KB - 1 MB) when a hook asks for it
+  by name (`E.sym("table")`): a hook that plants a table at a global of another unit then makes the same blocks in both builds
+  (left out in the object, every heap block behind it was numbered otherwise and the two builds ran in two worlds).
+* A hook that looks for callees by name has to look at both `E.img.funcs` (functions the file defines) and `E.img.ext`
+  (functions it calls outside itself): a callee of another unit is in the first for a linked file and in the second for a `.o`.
+
+Zero-filled sections of an object are kept as a size, not as bytes (a `.bss` of 1 GB cost 2 GB in every process and the run met
+its memory limit in each function). The two names of a compiler runtime helper are one function: `__fixunsdfdi` =
+`__aeabi_d2ulz`, `__floatundidf` = `__aeabi_ul2d`, `__fixsfdi` / `__fixunssfdi` = `__aeabi_f2lz` / `__aeabi_f2ulz`,
+`__floatdisf` / `__floatundisf` = `__aeabi_l2f` / `__aeabi_ul2f` - a linked file shows either name for the address, and under the
+other one the call was no model but an event of one build only.
+
+What stays different between a `.o` and a linked file: a function that exists as a weak copy in several objects (a template
+instance) may be another body in the linked file than in the object named - compare such functions through the linked rebuild;
+pointers inside the initial contents of an object of another unit are not there; and a number of the world that is an address in
+one file only reads other bytes in the two builds (text in one, a number in the other where it is handed on as a string; another
+word where it is read through). In a file with a very large zero-filled object a quarter of all small numbers are such addresses.
+
+**Names of call targets.** An answer given for a library function - in `rets` of a hook, `--returns`, `[exec] values`, `strings`,
+`alloc`, `nofill`, `pure`, `stub`, `noreturn`, `--stop-at` - also answers its aliases and its fortified variant: `read` stands for
+`__read` and `__read_chk`, `poll` for `__poll` and `__poll_chk`, `sprintf` for `__sprintf_chk`, `open` for `__open_2`. A function
+given under the base name gets the arguments the base function takes (`read(fd, buf, n)` - without the destination size
+`__read_chk` has besides); one given under the exact name of the variant gets what the call passes. In the events a call keeps
+the name it has in the file.
+
+**Limits.** `-j` processes run side by side - by default half the CPUs, one per 1.5 GB of free memory, at most 8 (never more than
+16); `--mem` caps the memory of one process, `--steps` the instructions of one run. Not modelled: NEON and saturating instructions,
+threads, signals, real files and time (the clock is a counter). A world can be one the real callees never produce (a library
+function with a known range - `access`, `open`, `close` ... - only returns values of that range; `[exec] values` gives ranges for
+functions of the project). A world value that happens to be an address of the file reads other bytes in the two builds: reading
+code as data ends the run as `cut`. Two texts are two values even when both builds have them at the same address (a changed
+string constant in a rebuild whose layout is otherwise the same). A call through a null pointer is a fault. What the worlds find
+by themselves has limits a hook does not have: a sequence of tokens, lines or packets a callee hands out one by one, a loop that
+ends on a counter in a block the world fills, numbers that must fit each other - there the result stays `WEAK` or cut, and says so.

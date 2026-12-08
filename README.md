@@ -101,6 +101,7 @@ step-by-step walk-through to a byte-identical rebuild - is in [`examples/demo`](
    ```sh
    recoder todo app                          # functions that still differ
    recoder lint app parse_header             # do strings / calls / constants differ from the original?
+   recoder exec app parse_header             # run original and rebuild on the same inputs: does the behaviour differ?
    recoder run app parse_header              # try all pattern variants, in parallel
    recoder apply app parse_header 'cond_split@if (a || b)'     # through the gate
    recoder apply-patch app my_edit.patch parse_header --dry-run
@@ -114,18 +115,22 @@ step-by-step walk-through to a byte-identical rebuild - is in [`examples/demo`](
 | Command | Purpose |
 |---|---|
 | `env detect`, `env dockerfile`, `env verify` | work out the build environment of an original; draft a toolchain Dockerfile; check a configured toolchain against the original |
-| `status` | build every unit in a scratch copy, compare SHA-256 with the original, grade every function, warn on regressions |
-| `cmp` | the function comparer (`fcmp`): original ELF vs rebuilt `.o`, relocation-aware (compares what a relocated word *points to*); `cmp <unit> [function...]` compares the objects of the unit's build copy |
+| `status` | build every unit in a scratch copy, compare SHA-256 with the original, grade every function, count the functions whose debug scopes differ (inlined call sites with their call line, lexical blocks), warn on regressions |
+| `cmp` | the function comparer (`fcmp`): original ELF vs rebuilt `.o`, relocation-aware (compares what a relocated word *points to*); `cmp <unit> [function...]` compares the objects of the unit's build copy; `--calls` names the inlined call sites (`DW_AT_call_line`), lexical blocks and declaration lines of the debug information that differ - what no line row shows; where the bytes of a function are the same the call sites are paired by the offset their code begins at, which names the call line the original has at that very call, and `--sites` prints the whole table of both sides |
 | `lint` | semantic comparison of functions whose bytes differ: strings, call targets, constants, globals, log line numbers, and where call arguments and returned values come from — finds *behavioural* differences |
 | `scan`, `todo`, `fn` | per-function state database for a target |
 | `run`, `show`, `apply`, `rescore` | generate source variants from the pattern library, compile one translation unit per variant in parallel, rank, and apply through the gate |
 | `apply-patch` | apply a manual edit through the same gate; `--strict` adds the rules for unattended use (no `--force`, illusory gains and added calls rejected) |
+| `variants` | compile your own source variants (a specification file: name -> text replacements) in copies and tabulate per variant the grade, diff lines, branch targets and line rows of the watched functions (rows as `apply-patch` counts them); `--keep` leaves the sources, objects and compiler dumps of every variant and of the baseline |
 | `pat` | the pattern knowledge: `list`, `show`, `add`, and `search <word...>` (works without a project) |
 | `probe` | branch-probability diagnosis (`__builtin_expect` sweeps in a scratch copy) and natural source forms that reproduce the found layout |
 | `crossport` | port a change that produced a match in one target to the same function in sibling targets - together with the inlined helpers it calls, with line pins moved to the sibling's numbering; candidates the sibling cannot compile are reported as not applicable, with the reason (the ones only the compiler rejects with its message, the place and the candidate), and candidates that drop something the sibling's original does (a call, a string, a constant argument) as risky; a candidate that loses line rows the sibling's original has (two statements joined on one line) is named with those rows and is not `better`; a second stage takes the functions whose code matches and whose line table differs and tries the line layout of a sibling whose line table agrees (judged by the code staying byte-identical and the differing line-table rows getting fewer) |
+| `exec` | run a function of the original and of the rebuild in an emulator (ARM / Thumb-2, VFP) in the same generated worlds - arguments, globals, what every call out returns - and compare what they do: calls out with their arguments, stores, returned value; reports differing worlds, the first difference and the instruction coverage of both builds |
 | `audit`, `prov` | re-check applied changes; label each function `confirmed / bytes-only / unverified` |
 | `export`, `import` | snapshot of the state database |
 | `scrub-list`, `scrub-check` | build a forbidden-word list from binaries and check a tree for leaks before publishing |
+| `wait` | wait until processes (`--pid`) or other recoder commands (by a word of their arguments) have ended; recoder commands are found by their own argument vector, not by a pattern over command lines - a `pgrep -f` loop finds the shell that runs it and never ends |
+| `containers` | every Docker container started below a command is named `<prefix><session>_<pid>` (`RECODER_CONTAINER_PREFIX`) and removed by name; list / remove leftovers, or run any command with the naming in force |
 | `mcp` | MCP server over stdio for agent use (next sections) |
 | `selftest`, `contracts` | regression tests (packaged fixtures, the example project end to end, the MCP server, your project's tests); generated command reference |
 
@@ -288,6 +293,17 @@ read-only call is stopped (`submit_patch` is never interrupted).
   (practically never / always) is tried, unless `caps.expect_patch` of the toolchain names its
   compiler proper (`cc1`, `cc1plus`) - then the same sweep runs with a diagnostic copy of it whose
   `__builtin_expect` hit rate is changed (in the scratch copy; the toolchain is not written to).
+- The scope trees of the debug information (inlined call sites with the line of each call, lexical
+  blocks, declaration lines; `calls` / `blk/d/x` of `status`, `cmp --calls`) are compared below the
+  functions only - not types, variables or the unit entries - and a difference there is a warning in
+  the apply path, not a rejection. The counts are those of the reading by order (the n-th call site against the n-th); the
+  pairing by offset of `cmp --calls` is shown for functions whose bytes are the same and does not change them. See
+  docs/commands.md, "The scope trees of the debug information".
+- A `#line` directive that is still in force at a pin is judged by the line rows of the build (`intended` / `consistent` /
+  `differs` / `unverified`): rows are compared as multisets per function, and numbers that a renumbered copy elsewhere in the
+  file has too cannot be told from it (`consistent`).
+- crossport carries a definition the destination lacks (`needs-definition`) only as one line in front of the same-named
+  definition, in C++ units: where it belongs - its own lines - is left to the reader.
 - The line-table count (`line`) covers functions whose code matches. For the others the source
   lines that have line rows are compared with the original as a set (`rows -lost/+new`; addresses,
   row counts and discriminators follow the block layout and are left out): a line of the original

@@ -15,6 +15,7 @@ from .base import Toolchain, REG, register, get, DUMPS_DEFAULT
 from .local import LocalGcc
 from .docker import DockerGcc
 from .wine import WineDocker, WineScript
+from . import containers
 
 KINDS = {'local': LocalGcc, 'docker': DockerGcc, 'wine': WineDocker, 'script': WineScript}
 

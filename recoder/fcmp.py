@@ -14,16 +14,19 @@ Accuracy rules
     symbol, another string or another addend is a diff. Words without a relocation are compared as they are (constants such as 0xbff00000).
   * pc-relative branches and literal loads are compared by the item they point to, not by the offset (a branch out of the function by
     the name of its target: the `b foo.part.0` tail-call wrapper).
+  * The diff line count d (-d) aligns the two bodies and counts instructions; where a branch inside the function leads is counted
+    apart as bt (branch targets that differ through the alignment), and with equal instructions the literal loads that use another
+    pool slot as pool. d0 with bt > 0 is another block order, not alignment: only grade align (and d0 bt0) is 'alignment only'.
   * Names are never truncated (overloads stay apart). With several local functions of the same name every candidate is compared and
     the best taken (the STT_FILE group first).
   * A place that could only be masked without confirmation counts as unverified (TLS and the like).
 ARM (A32: GCC 4.6 armv6 -fPIC / GCC 4.9 armel / GCC 4.7 kernel) and Thumb-2 (GCC 5 armhf, GCC 4.8) are supported, using the $a/$t/$d mapping symbols.
 
-Usage: python -m recoder.fcmp <original ELF> <rebuilt .o> [function...] [-v] [-d]      (-v: first difference, -d: diff line counts)
+Usage: python -m recoder.fcmp <original ELF> <rebuilt .o> [function...] [-v] [-d]      (-v: first difference, -d: diff line counts d, branch-target differences bt)
 Module: compare_obj(orig, obj) -> dict(funcs=[...], count={...});  difflines(orig, obj, [functions]);  compare_linked(orig, rebuilt)"""
 import os, re, sys, struct, bisect, difflib
 
-VERSION = 4            # bump when the judging rules change (part of the cache key of the search)
+VERSION = 5            # bump when the judging rules change (part of the cache key of the search)
 M32 = 0xffffffff
 SHF_WRITE, SHF_ALLOC, SHF_EXEC, SHF_MERGE, SHF_STRINGS = 1, 2, 4, 0x10, 0x20
 GRADES = ('match', 'align', 'diff', 'missing', 'extra', 'renum', 'foreign')
@@ -49,6 +52,18 @@ BRANCH_A = (R_PLT32, R_CALL, R_JUMP24); BRANCH_T = (R_THM_CALL, R_THM_JUMP24, R_
 MOVS = (R_MOVW, R_MOVT, R_THM_MOVW, R_THM_MOVT)
 
 # ================================================================ one ELF
+class Zeros:
+    """The contents of a section without bytes in the file (SHT_NOBITS: .bss) - zeros that are made only for the piece that is read.
+    A .bss of a gigabyte (a static frame buffer) is not a gigabyte of memory per loaded object."""
+    __slots__ = ('n',)
+    def __init__(self, n): self.n = n
+    def __len__(self): return self.n
+    def __getitem__(self, k):
+        if isinstance(k, slice): return bytes(len(range(*k.indices(self.n))))
+        if not -self.n <= k < self.n: raise IndexError(k)
+        return 0
+    def __bytes__(self): return bytes(self.n)
+
 class Obj:
     def __init__(self, path):
         from elftools.elf.elffile import ELFFile
@@ -115,7 +130,7 @@ class Obj:
     # ---- reading
     def sdata(self, i):
         if i not in self._d:
-            s = self.secs[i]; self._d[i] = b'\0' * s['sh_size'] if s['sh_type'] == 'SHT_NOBITS' else s.data()
+            s = self.secs[i]; self._d[i] = Zeros(s['sh_size']) if s['sh_type'] == 'SHT_NOBITS' else s.data()
         return self._d[i]
     def secidx(self, addr):
         k = bisect.bisect_right(self._lk, addr) - 1
@@ -260,11 +275,19 @@ class Obj:
 
 _OBJ = {}
 def load(path):
-    st = os.stat(path); k = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    # (the process is part of the key: an object loaded before a fork holds an open file whose position the parent and all its
+    # worker processes would share - each process reads the file through a handle of its own)
+    st = os.stat(path); k = (os.path.abspath(path), st.st_mtime_ns, st.st_size, os.getpid())
     if k not in _OBJ:
         if len(_OBJ) > 24: _OBJ.clear()
         _OBJ[k] = Obj(path)
     return _OBJ[k]
+
+def forget(path):
+    """Drop a loaded file from the cache of load (an object of a work copy that is about to be removed: a worker that compiles
+    hundreds of candidates would keep the last 25 of them, each with its sections read)."""
+    p = os.path.abspath(path)
+    for k in [k for k in _OBJ if k[0] == p]: del _OBJ[k]
 
 # ================================================================ instruction decoding (only what is needed: length, pc-relative, nop)
 def arm_info(w, off):
@@ -459,11 +482,22 @@ def ro_same(X, sx_, ax, Y, sy, ay):
 class Pair:
     def __init__(self, A, B):
         self.A, self.B = A, B; self.unver = 0; self.m = {}; self.weak = 0
+        self.cols = None                     # (body_diff) per side {ordinal of tindex: place in the alignment of the two bodies} - see teq
     def setmap(self, pairs):
         self.m = {}
         for x, y in pairs: self.m[(0, x)] = y; self.m[(1, y)] = x
     def corr(self, X, i):
         return self.m.get((0 if X is self.A else 1, i))
+    def teq(self, X, tx, Y, ty):
+        """Are two places inside the functions (tindex of X and of Y) the same place. Without an alignment (the strict comparison:
+        both bodies have the same items) the ordinals are compared. With one (body_diff: the bodies may differ in length) the places
+        are compared through it: ('c', lo, hi) = columns of the alignment an instruction stands for - one column, or a range for the
+        instruction that follows a stretch only the other body has - and two places are the same when their columns overlap;
+        ('q', n) = the n-th literal of the pools."""
+        if self.cols is None or tx is None or ty is None: return tx == ty
+        cx = self.cols[0 if X is self.A else 1].get(tx[0]); cy = self.cols[0 if Y is self.A else 1].get(ty[0])
+        if tx[1] != ty[1] or cx is None or cy is None or cx[0] != cy[0]: return False
+        return (cx[1] <= cy[2] and cy[1] <= cx[2]) if cx[0] == 'c' else cx == cy
 
     # ---- same target?
     def names_eq(self, a, b, X=None, xs=None, xa=None, Y=None, ys=None, ya=None):
@@ -508,7 +542,7 @@ class Pair:
         if sh == R.sec and R.start <= lc <= R.start + R.size:            # inside the function itself (jump table, label address; Thumb bit 0 handled apart)
             tr = R.tindex(lc - R.start); t = T & ~1 if R.thumb else T
             tl = L.tindex(t - L.start) if L.start <= t <= L.start + L.size else None
-            return tl is not None and (loc ^ T) & (1 if R.thumb else 0) == 0 and (relaxed or tr == tl)
+            return tl is not None and (loc ^ T) & (1 if R.thumb else 0) == 0 and (relaxed or self.teq(R, tr, L, tl))
         ns = R.o.names_at(sh, loc) or (R.o.names_at(sh, loc & ~1) if loc & 1 else ())
         if ns:
             if L.o.names_at(None, T): return self.names_eq(ns, L.o.names_at(None, T), R, sh, loc, L, None, T)
@@ -576,7 +610,7 @@ class Pair:
             if k == 'J':
                 if relaxed: return None
                 va = int.from_bytes(da, 'little'); vb = int.from_bytes(db, 'little')
-                return None if A.tindex(xa + 2 * va) == B.tindex(xb + 2 * vb) else 'table'
+                return None if self.teq(A, A.tindex(xa + 2 * va), B, B.tindex(xb + 2 * vb)) else 'table'
             if da == db: return None
             if not A.o.rel and not B.o.rel: return self.eq_linked(ia, ib)
             return 'bytes'
@@ -587,13 +621,13 @@ class Pair:
         if cls == 'br':
             if ta is not None and tb is not None:
                 if pa[1] == ('call',) and (pa[2] == 0) != (pb[2] == 0): return 'call'      # call of itself vs inner branch
-                return None if relaxed or ta == tb else 'target'
+                return None if relaxed or self.teq(A, ta, B, tb) else 'target'
             if ta is None and tb is None:
                 sa, aa = self.out_target(A, pa[2]); sb, ab = self.out_target(B, pb[2])
                 return None if self.same_loc(A, sa, aa, B, sb, ab) else 'call'
             return 'target'
         if ta is None or tb is None: return None if (ta is None and tb is None and da == db) else 'lit'
-        if cls == 'adr' or not relaxed: return None if relaxed or ta == tb else 'lit'
+        if cls == 'adr' or not relaxed: return None if relaxed or self.teq(A, ta, B, tb) else 'lit'
         for x in range(0, max(pa[3], 1), 4):                    # relaxed: by content, not by pool position
             ja = A.item_at(pa[2] + x); jb = B.item_at(pb[2] + x)
             if ja is None or jb is None: return 'lit'
@@ -676,7 +710,7 @@ class Pair:
             if G is None or R.item_at(lp) is None: self.unver += 1; return None
             tr = R.tindex(lp); a = (G - bias - W) & M32
             tl = L.tindex(a - L.start) if L.start <= a < L.start + L.size else None
-            return None if tl is not None and (relaxed or tr == tl) else 'pic'
+            return None if tl is not None and (relaxed or self.teq(R, tr, L, tl)) else 'pic'
         if t == R_REL32:
             lp = self.picbase(R, orr); name = sym[0]
             if lp is None and name and sym[4] != 'STT_SECTION':
@@ -722,7 +756,7 @@ class Pair:
         x, y = self.desc(A, ra[1], ka), self.desc(B, rb[1], kb)
         if x[0] != y[0]: return 'sym'
         if x[0] == 'n': return None if (x[1] & y[1]) and x[2] == y[2] else 'sym'
-        if x[0] == 'f': return None if relaxed or x[1] == y[1] else 'target'
+        if x[0] == 'f': return None if relaxed or self.teq(A, x[1], B, y[1]) else 'target'
         if x[0] == 'u': self.unver += 1
         return None if x == y else 'sym'
 
@@ -745,7 +779,37 @@ def compare(A, B):
                 all(A.d[A.items[i][0]:A.items[i][0] + A.items[i][1]] == B.d[B.items[i][0]:B.items[i][0] + B.items[i][1]] for i in A.pad)
         g = 'match' if exact else 'align'
     else: g = 'diff'
-    return dict(grade=g, at=at, why=why, unver=P.unver, weak=P.weak, osize=A.size, rsize=B.size)
+    r = dict(grade=g, at=at, why=why, unver=P.unver, weak=P.weak, osize=A.size, rsize=B.size)
+    if g == 'align': r['pads'] = pad_diff(A, B)
+    return r
+
+def pad_runs(X):
+    """The padding of a function body by what follows it: {ordinal of the next item that is no padding (len(keep): the end of the
+    function): (offset of the first padding byte, bytes)}."""
+    out = {}; it = X.items; i = 0; N = len(it)
+    while i < N:
+        if i not in X.pad: i += 1; continue
+        j = i
+        while j < N and j in X.pad: j += 1
+        out[X.kidx[j] if j < N else len(X.keep)] = (it[i][0], it[j - 1][0] + it[j - 1][1] - it[i][0]); i = j
+    return out
+
+def pad_diff(A, B):
+    """Where two bodies with the same items differ in padding -> [dict(at: offset in the original of what follows the padding, next: 'pool'
+    (data the code loads) / 'table' (jump table) / 'code' / 'end', align: the power of two - at most 16 - both builds have that place
+    at (8: the padding in front of an 8-byte aligned literal pool), orig / rebuilt: bytes of padding)], in the order of the function.
+    The padding of such a place depends on where the function starts: this is where a function takes up a shift of the code in front
+    of it (its size changes by the difference, and what follows it is shifted by that much less or more)."""
+    pa, pb = pad_runs(A), pad_runs(B); out = []
+    for j in sorted(set(pa) | set(pb)):
+        x = pa.get(j, (None, 0)); y = pb.get(j, (None, 0))
+        if x[1] == y[1]: continue
+        oa = A.items[A.keep[j]][0] if j < len(A.keep) else A.size; ob = B.items[B.keep[j]][0] if j < len(B.keep) else B.size
+        k = A.items[A.keep[j]][2] if j < len(A.keep) else None
+        al = 16
+        while al > 1 and ((A.start + oa) % al or (B.start + ob) % al): al >>= 1
+        out.append(dict(at=oa, next='end' if k is None else 'pool' if k == 'D' else 'table' if k == 'J' else 'code', align=al, orig=x[1], rebuilt=y[1]))
+    return out
 
 def _canon(names, L):
     """Representative name of a call target (so that both sides give the same string): the shortest alias at the same address in the linked file L."""
@@ -773,26 +837,83 @@ def _skey(X, i, L=None):
             elif isinstance(sym[1], int): nm = _canon(X.o.names_at(sym[1], (sym[2] + p[2] - o) & ~1), L)
         elif p[2] is not None and not 0 <= p[2] < X.size:
             nm = _canon(X.o.names_at(X.sec, X.start + p[2]), L)
+        elif p[1] == ('call',) and p[2] == 0:                 # a call of the function itself: in a linked file (and for a local function in an object) a branch to its own start,
+            nm = _canon(X.o.names_at(X.sec, X.start) or [X.name], L)          # in an object a relocation with its name - the same key on both sides
         if nm or r is not None or not 0 <= p[2] < X.size: return ('br',) + tuple(p[1]) + (nm,)
     if p: return (p[0],) + tuple(p[1])
     m = movkey(X, i)
     if m: return m
     return X.d[o:o + n]
 
-def body_diff(A, B):
-    """Normalised diff line count: aligned structurally, then matched pairs are compared precisely (pool content, relocation targets); positions of branch targets inside the function are ignored."""
+def body_diff(A, B, detail=False):
+    """Normalised diff line count d: the two bodies are aligned structurally (instruction by instruction, a branch inside the function
+    by its kind and condition only), then the matched pairs are compared precisely (pool content, relocation targets). Where a branch
+    inside the function goes is not part of d: detail=True counts that apart and returns
+      dict(d, bt, pool, swap, sites, total)
+        bt     matched instructions (and jump-table / label words) that are equal but lead to another place of the function - the place
+               is taken through the alignment, so code that only one body has does not shift what follows it. bt > 0 with d == 0 is
+               the same instructions in another block order (or a branch to another of several equal blocks): not an alignment matter
+        swap   the places the differing branches lead to are the same set in both bodies (blocks of equal instructions changed places)
+        pool   (d == 0 only, else None) literal loads of equal content that use another slot of the literal pools
+        sites  [(offset in the original, offset in the rebuild, reason, target offset in the original, in the rebuild)] of bt
+        total  d + bt + (pool or 0): what a search minimises (difflines)."""
     def seq(X): return [i for i in X.keep if not (X.items[i][2] == 'D' and X.items[i][0] in X.ref)]
     sa, sb = seq(A), seq(B)
     L = A.o if not A.o.rel else (B.o if not B.o.rel else None)
     ka, kb = [_skey(A, i, L) for i in sa], [_skey(B, i, L) for i in sb]
-    d = 0; pairs = []
+    d = 0; pairs = []; ca = {}; cb = {}; col = 0; ga = gb = None
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ka, kb, autojunk=False).get_opcodes():
-        if op == 'equal': pairs += zip(sa[i1:i2], sb[j1:j2])
-        else: d += max(i2 - i1, j2 - j1)
-    P = Pair(A, B); P.setmap(pairs)
+        la, lb = i2 - i1, j2 - j1
+        if op == 'equal':
+            pairs += zip(sa[i1:i2], sb[j1:j2])
+            for k in range(la): ca[sa[i1 + k]] = cb[sb[j1 + k]] = (col + k, col + k)
+            if ga is not None: ca[sa[i1]] = (ga, col)             # (the instruction after a stretch only the other body has stands for that stretch too)
+            if gb is not None: cb[sb[j1]] = (gb, col)
+            ga = gb = None; col += la
+        else:
+            m = max(la, lb); d += m
+            for k in range(la): ca[sa[i1 + k]] = (col + k, col + k)
+            for k in range(lb): cb[sb[j1 + k]] = (col + k, col + k)
+            ga = col + la if la < lb else None; gb = col + lb if lb < la else None; col += m
+    P = Pair(A, B); P.setmap(pairs); same = []
     for x, y in pairs:
         if P.eq(x, y, True): d += 1
-    return d
+        else: same.append((x, y))
+    if not detail: return d
+    cols = []
+    for X, c, g in ((A, ca, ga), (B, cb, gb)):
+        f = {}; n = 0
+        for j, i in enumerate(X.keep):
+            if i in c: f[j] = ('c',) + c[i]
+            else: f[j] = ('q', n); n += 1
+        f[len(X.keep)] = ('c', col if g is None else g, col); cols.append(f)
+    P.cols = tuple(cols); bt = pool = 0; sites = []; ta = []; tb = []
+    for x, y in same:
+        r = P.eq(x, y, False)
+        if not r: continue
+        if r == 'lit': pool += 1; continue
+        bt += 1; pa, pb = A.pc.get(x), B.pc.get(y)
+        oa = pa[2] if pa and pa[0] == 'br' else None; ob = pb[2] if pb and pb[0] == 'br' else None
+        if A.items[x][2] == 'J':                                  # (an entry of a tbb / tbh table: where it leads)
+            oa = A.items[x][3] + 2 * int.from_bytes(A.d[A.items[x][0]:A.items[x][0] + A.items[x][1]], 'little')
+            ob = B.items[y][3] + 2 * int.from_bytes(B.d[B.items[y][0]:B.items[y][0] + B.items[y][1]], 'little')
+        sites.append((A.items[x][0], B.items[y][0], r, oa, ob))
+        if oa is not None and ob is not None:
+            xa, xb = A.tindex(oa), B.tindex(ob)
+            if xa is not None and xb is not None: ta.append(cols[0].get(xa[0], ('?',))[-1:] + (xa[1],)); tb.append(cols[1].get(xb[0], ('?',))[-1:] + (xb[1],))
+    if d: pool = None
+    return dict(d=d, bt=bt, pool=pool, swap=bool(ta) and len(ta) == bt and sorted(ta) == sorted(tb), sites=sites, total=d + bt + (pool or 0))
+
+def layout_note(x):
+    """One sentence for what body_diff(detail=True) found besides d (empty when nothing)."""
+    if not x['bt'] and not x['pool']: return ''
+    if x['bt']:
+        s = '%d branch target%s differ%s' % (x['bt'], '' if x['bt'] == 1 else 's', 's' if x['bt'] == 1 else '')
+        s += ': blocks of equal instructions are in another order' if x['swap'] else ': the branches lead to another place of the function'
+        if not x['d']: s = 'the same instructions, ' + s + ' - not alignment'
+        if x['pool']: s += '; %d literal load%s use%s another pool slot' % (x['pool'], '' if x['pool'] == 1 else 's', 's' if x['pool'] == 1 else '')
+        return s
+    return 'the same instructions and branch targets, %d literal load%s use%s another pool slot (pool order)' % (x['pool'], '' if x['pool'] == 1 else 's', 's' if x['pool'] == 1 else '')
 
 # ================================================================ one .o / one linked file
 _SKIPMISS = ('__', '_GLOBAL_')
@@ -830,7 +951,12 @@ def compare_obj(orig, obj, names=None, diff=False, cu=None):
         _, r, c = best; used.add(c)
         r.update(name=name, oname=O.syms[c][0], renum=ren and r['grade'] != 'diff', note='', si=si, oaddr=O.syms[c][2] & ~1)
         if ren: r['note'] = 'clone number differs (original %s)' % O.syms[c][0]
-        if diff and r['grade'] == 'diff': r['diff'] = body_diff(O.body(c), rb)
+        if diff and r['grade'] in ('diff', 'align'):
+            try: x = body_diff(O.body(c), rb, True)
+            except Exception as e: x = None; r['diff_error'] = repr(e)[:160]          # (the counts are an aid: a function they cannot be taken of keeps its grade)
+            if x is not None:
+                r['diff'] = x['d']; r['bt'] = x['bt']; r['pool'] = x['pool']; r['bt_swap'] = x['swap']; r['layout'] = layout_note(x)
+                r['bt_sites'] = [dict(at=s_[0], rat=s_[1], why=s_[2], to=s_[3], rto=s_[4]) for s_ in x['sites'][:16]]
         out.append(r)
     _foreign(O, R, out, cu or R.cuname())
     _causes(R, out)
@@ -875,12 +1001,14 @@ def _foreign(O, R, out, cun):
         own = (j >= 0 and K[j] in strong) or (fsec and k < len(K) and K[k] in strong)
         if not own: r['foreign'] = True; r['note'] = 'the copy of another CU was linked (weak symbol; in the original it is not next to functions of this CU)'
 
+_PADWHAT = dict(pool='%sliteral pool', table='%sjump table', code='%scode', end='end of the function%s')
 def _causes(R, out):
     """Cause of an align grade: the closest preceding function of the same section whose size changed."""
     bysec = {}
+    extra = {}                                             # functions of the rebuild only: they shift what follows them by their size
     for r in out:
-        if r['grade'] in ('extra',): continue
         n, sh, v, sz, t, bd = R.syms[r['si']]
+        if r['grade'] in ('extra',): extra.setdefault(sh, []).append((v & ~1, r)); continue
         bysec.setdefault(sh, []).append((v & ~1, r))
     for sh in bysec: bysec[sh].sort(key=lambda x: x[0])
     for sh, L in bysec.items():
@@ -890,55 +1018,97 @@ def _causes(R, out):
             mo = r.get('oaddr', 0) % 8; mr = v % 8
             shift = (v - L[0][0]) - (r.get('oaddr', 0) - L[0][1].get('oaddr', 0)) if k else 0
             r['cause'] = prevd[-1]['name'] if prevd else None
+            # where the shift is taken up: the padding of this function that differs (in front of an aligned literal pool, mostly) -
+            # its size changes by that much, and so does the shift of everything behind it
+            ps = r.get('pads') or []; took = ''
+            if ps:
+                d = sum(p['rebuilt'] - p['orig'] for p in ps); r['shift'] = shift; r['shift_after'] = shift + d
+                took = ' - taken up here: %s; start shifted %+d B, size %d->%d, shift behind this function %+d B' % (
+                    '; '.join('padding in front of the %s at +0x%x: %d B in the original, %d B in the rebuild' % (_PADWHAT[p['next']] % ('%d-byte aligned ' % p['align'] if p['align'] >= 4 else ''), p['at'], p['orig'], p['rebuilt'])
+                              for p in ps[:3]) + (' (and %d more)' % (len(ps) - 3) if len(ps) > 3 else ''), shift, r['osize'], r['rsize'], shift + d)
+                m = max(p['align'] for p in ps)
+                if m >= 4 and prevd: took += ' (it ends when the size differences in front add up to a multiple of %d)' % m
+            xs = sorted((v2, r2) for v2, r2 in extra.get(sh, ()) if L[0][0] <= v2 < v) if k else []
+            rest = shift - sum(x['rsize'] - x['osize'] for x in prevd) - sum(x['rsize'] or 0 for _, x in xs)
+            more = ''                                      # what the size differences of the functions both builds have do not account for
+            if xs: more += '; only in the rebuild: ' + ', '.join('%s %+d' % (x['name'], x['rsize'] or 0) for _, x in xs[-3:]) + (' (and %d more)' % (len(xs) - 3) if len(xs) > 3 else '')
+            if rest: more += '; %+d B besides (functions only in the original, the order of the functions, padding between them)' % rest
             if prevd:
-                c = prevd[-1]
-                txt = 'alignment only (start %%8: original %d, rebuilt %d) - cause: size difference of preceding functions (%+d B in total, %d preceding functions differ in size, nearest %s %d->%d)' % (
-                    mo, mr, shift, len(prevd), c['name'], c['osize'], c['rsize'])
+                c = prevd[-1]; show = prevd[-4:]
+                lst = ', '.join('%s %+d%s' % (x['name'], x['rsize'] - x['osize'], ' (align: its padding)' if x['grade'] == 'align' else '') for x in show)
+                txt = 'alignment only (start %%8: original %d, rebuilt %d)%s - cause: size difference of preceding functions (%+d B in total, %d preceding functions differ in size: %s%s%s; nearest %s %d->%d)' % (
+                    mo, mr, took, shift, len(prevd), '... ' if len(prevd) > len(show) else '', lst, more, c['name'], c['osize'], c['rsize'])
+            elif more:
+                txt = 'alignment only (start %%8: original %d, rebuilt %d)%s - no size difference in preceding functions both builds have (%+d B in total%s)' % (mo, mr, took, shift, more)
             else:
-                txt = 'alignment only (start %%8: original %d, rebuilt %d) - no size difference in preceding functions (check the section start and the function order)' % (mo, mr)
+                txt = 'alignment only (start %%8: original %d, rebuilt %d)%s - no size difference in preceding functions (check the section start and the function order)' % (mo, mr, took)
             r['note'] = (r['note'] + ' ' if r['note'] else '') + txt
 
-def difflines(orig, obj, names):
-    """Per function (original size, rebuilt size, normalised diff line count)."""
+def difflines(orig, obj, names, picked=None):
+    """Per function (original size, rebuilt size, distance) - the distance is what a search minimises: the normalised diff line count
+    d plus the branch targets that differ (bt) plus, with equal instructions, the literal loads that use another pool slot (body_diff).
+    A function both sides have: (original size, rebuilt size, distance, d, bt, pool).
+    picked: a dict that is filled with {function: (symbol index of the body of the original it was compared with | None, symbol
+    index in the object | None)} - for whoever looks at the two bodies again (signs.state)."""
     O = load(orig); R = load(obj); res = {}
     for fn in names:
         si = next((i for n, i in R.func_syms() if n == fn), None) or next((i for n, i in R.func_syms() if nclone(n) == nclone(fn)), None)
         if si is None:
             c = O.funcs.get(fn) or O.nfuncs.get(nclone(fn), ())
-            res[fn] = (O.syms[c[0]][3] if c else 0, 0, (O.syms[c[0]][3] // 4) if c else 10 ** 6); continue
+            res[fn] = (O.syms[c[0]][3] if c else 0, 0, (O.syms[c[0]][3] // 4) if c else 10 ** 6)
+            if picked is not None: picked[fn] = (c[0] if c else None, None)
+            continue
         cands, _ = _pick(O, R, R.syms[si][0], si, set())
-        if not cands: res[fn] = (0, R.syms[si][3], R.syms[si][3] // 4); continue
-        rb = R.body(si); best = None
+        if not cands:
+            res[fn] = (0, R.syms[si][3], R.syms[si][3] // 4)
+            if picked is not None: picked[fn] = (None, si)
+            continue
+        rb = R.body(si); best = None; bc = None
         for c in cands:
-            d = body_diff(O.body(c), rb)
-            if best is None or d < best[2]: best = (O.syms[c][3], R.syms[si][3], d)
+            d = body_diff(O.body(c), rb, True)
+            if best is None or d['total'] < best[2]: best = (O.syms[c][3], R.syms[si][3], d['total'], d['d'], d['bt'], d['pool'] or 0); bc = c
         res[fn] = best
+        if picked is not None: picked[fn] = (bc, si)
     return res
 
 def compare_linked(orig, rebuilt, lo=None, hi=None):
     """Linked file against linked file (functions of the same name, chosen by address range). Without relocation information address words are masked by guess."""
     return compare_obj(orig, rebuilt)
 
-def fmt(res, v=False, only_bad=False):
+def fmt(res, v=False, only_bad=False, calls=False, sites=False):
+    """Text of a comparison. A function whose scope tree in the debug information differs (r['scopes'], put there by scopes.attach:
+    inlined call sites, lexical blocks, declaration lines, extents) says so behind its grade - also a matching one, which only_bad
+    then keeps; calls: the lines that name the differences below it (scopes.lines - the first scopes.DETAIL of them); sites: every
+    such line, and the whole table of the entries of the function where the result carries it (r['sites'])."""
+    from . import scopes
     L = []
     for r in res['funcs']:
         g = r['grade']; tag = {'match': 'MATCH', 'align': 'ALIGN', 'diff': 'DIFF', 'missing': '(not in the rebuild)', 'extra': '(not in the original)'}[g]
-        if only_bad and g == 'match' and not r['renum']: continue
+        if only_bad and g == 'match' and not r['renum'] and not r.get('scopes'): continue
         s = '%-56s orig=%-6s rec=%-6s %s' % (r['name'], r['osize'] if r['osize'] is not None else '-', r['rsize'] if r['rsize'] is not None else '-', tag)
         if r['renum']: s += '*'
         if r.get('foreign'): s += '(foreign copy)'
         if g == 'diff' and r['at'] is not None: s += ' @+0x%x(%s)' % (r['at'], r['why'])
-        if 'diff' in r: s += ' d%d' % r['diff']
+        if 'diff' in r:
+            s += ' d%d bt%d' % (r['diff'], r.get('bt', 0)) + (' pool%d' % r['pool'] if r.get('pool') else '')
+            if r.get('layout') and (not r['diff'] or r.get('bt_swap') or r.get('pool')): s += '  {%s}' % r['layout']
         if r['note'] and (v or g in ('align',) or r['renum']): s += '  [%s]' % r['note']
         if r['unver'] and v: s += '  (unverified masks %d)' % r['unver']
+        if r.get('scopes'): s += '  <%s>' % scopes.brief(r['scopes'])
         L.append(s)
+        if (calls or sites) and r.get('scopes'):
+            D = scopes.lines(r['scopes'])
+            L += ['      ' + x for x in (D if sites else D[:scopes.DETAIL])] + (['      ... (%d more line(s): --sites prints every line and the whole table of the call sites)' % (len(D) - scopes.DETAIL)] if len(D) > scopes.DETAIL and not sites else [])
+        if sites and r.get('sites'): L += ['      ' + x for x in scopes.fmt_sites(r['sites'])]
     c = res['count']
     L.append('MATCH %d / ALIGN %d / DIFF %d / MISSING %d / not in original %d / renumbered %d / foreign copy %d   (unverified masks %d)' % (
         c['match'], c['align'], c['diff'], c['missing'], c['extra'], c['renum'], c['foreign'], res['unver']))
+    if res.get('scopes'): L.append(scopes.summary(res['scopes']['total'], res['scopes']['paired']))
     return '\n'.join(L)
 
 if __name__ == '__main__':
     a = [x for x in sys.argv[1:] if not x.startswith('-')]
     if len(a) < 2: print(__doc__); sys.exit(1)
     r = compare_obj(a[0], a[1], a[2:] or None, diff='-d' in sys.argv)
-    print(fmt(r, v='-v' in sys.argv, only_bad='-q' in sys.argv))
+    from . import scopes; scopes.attach(a[0], a[1], r, cache=False, tables=('all' if a[2:] else True) if '--sites' in sys.argv else False)
+    print(fmt(r, v='-v' in sys.argv, only_bad='-q' in sys.argv, calls='-d' in sys.argv or '--calls' in sys.argv, sites='--sites' in sys.argv))

@@ -26,10 +26,51 @@ Value sources (where a value comes from, whatever register or stack slot carries
 value in the return register at every return are followed back through copies, spills and joins to what produced them: a constant,
 the result of a call (which one), a value the function was entered with (an argument), a load from memory (a global, a member at an
 offset, the stack), something computed, or nothing at all. Where a branch has compared the value with a constant it is that constant on
-the equal side (`bl f ; subs r3, r0, #0 ; bne ... ; use r3` passes 0). Call sites are paired like for the path facts (target + constant
-arguments, and the target as a whole); how many words a call takes comes from the prototype tables, the format string, the code of the
-callee in the linked original, or a mangled C++ name - a call of which nothing is known is not looked at.
+the equal side (`bl f ; subs r3, r0, #0 ; bne ... ; use r3` passes 0; `cmn r5, #1 ; beq` tells -1; a compare with the address of an
+object tells that address, whether the file is linked or not) and not that constant on the other side: a value that was 0 on one way
+into a join and is tested behind it (`if (p) use(p)`) has no source 0 where it is used. A conditional run reads as the arm that ran
+wherever the flags are known - under the same condition (IT block, conditional execution), and on each edge of the conditional branch
+that follows on the same flags, also when an unconditional instruction lies between (`movlt r4, r5 ; ldr r2, [sp] ; blt`: r4 is r5 on
+the taken edge). free(0) / delete of a null pointer does nothing: a 0 only one side passes there is no finding (the compiler may
+skip the call on that way). Call sites are paired like for the path facts (target + constant arguments, and the target as a whole);
+how many words a call takes comes from the prototype tables, the format string, the code of the callee in the linked original, or a
+mangled C++ name - a call of which nothing is known is not looked at.
+Argument words (v9). The constant arguments of a call (arg) and the key of a call site are read from the words the target takes, in
+this order: the tables of fixed prototypes; a function with a format string: every word (the site decides); the code of the function
+in the linked original - 1 + the highest of r0-r3 it reads before writing - when it is conclusive, i.e. no argument register can
+reach unwritten a call whose own arguments are not known (through a pointer, to a function that is neither in the tables nor
+defined in the original nor named with its parameter types); where the code leaves that open, or there is no such code, the
+parameter list of a mangled C++ name (the larger of the two: a name may be one short - a class result - or one long - a static
+member -, the code never reads too many); a target of which none of these tells: every word, as before v9. A register beyond the
+words - one that holds a constant set early for another path (`movw r2, #half` in front of a branch, `bl f(int, char)` on one side
+of it) - is no argument, no key and no integer constant of the function; an argument word the function never reads is no behaviour.
+Locals, stack slots, computed values, bit tests (v10).
+  which local   Two sides that pass the address of a local pass the same local when its other roles agree: a local is known by the
+          argument words that are its address and no other's, at the sites of a call key both sides have (a stack position says
+          nothing across two builds). A role that pairs two locals each of which shares more roles with another local is an
+          argument source finding, each side named by such a role: `log('... %s') arg6=&local (arg0 of sprintf('%s/%s'))`
+          against `&local (arg0 of sprintf('%s &'))`. One role against one, or a local without another role, tells nothing.
+  stack slots   A load from a slot of the function's own whose content the state does not hold (two ways join, one of them without
+          the slot; no slot is trusted across a call because the address of a local is handed out at a position that is not
+          known) is followed back to the stores that reach it, path by path - a spill slot that holds one pointer for most of the
+          function and is used again on one way gives each load what was stored on the ways to it. Own slots are those below
+          the lowest local whose address the function takes at a known position. What a later branch told of the stored value
+          (`str r0, [sp, #4] ; cmp r0, #0 ; bne`) holds for the load. `ldm` / `stm` through a register that holds a stack address
+          read and write slots like the sp-relative forms.
+  computed      A computed value carries what it is computed from (an argument, a local, anything else that is known). Computed on
+          one side against `argument + n` / `&local` on the other is no finding only when the computation starts from that
+          argument / from a local, or it is not known what from (an element of an array inside the object); `table[index]` through
+          a loaded pointer against `this + n` is one.
+  bit tests     A flag-setting shift by a constant is the test of the bits it moves into the flags, the same relation as the `tst` /
+          `cmp` of that test (`lsls r3, r0, #22 ; bmi` = `tst r0, #512 ; bne`; see guard_rel); so is a compare with 0 of a value
+          made by `and` / `bic` / `ubfx` / a shift right with a constant (`ubfx r3, r0, #0, #12 ; cbz r3`). The mask of such a test is
+          an integer constant of the function as far as the other side uses it.
   asrc    argument source: an argument word whose sources differ (`note('start(%d)') arg1=0` against `arg1=[+0x4]`)
+  awid    argument width (v11): how wide an argument word is as it is handed over - narrowed to 8 / 16 bits on its way into the
+          register (uxtb / sxth, a byte or halfword load - also of a word spilled to a slot of the function's own -, `and` 0xff /
+          0xffff, a shift left and back by 24 / 16) on one side, a whole word on the other (`f((unsigned char)x)` against `f(x)`
+          where both sources read `computed`). A value is as wide as where it is made; a constant has no width; a word with
+          several widths on a side, or an unknown one, tells nothing.
   rsrc    return value source: the same for the returned value - r0, r0:r1 for a double-word value, d0 when the object uses the hard-float
           calling convention (read from its build attributes) and the function sets d0 for the caller; a function that sets none of them
           on either side returns nothing and is not compared
@@ -47,7 +88,8 @@ body are found on the other side, the body is expanded (an inlining difference) 
 A value of the original (linked file) that may be an integer or an address is decided by looking at the rebuilt side (certain through relocations).
 Where two such values are added (an anchor plus an offset that happens to lie in the address range of the code) the one in whose section the sum lies is the address.
 A block whose predecessors are unknown (a landing pad of the unwinder) takes over r4-r11 only where the register holds one value in the whole function.
-What is placed after a call that does not return (`bl __stack_chk_fail` behind the epilogue, a throw) is not reached from it: the state of such a tail does not flow on.
+What is placed after a call that does not return (`bl __stack_chk_fail` behind the epilogue, a throw) or after a trap (`udf`: __builtin_trap, the end of a path
+the compiler has proved undefined) is not reached from it: the state of such a tail does not flow on, and the trap is a way out of the function for the path facts.
 A section anchor names an object only where it is used with its offset (`.bss+0` put away in a stack slot and read back as base of `[rX, #4]` is the object at +4,
 not the first object of the section - and an anchor behind the end of the data of a linked executable is no integer constant); the slots below every stack position
 whose address the function takes are the compiler's own and keep their value across calls.
@@ -59,7 +101,7 @@ from .fcmp import u16, u32, sx, M32, norm
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from capstone import arm_const as AC
 
-VERSION = 7            # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
+VERSION = 11           # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
                        # 3: path facts (call always followed by, call condition); stack arguments are the contiguous slots the function does not read back;
                        #    Thumb-2 word switch tables (adr + ldr.w pc) and the length of tbb / tbh tables
                        # 4: lr as a value register in compares / index operands; a block with unknown predecessors inherits a register only when
@@ -73,7 +115,22 @@ VERSION = 7            # 2: stack arguments of stm sp,{...,lr}; per-edge state f
                        #    return value undefined); a stack slot that holds two values at a join stays one named unknown; a float constant whose words
                        #    the other side has as integers is grade C; the edge a decided branch never takes is no path; movw + movt of one relocated
                        #    address pair up across an instruction of the opposite condition
+                       # 8: value sources - a trap (udf) ends its path; the unequal side of a compare with a constant (a tested value is not that
+                       #    constant behind the test); the condition of a branch holds for the conditional runs ahead of it on the same flags; a
+                       #    compare with an address tells the same in a linked file and in an object; free(0) is no argument difference
+                       # 9: the constant arguments of a call (arg, the key of a call site) are the words the target takes - by the prototype tables,
+                       #    the code of the function in the linked original where it is conclusive, else a mangled C++ name - not every register that
+                       #    holds a constant at the call; where the code leaves open whether a register is handed on, the name decides (value sources too)
+                       # 10: which local an argument is the address of (by its roles in other calls, not its stack position); a load from a stack
+                       #    slot of the function's own is followed to the stores that reach it, path by path (also through ldm / stm with another
+                       #    base register); a computed value knows what it is computed from - against `argument + n` / `&local` it is no finding only
+                       #    when it may start there; a flag-setting shift by a constant, and a compare with 0 of a masked or shifted value, read as
+                       #    the bit test / compare they are (and their mask is no integer constant on one side only)
+                       # 11: argument width - a value narrowed on its way into an argument register on one side only (awid, grade B); the
+                       #    stack words a function reads above its frame without the limit of STKARGS (_stackwords: the size of a structure
+                       #    passed by value, for `recoder exec`)
 CAP = 6                      # size limit of a value set (beyond it: 'unknown')
+OPDEPTH = 6                  # how far back a computed value is followed for what it is computed from
 FILL = 12                    # a block that stores the same small constant to this many bytes or more is an inlined memset / aggregate initialisation (a pseudo call for the path facts)
 FILLNAME = '(fill)'
 TINY = 255                   # integer constants with |v| <= TINY are grade C
@@ -88,12 +145,13 @@ for _k, _n in (('mov', ('MOV', 'MOVW')), ('movt', ('MOVT',)), ('mvn', ('MVN',)),
                ('st', ('STR', 'STRB', 'STRH', 'STRD')), ('vld', ('VLDR',)), ('vst', ('VSTR',)), ('vmov', ('VMOV',)), ('push', ('PUSH',)), ('pop', ('POP',)),
                ('vpush', ('VPUSH',)), ('vpop', ('VPOP',)), ('ldm', ('LDM', 'LDMIB', 'LDMDA', 'LDMDB')), ('stm', ('STM', 'STMIB', 'STMDA', 'STMDB')),
                ('bl', ('BL', 'BLX')), ('bx', ('BX', 'BXJ')), ('b', ('B',)), ('cb', ('CBZ', 'CBNZ')), ('tb', ('TBB', 'TBH')), ('adr', ('ADR',)),
-               ('cmp', ('CMP', 'CMN', 'TST', 'TEQ')), ('it', ('IT',)), ('nop', ('NOP',))):
+               ('cmp', ('CMP', 'CMN', 'TST', 'TEQ')), ('it', ('IT',)), ('nop', ('NOP',)), ('udf', ('UDF',))):
     for _i in _ids(*_n): _K[_i] = _k
 _W = {}
 for _n, _w in (('LDR', 4), ('LDRB', 1), ('LDRH', 2), ('LDRSB', 1), ('LDRSH', 2), ('LDRD', 8), ('STR', 4), ('STRB', 1), ('STRH', 2), ('STRD', 8)):
     for _i in _ids(_n): _W[_i] = _w
 _ID = {n: getattr(AC, 'ARM_INS_' + n, -1) for n in ('CMN', 'ORR', 'AND', 'BIC', 'EOR', 'LSL', 'LSR', 'ASR', 'BLX', 'TBH', 'LDMIB', 'LDMDB', 'LDMDA', 'STMDB', 'STMDA', 'STMIB', 'CBZ', 'TST', 'TEQ', 'CMP', 'SBC')}
+_SHK = {_ID['LSL']: 'lsl', _ID['LSR']: 'lsr', _ID['ASR']: 'asr'}       # flag-setting shifts by a constant: kinds of a flag source (guard_rel)
 _CCN = {getattr(AC, 'ARM_CC_' + n): n for n in ('EQ', 'NE', 'HS', 'LO', 'MI', 'PL', 'VS', 'VC', 'HI', 'LS', 'GE', 'LT', 'GT', 'LE')}
 _CCINV = dict(EQ='NE', NE='EQ', HS='LO', LO='HS', MI='PL', PL='MI', VS='VC', VC='VS', HI='LS', LS='HI', GE='LT', LT='GE', GT='LE', LE='GT')
 _CCSWAP = dict(EQ='EQ', NE='NE', HS='LS', LS='HS', LO='HI', HI='LO', GE='LE', LE='GE', LT='GT', GT='LT')      # condition after exchanging the two compared operands
@@ -101,6 +159,7 @@ _DREG = {}                   # capstone VFP register -> mask of the double regis
 for _i in range(32): _DREG[AC.ARM_REG_D0 + _i] = 1 << _i; _DREG[AC.ARM_REG_S0 + _i] = 1 << (_i // 2)
 for _i in range(16): _DREG[AC.ARM_REG_Q0 + _i] = 3 << (2 * _i)
 _FCONST = frozenset(_ids('FCONSTD', 'FCONSTS'))
+_EXTW = {getattr(AC, 'ARM_INS_' + n, -1): w for n, w in (('UXTB', 'ub'), ('SXTB', 'sb'), ('UXTH', 'uh'), ('SXTH', 'sh'))}      # ... and how wide it leaves the value (width, v11)
 _EXT = frozenset(_ids('UXTB', 'UXTH', 'SXTB', 'SXTH'))      # a narrowed copy of a register: the same value as far as its source goes
 _MD = {}
 def _md(thumb):
@@ -171,7 +230,9 @@ def _mk(B, c, thumb):
     return I
 
 def _flows(B, ins):
-    """Flow kind: ('br', target inside the function|None, condition) ('ret',) ('jr', register) ('tbl', [targets]) - a call is not flow."""
+    """Flow kind: ('br', target inside the function|None, condition) ('ret',) ('jr', register) ('tbl', [targets]) ('trap',) - a call is not flow.
+    ('trap',): `udf`, the permanently undefined instruction the compiler puts where the code must not go on (__builtin_trap, a path
+    it has proved undefined): nothing follows it - what is placed behind it is reached from elsewhere only."""
     at = {I.o: n for n, I in enumerate(ins)}; prev = None
     for n, I in enumerate(ins):
         k = I.k; ops = I.ops; f = None
@@ -190,6 +251,7 @@ def _flows(B, ins):
             r = ops[0][1] if ops else -1
             if icall: I.k = 'icall'
             else: f = ('ret',) if r == 14 else ('jr', r)
+        elif k == 'udf' and not I.cc: f = ('trap',)
         elif k == 'pop' and any(op[1] == 15 for op in ops): f = ('ret',)
         elif k == 'ldm' and any(op[1] == 15 for op in ops[1:]): f = ('ret',)
         elif k == 'mov' and ops and ops[0][1] == 15:
@@ -345,23 +407,25 @@ def rodesc(X, sec, addr):
 
 # ================================================================ fact sets
 class Facts:
-    __slots__ = ('val', 'flt', 'call', 'cref', 'off', 'arg', 'ret', 'store', 'ncode', 'seq', 'guard', 'ckey', 'nparts', 'amb', 'after', 'asrc', 'rsrc', 'rk', 'rleft')
+    __slots__ = ('val', 'flt', 'call', 'cref', 'off', 'arg', 'ret', 'store', 'ncode', 'seq', 'guard', 'ckey', 'nparts', 'amb', 'after', 'asrc', 'aloc', 'awid', 'rsrc', 'rk', 'rleft')
     def __init__(self):
         self.val = set(); self.flt = set(); self.call = collections.Counter(); self.cref = {}; self.off = set(); self.arg = set(); self.ret = set(); self.store = set(); self.ncode = 0; self.seq = []
         self.after = set()                                  # (call X, call E): after every X site an E call follows on every path out of the function
         self.amb = set()                                    # call targets with a site whose constant argument has several values (merged tails): compared by target only
         self.guard = set(); self.ckey = set(); self.nparts = 0      # guard: (call, constant arguments|None, flag source, constant, operands exchanged, condition); ckey: (call, constant arguments) of every call site
         self.asrc = set()                                   # value sources of call arguments: (call target, constant arguments of the site, argument word, source)
+        self.aloc = set()                                   # which local an argument word is the address of: (call target, constant arguments, argument word, (stack position, frame) | None: not known)
+        self.awid = set()                                   # how wide an argument word is as it is handed over: (call target, constant arguments, argument word, 'ub' | 'sb' | 'uh' | 'sh' | 'w')
         self.rsrc = set(); self.rk = {}                     # value sources of the returned value: (register 'r0' / 'r1' / 'd0', source); rk: register -> kinds of the instructions that write it last before a return
         self.rleft = set()                                  # (register, source) at a return that no write for the caller reaches: what a temporary left there
     def copy(self):
         f = Facts(); f.val = set(self.val); f.flt = set(self.flt); f.call = collections.Counter(self.call); f.cref = dict(self.cref); f.off = set(self.off)
         f.arg = set(self.arg); f.ret = set(self.ret); f.store = set(self.store); f.ncode = self.ncode; f.seq = list(self.seq)
         f.guard = set(self.guard); f.ckey = set(self.ckey); f.nparts = self.nparts; f.amb = set(self.amb); f.after = set(self.after)
-        f.asrc = set(self.asrc); f.rsrc = set(self.rsrc); f.rk = {k: set(v) for k, v in self.rk.items()}; f.rleft = set(self.rleft); return f
+        f.asrc = set(self.asrc); f.aloc = set(self.aloc); f.awid = set(self.awid); f.rsrc = set(self.rsrc); f.rk = {k: set(v) for k, v in self.rk.items()}; f.rleft = set(self.rleft); return f
     def merge(self, g, n=1, ret=False):
         self.val |= g.val; self.flt |= g.flt; self.off |= g.off; self.arg |= g.arg; self.store |= g.store; self.seq = self.seq + [(o + (1 << 24), n, f) for o, n, f in g.seq]
-        self.guard |= g.guard; self.ckey |= g.ckey; self.amb |= g.amb; self.after |= g.after; self.asrc |= g.asrc
+        self.guard |= g.guard; self.ckey |= g.ckey; self.amb |= g.amb; self.after |= g.after; self.asrc |= g.asrc; self.aloc |= g.aloc; self.awid |= g.awid
         if ret:
             self.ret |= g.ret; self.rsrc |= g.rsrc; self.rleft |= g.rleft
             for k, v in g.rk.items(): self.rk.setdefault(k, set()).update(v)
@@ -381,6 +445,7 @@ class Fn:
         self.gotv = V(('got', 0)) if obj.rel else (V(('A', obj.got)) if obj.got is not None else None)
         self.escaped = any(I.k in ('add', 'mov') and len(I.ops) >= 2 and I.ops[0][1] not in (13, 7, 11) and any(op[:2] == ('r', 13) for op in I.ops[1:]) for I in self.ins)
         self.slow = None                                    # lowest stack position (offset from the stack pointer at entry) whose address the function takes; None: not known
+        self.slowk = None                                   # the lowest of the positions that are known (some may not be: a pointer that is one of two locals) - see _sources (slot)
         self._taken = None                                  # collecting pass: the positions seen
         self.wide = _wide_pairs(self.ins); self._wv = {}    # double-word compares: offset of the second instruction -> (kind, first instruction); operand constants seen at the first
         self.hard = _hardfp(obj)
@@ -658,8 +723,9 @@ class Fn:
                     for r, v in keep.items(): IN[i].r[r] = v
                     if ksp is not None and kslot: IN[i].r[13] = ksp; IN[i].s = dict(kslot)
                 fix(collections.deque(range(nb)))
-        self.slow = None; solve()
+        self.slow = None; self.slowk = None; solve()
         if self.escaped:
+            lows = []
             # A function that hands out the address of a local: a callee may write to that local, so stack slots are not trusted across
             # a call. The compiler's own slots (spilled registers, outgoing arguments) lie below every local, and nothing but the
             # function itself writes them: once the lowest position whose address is taken is known (from a first solution that trusts
@@ -676,6 +742,7 @@ class Fn:
                     if body is not None and self.spk(st) is None: st.r[13] = body
                     self.block(L[i], ends[i], st, None)
                 self._tk, self.spread = keep
+                lows += [x for x in self._taken if x is not None]
                 lo = None if (None in self._taken or not self._taken) else min(self._taken); self._taken = None
                 if lo is None:
                     if self.slow is not None: self.slow = None; solve()
@@ -683,7 +750,8 @@ class Fn:
                 if self.slow is not None and lo >= self.slow: break
                 self.slow = lo; solve()
             else: self.slow = None; solve()             # still moving: trust no slot
-        self.rec = dict(call=[], ret=[], ld={}, cc={}, cv={}, tr={}, cn={}, vld={}, vmv={}, spd=set(), alu={}, tst={})
+            self.slowk = min(lows) if lows else None
+        self.rec = dict(call=[], ret=[], ld={}, cc={}, cv={}, tr={}, cn={}, vld={}, vmv={}, spd=set(), alu={}, tst={}, sst={}, opr={})
         for i in range(len(L)):
             self.block(L[i], ends[i], (IN[i] or unknown(i)).copy(), F)
         dead = self.dead = self._sources(F, L, ends, succ, pred, at, OUT, TK, edge)
@@ -728,6 +796,9 @@ class Fn:
         if k == 'cmp':
             if len(ops) != 2: return None
             kind = 'tst' if I.id == _ID['TST'] else ('teq' if I.id == _ID['TEQ'] else 'cmp')
+            if I.id == _ID['CMP'] and ops[1] == ('i', 0) and ops[0][0] == 'r' and not ops[0][2]:      # `and r3, r0, #512 ; cmp r3, #0`: the bits of r0
+                d = self._defkey(ops[0][1], st)
+                if d is not None: return d
             b = cv(ops[1]); a = cv(ops[0]) if b is None and ops[1][0] == 'r' and not ops[1][2] else None
             K, rev = (b, False) if b is not None else ((a, True) if a is not None else (None, False))
             return (kind, neg(K) if I.id == _ID['CMN'] else K, rev)
@@ -737,7 +808,56 @@ class Fn:
         if k == 'log' and I.id == _ID['AND']: return ('tst', cv(ops[-1]), False)
         if k == 'mov' and len(ops) == 2 and ops[1][0] == 'r' and not ops[1][2]: return ('cmp', 0, False)
         if k in ('bl', 'icall', 'bad'): return None
+        if k == 'sh' and I.id in _SHK:                      # `lsls rd, rm, #n` (`movs rd, rm, lsl #n`): a test of bits of rm, read by guard_rel with the condition
+            amt = None
+            if len(ops) == 3 and ops[2][0] == 'i' and ops[1][0] == 'r' and not ops[1][2]: amt = ops[2][1]
+            elif len(ops) == 2 and ops[1][0] == 'r' and ops[1][3] and ops[1][2]: amt = ops[1][3]
+            elif len(ops) == 2 and ops[1][0] == 'i': amt = ops[1][1]
+            if amt is not None and 0 < amt < 32: return (_SHK[I.id], amt, False)
         return ('f:' + I.mn.split('.')[0], next((op[1] for op in ops if op[0] == 'i'), None), False)
+    def _index(self, o):
+        at = self.__dict__.get('_idx')
+        if at is None: at = self._idx = {J.o: n for n, J in enumerate(self.ins)}
+        return at.get(o)
+    def _defkey(self, r, st):
+        """A register that is compared with 0 (`cmp rX, #0`, cbz / cbnz) and holds what one earlier instruction made of another
+        register by masking (and, bic, ubfx, sbfx) or shifting right with a constant -> ('tst0', mask, False): equal / not equal is
+        the test of those bits of that register, as `tst` would ask it (`ubfx r3, r0, #9, #1 ; cbz r3` and `and r3, r0, #512 ;
+        cmp r3, #0` are `tst r0, #512`; `lsr r3, r0, #5 ; cmp r3, #0` is `r0 u>= 32`); None otherwise. A narrowed copy (uxtb) is no
+        such test - it is the value of a variable of that type -, nor is a value shifted left (a count scaled to a size)."""
+        if not 0 <= r < 15: return None
+        v = st.r[r]; a = next(iter(v)) if len(v) == 1 else None
+        if a is None or a[0] != 'o' or a[2] or not isinstance(a[1], tuple) or len(a[1]) != 2 or not isinstance(a[1][0], int) or not isinstance(a[1][1], int): return None
+        n = self._index(a[1][0]); J = self.ins[n] if n is not None else None       # (the register compared may be a copy of the one the instruction wrote)
+        if J is None or J.cc or not J.ops or J.ops[0][:2] != ('r', a[1][1]): return None
+        ops = J.ops; imm = ops[-1][1] if ops[-1][0] == 'i' else None; plain = all(op[0] == 'i' or (op[0] == 'r' and not op[2]) for op in ops)
+        if not plain or imm is None: return None
+        if J.k == 'log' and J.id in (_ID['AND'], _ID['BIC']) and len(ops) in (2, 3): m = imm & M32 if J.id == _ID['AND'] else ~imm & M32
+        elif J.k == 'sh' and J.id in (_ID['LSR'], _ID['ASR']) and len(ops) in (2, 3) and 0 < imm < 32: m = (M32 << imm) & M32
+        elif J.mn.split('.')[0] in ('ubfx', 'sbfx') and len(ops) == 4 and ops[2][0] == 'i' and 0 < imm <= 32 - ops[2][1]: m = ((1 << imm) - 1) << ops[2][1]
+        else: return None
+        return ('tst0', m, False) if m else None
+    def _shiftmask(self, I, fk, F):
+        """A flag-setting shift that tests bits (see guard_rel) uses no constant where a `tst` or `cmp` of the same test does: the
+        mask, or the bound, of the test it is - by the condition of the next instruction that reads its flags - is a constant of
+        the function as far as the other side has it ('weak': `lsls r3, r0, #22 ; bmi` against `tst r0, #512 ; bne` is no
+        integer constant 512 on one side only)."""
+        n = self._index(I.o); ins = self.ins; cc = None
+        for J in ins[n + 1:n + 6] if n is not None else ():
+            if J.k == 'it': continue
+            if J.cc or J.k == 'cb': cc = _CCN.get(J.ccv) if J.cc else None; break
+            if J.sf or J.flow is not None or J.k in ('bl', 'icall'): break
+        r = guard_rel(fk[0], fk[1], False, cc) if cc is not None else None
+        if r is not None and isinstance(r[1], int): self._maskfact(r, F)
+    def _maskfact(self, r, F):
+        """The constants a `tst` / `cmp` of the test r (a relation of guard_rel, or a mask) would use: 'weak' integer constants."""
+        if isinstance(r, int): r = _bits(r, True)
+        ks = {r[1]}
+        if r[0] in ('u<', 'u>=') and r[1] > 0: ks |= {r[1] - 1, -r[1]}       # `cmp x, #2^n - 1 ; bhi`, `tst x, #-2^n`
+        elif r[0] in ('<', '>=') and r[1] == 0: ks = {0x80000000}
+        for K in ks:
+            d = self.desc(('c', K & M32))
+            if d is not None and d[0] == 'c': F.val.add(('weak', d))
     def _word(self, op, st):
         """One word of a double-word compare operand -> its constant (0 .. 2^32-1) or None. Here a constant in a register counts whatever its
         size: the constant of a double-word compare with exchanged operands (`K >= x`) has to be in registers."""
@@ -837,7 +957,7 @@ class Fn:
         for i in range(nb):
             X = last[i]; f = X.flow
             if i in cut or i in decided or f is None or not (X.cc or X.k == 'cb') or f[0] == 'tbl': continue
-            if X.k == 'cb': fs = ('cmp', 0, False); cc = 'EQ' if X.id == _ID['CBZ'] else 'NE'
+            if X.k == 'cb': fs = self.fk.get(X.o) or ('cmp', 0, False); cc = 'EQ' if X.id == _ID['CBZ'] else 'NE'
             else: fs = flagsrc(ends[i] - 1, i); cc = _CCN.get(X.ccv)
             if fs is None or cc is None: continue
             e = ends[i]; ftb = bidx[e] if (e < N and ins[e].o == X.o + X.n) else None
@@ -915,25 +1035,31 @@ class Fn:
     # ---- value sources: where the arguments of a call and the returned value come from
     def _cmprec(self, I, st):
         """A flag-setting instruction (or cbz / cbnz) that compares one tracked value with a constant: rec['cv'][offset] = (name of the
-        value, K) - on the way where the values are equal (Z set / cbz taken) the value named so is K. `subs rd, rn, #K`, `adds`,
-        `movs rd, rm` and `tst rn, rn` read like the compare they contain."""
+        value, K) - on the way where the values are equal (Z set / cbz taken) the value named so is K, on the other way it is not K.
+        `subs rd, rn, #K`, `adds`, `movs rd, rm` and `tst rn, rn` read like the compare they contain; `cmn rn, #K` compares with -K.
+        K is a number, or the address atom of a relocatable file (`cmp r0, r3` with r3 = &object: in a linked file that address is a
+        number - both kinds of file tell the same)."""
         if I.cc: return
         k = I.k; ops = I.ops; reg = None; K = None
+        adr = lambda op: next((a for a in st.r[op[1]] if a[0] in ('a', 'X')), None) if (op[0] == 'r' and 0 <= op[1] < 15 and not op[2] and len(st.r[op[1]]) == 1) else None
         imm = lambda op: op[1] if op[0] == 'i' else (next((a[1] for a in st.r[op[1]] if a[0] == 'c'), None) if (op[0] == 'r' and 0 <= op[1] < 15 and not op[2] and len(st.r[op[1]]) == 1) else None)
         if k == 'cb': reg = ops[0][1]; K = 0
         elif k == 'cmp':
             if len(ops) != 2 or ops[0][0] != 'r' or ops[0][2]: return
-            if I.id in (_ID['CMP'], _ID['CMN']): reg = ops[0][1]; K = imm(ops[1]); K = -K if (K is not None and I.id == _ID['CMN']) else K
+            if I.id in (_ID['CMP'], _ID['CMN']):
+                reg = ops[0][1]; K = imm(ops[1]); K = -K if (K is not None and I.id == _ID['CMN']) else K
+                if K is None and I.id == _ID['CMP']: K = adr(ops[1])
             elif I.id == _ID['TST'] and ops[1][:2] == ('r', ops[0][1]) and not ops[1][2]: reg = ops[0][1]; K = 0
             elif I.id == _ID['TST']: self.rec['tst'][I.o] = [st.r[op[1]] if (op[0] == 'r' and 0 <= op[1] < 15 and not op[2]) else (op[1] if op[0] == 'i' else None) for op in ops]
         elif k in ('sub', 'add') and len(ops) in (2, 3) and ops[-2][0] == 'r' and not (len(ops) == 3 and ops[-2][2]):
             reg = ops[-2][1]; K = imm(ops[-1]); K = -K if (K is not None and k == 'add') else K
+            if K is None and k == 'sub': K = adr(ops[-1])
         elif k == 'mov' and len(ops) == 2 and ops[1][0] == 'r' and not ops[1][2]: reg = ops[1][1]; K = 0
         if reg is None or K is None or not 0 <= reg < 15 or reg == 13: return
         v = st.r[reg]
         if len(v) == 1:
             a = next(iter(v))
-            if a[0] == 'o': self.rec['cv'][I.o] = (a[1], (K - a[2]) & M32)
+            if a[0] == 'o': self.rec['cv'][I.o] = (a[1], (K - a[2]) & M32 if isinstance(K, int) else (addc1(K, -a[2]) or K))
 
     def _alurec(self, I, st):
         """A logical operation, shift or reverse subtraction of one register and a constant whose result the emulation does not know:
@@ -966,6 +1092,30 @@ class Fn:
             else: out.add(('ld', ('?',)))
         return out
 
+    def _argcap(self, name):
+        """How many argument words of a call are looked at for its constant arguments (F.arg, the key of the call site): the number the
+        target takes where that is known without the site - the tables of fixed prototypes, the code of the function in the linked
+        original (below four words and no variable argument list: what such a function gets on the stack is seen at the site), a
+        mangled C++ name - else all (12: r0-r3 and the stack words written for the call; a function with a format string too).
+        A register beyond that number which holds a constant at the call (set early for a later use) is no argument."""
+        c = self.__dict__.setdefault('_capc', {}); n = c.get(name)
+        if n is None:
+            cb = cbase(name); n = ARGWORDS.get(cb, ARGWORDS2.get(cb))
+            if n is None and cb not in VARFMT:
+                w = _argwords(self.L, name) if self.L is not None else None
+                if w is None: n = _mangled_words(name, bool(self.hard))
+                elif not w[1]: n = self._fixwords(name, w)
+                if w is not None and w[0] >= 4: n = None             # (four words or more: what goes on the stack is seen at the site)
+            c[name] = n = 12 if n is None else n
+        return n
+    def _fixwords(self, name, w):
+        """Argument words of a function whose code in the linked original is w (_argwords; no variable argument list): what the code
+        reads where that is conclusive; where an argument register may only be handed on to a call whose arguments are not known,
+        the parameter list of a mangled C++ name when that is longer (the code never reads too many, a name may be one short - a
+        class result - or one long - a static member - so it only decides what the code leaves open); None when neither tells."""
+        if w[3] == w[0]: return w[0]
+        m = _mangled_words(name, bool(self.hard))
+        return None if m is None else max(w[0], m)
     def _callwords(self, name):
         """Argument registers of a call target, as far as they are known -> (core words | None, mask of d0-d7 | None)."""
         if name is None: return None, None
@@ -1003,7 +1153,9 @@ class Fn:
                     v = regs[i]
                     if len(v) == 1 and next(iter(v))[0] in ('c', 'a', 'A', 'X') and fmt(i) > i + 1: return fmt(i), False
             return m, False
-        if not w[1]: return w[0], w[0] >= 4
+        if not w[1]:
+            n = self._fixwords(name, w)
+            return (w[0] if n is None else n), w[0] >= 4
         return fmt(4 - w[1]), False                     # variable argument list: the compiler saves the last named argument with the unnamed ones - that one (word 4 - pushed) is the format
 
     def _sources(self, F, L, ends, succ, pred, at, OUT, TK, edge):
@@ -1015,7 +1167,9 @@ class Fn:
           ('op',)        computed                                                                   global, ('+', offset) a member, ('stk',) the stack
           ('junk',)      nothing set (clobbered by a call, a callee-saved register at entry)        ('&',)  address of a local
           ('off', source, n)  source + n          ('flt', ('d'|'f', bytes))  a floating-point constant     ('unk',) ('lbl',)  not known
-        Where a branch has compared the value with a constant (`cmp x, #K ; beq`), it is that constant on the equal side."""
+        Where a branch has compared the value with a constant (`cmp x, #K ; beq`), it is that constant on the equal side (EQ) and not
+        that constant on the other (NQ: a way on which the value would be K is not followed from there). A conditional run is one
+        arm, not the join of both, where the condition of its flags is known (ctx_at)."""
         rec = self.rec; ins = self.ins; nb = len(L); N = len(ins)
         if not rec['call'] and not rec['ret']: return set()
         import bisect
@@ -1046,18 +1200,50 @@ class Fn:
                 i = pred[i][0]; n = ends[i]
             return None
         gen = {}                                            # (block, successor) -> (value name, K): equal on that edge
+        gne = {}                                            # (block, successor) -> (value name, K): not equal on that edge (the other side of the same branch)
+        bcond = {}                                          # (block, successor) -> (offset of the flag-setting instruction, condition that holds on that edge)
         for i in range(nb):
             X = ins[ends[i] - 1]; f = X.flow
             if f is None or f[0] != 'br' or f[1] is None or not (X.cc or X.k == 'cb'): continue
+            tb = bof(at[f[1]]); e = ends[i]; ftb = bof(e) if (e < N and ins[e].o == X.o + X.n) else None
+            if tb == ftb: continue
             if X.k == 'cb': cv = rec['cv'].get(X.o); eqt = X.id == _ID['CBZ']
             else:
-                c = _CCN.get(X.ccv)
+                c = _CCN.get(X.ccv); o = flagdef(i, ends[i] - 1)
+                if o is not None and c in _CCINV:
+                    bcond[(i, tb)] = (o, c)
+                    if ftb is not None: bcond[(i, ftb)] = (o, _CCINV[c])
                 if c not in ('EQ', 'NE'): continue
-                o = flagdef(i, ends[i] - 1); cv = rec['cv'].get(o) if o is not None else None; eqt = c == 'EQ'
+                cv = rec['cv'].get(o) if o is not None else None; eqt = c == 'EQ'
             if cv is None: continue
-            tb = bof(at[f[1]]); e = ends[i]; ftb = bof(e) if (e < N and ins[e].o == X.o + X.n) else None
             j = tb if eqt else ftb
-            if j is not None and tb != ftb: gen[(i, j)] = cv
+            if j is not None: gen[(i, j)] = cv
+            j = ftb if eqt else tb
+            if j is not None: gne[(i, j)] = cv
+        _ctx = {}
+        def ctx_at(i):
+            """Conditions of the flags that hold wherever block i runs: those of the branches on the one way into it (back through single
+            predecessors) -> ((offset of the flag-setting instruction, condition), ...). A conditional run on the same flags that lies
+            on that way ran, or did not, as the branch went: its join is the value of one arm there."""
+            r = _ctx.get(i)
+            if r is None:
+                out = []; seen = set(); j = i
+                while len(pred[j]) == 1 and pred[j][0] != j and j not in seen and len(seen) < 8:
+                    seen.add(j); p = pred[j][0]; c = bcond.get((p, j)); j = p
+                    if c is not None and not any(o == c[0] for o, _ in out): out.append(c)
+                r = _ctx[i] = tuple(out)
+            return r
+        def ctx_ins(i, n):
+            """ctx_at for the instruction at index n of block i: with the condition it is executed under."""
+            r = ctx_at(i); X = ins[n]; c = _CCN.get(X.ccv) if X.cc else None
+            if c in _CCINV:
+                o = flagdef(i, n)
+                if o is not None and not any(x[0] == o for x in r): r = ((o, c),) + r
+            return r
+        def ectx(p, i):
+            """The same on the edge from block p to block i: the condition of the branch that ends p, and what holds in p."""
+            c = bcond.get((p, i)); r = ctx_at(p)
+            return r if c is None else (c,) + tuple(x for x in r if x[0] != c[0])
         EQ = [None] * nb; EQ[0] = {}                        # equalities that hold at the entry of a block on every way into it (None: not reached yet)
         for i in range(1, nb):
             if not pred[i]: EQ[i] = {}                      # (a block whose predecessors are not known - a landing pad: nothing is known there)
@@ -1094,9 +1280,46 @@ class Fn:
                 o = flagdef(i, n); cv = rec['cv'].get(o) if o is not None else None
                 if cv is not None: out[cv[0]] = cv[1]
             return out
+        # The unequal side of the same branches: {value name: constants the value is not}, on every way into a block. A value that was a
+        # constant on one way into a join and has since been tested against that constant is not that constant behind the test
+        # (`x = p ? f() : 0 ; ... ; if (x) use(x)`: 0 is no source of the argument of use).
+        NQ = [None] * nb; NQ[0] = {}
+        for i in range(1, nb):
+            if not pred[i]: NQ[i] = {}
+        def out_ne(i):
+            d = NQ[i]
+            return {k: v for k, v in d.items() if (pos(k) or (None,))[0] != i} if d else {}
+        def edge_ne(p, i):
+            d = out_ne(p); g = gne.get((p, i))
+            if g is not None: d[g[0]] = d.get(g[0], frozenset()) | {g[1]}
+            return d
+        if gne:
+            work = collections.deque(range(1, nb)); inw = set(work)
+            while work:
+                i = work.popleft(); inw.discard(i); new = None
+                for p in pred[i]:
+                    if NQ[p] is None: continue
+                    d = edge_ne(p, i); new = d if new is None else {k: v & d[k] for k, v in new.items() if k in d and v & d[k]}
+                if new is None or (NQ[i] is not None and NQ[i] == new): continue
+                NQ[i] = new
+                for j in succ[i]:
+                    if j and j not in inw: work.append(j); inw.add(j)
+        def ne_at(i, n, cond=False):
+            """Like eq_at: the constants a value is known not to be in front of the instruction at index n of block i."""
+            d = NQ[i]; out = {}
+            for k, v in (d or {}).items():
+                p = pos(k)
+                if p is None or p[0] != i or p[1] >= n: out[k] = v
+            if cond and ins[n].cc and _CCN.get(ins[n].ccv) == 'NE':
+                o = flagdef(i, n); cv = rec['cv'].get(o) if o is not None else None
+                if cv is not None: out[cv[0]] = out.get(cv[0], frozenset()) | {cv[1]}
+            return out
         memo = {}; dead = set()
         def expand(id):
-            """One step back from a value name -> (sources that end here, [(value set | None, equalities there)] to follow)."""
+            """One step back from a value name -> (sources that end here, [(value set | None, equalities there, inequalities there,
+            condition of the flags on this way, kind)] to follow). Kinds: 'cc' one arm of a conditional run (condition: (flag-setting
+            instruction, condition of the arm) | None), 'edge' the state a predecessor passes on and 'tr' a narrowed copy (condition: what
+            holds there, see ctx_at), '' other."""
             r = memo.get(id)
             if r is not None: return r
             lv = set(); kids = []; t = id[0]; slot = t == 'stk' and isinstance(id[1], tuple)
@@ -1105,66 +1328,193 @@ class Fn:
                 pick = (lambda r_, s_: s_.get(key)) if slot else (lambda r_, s_: r_[key])
                 if tag[0] == 'm':
                     b = tag[1]
-                    if b == 0 and not slot: kids.append((opq(('in', key)), {}, None))
+                    if b == 0 and not slot: kids.append((opq(('in', key)), {}, {}, (), ''))
                     for p in pred[b]:
-                        if OUT[p] is not None and (p, b) not in dead: e = edge(p, b); kids.append((pick(e.r, e.s), edge_eq(p, b), None))
+                        if OUT[p] is not None and (p, b) not in dead: e = edge(p, b); kids.append((pick(e.r, e.s), edge_eq(p, b), edge_ne(p, b), ectx(p, b), 'edge'))
                 elif tag[0] == 'cc' and tag[1] in rec['cc'] and tag[1] in at:
-                    c = rec['cc'][tag[1]]; n = at[tag[1]]; i = bof(n); d0 = eq_at(i, n); de = d0; cn = _CCN.get(c[4]); o = flagdef(i, n)
+                    c = rec['cc'][tag[1]]; n = at[tag[1]]; i = bof(n); d0 = eq_at(i, n); de = d0; n0 = ne_at(i, n); nd = n0; cn = _CCN.get(c[4]); o = flagdef(i, n)
                     if cn in ('EQ', 'NE'):
                         cv = rec['cv'].get(o) if o is not None else None
-                        if cv is not None: de = dict(d0); de[cv[0]] = cv[1]
+                        if cv is not None: de = dict(d0); de[cv[0]] = cv[1]; nd = dict(n0); nd[cv[0]] = nd.get(cv[0], frozenset()) | {cv[1]}
                     ok = o is not None and cn in _CCINV          # the two ways of a conditional run: each holds under its condition of the flags set at o
-                    kids.append((pick(c[0], c[1]), de if cn == 'EQ' else d0, (o, cn) if ok else None))
-                    kids.append((pick(c[2], c[3]), de if cn == 'NE' else d0, (o, _CCINV[cn]) if ok else None))
+                    kids.append((pick(c[0], c[1]), de if cn == 'EQ' else d0, nd if cn == 'NE' else n0, (o, cn) if ok else None, 'cc'))
+                    kids.append((pick(c[2], c[3]), de if cn == 'NE' else d0, nd if cn == 'EQ' else n0, (o, _CCINV[cn]) if ok else None, 'cc'))
                 elif tag[0] == 'e' and OUT[tag[1]] is not None:
-                    p = tag[1]; d = out_eq(p); kids.append((pick(OUT[p].r, OUT[p].s), d, None))
-                    if TK[p] is not None: kids.append((pick(TK[p].r, TK[p].s), d, None))
+                    p = tag[1]; d = out_eq(p); dn = out_ne(p); kids.append((pick(OUT[p].r, OUT[p].s), d, dn, (), ''))
+                    if TK[p] is not None: kids.append((pick(TK[p].r, TK[p].s), d, dn, (), ''))
                 else: lv.add(('unk',))
             elif t == 'in': lv.add(('in', id[1]) if id[1] < 4 else ('junk',))
             elif t == 'pop': lv.add(('junk',))
             elif t in ('ld', 'stk'):
                 memo[id] = ({('ld', ('?',))}, [])               # (while the pointer is looked at: a chain of pointers leads back here)
-                lv |= self._ldsrc(rec['ld'].get((id[1], id[2])), t == 'stk', basek)
+                ds = slotdefs(id) if t == 'stk' else None
+                if ds is None: lv |= self._ldsrc(rec['ld'].get((id[1], id[2])), t == 'stk', basek)
+                else:                                           # what a later branch told of the value stored holds at the load too, as far as the value is set in the block
+                    nl = at[id[1]]; el = eq_at(bof(nl), nl); ql = ne_at(bof(nl), nl)       # of the store ahead of it (whenever it is set anew, it is stored anew)
+                    if not ds: lv.add(('ld', ('stk',)))
+                    for m, v in ds:
+                        if m is None or v is None: lv.add(('ld', ('stk',))); continue        # a way on which nothing followed is stored: content of the stack
+                        j = bof(m); keq = eq_at(j, m, True); kne = ne_at(j, m, True)
+                        if not ins[m].cc:
+                            near = lambda k: pos(k) is not None and pos(k)[0] == j and pos(k)[1] < m
+                            for k, K in el.items():
+                                if near(k): keq[k] = K
+                            for k, K in ql.items():
+                                if near(k): kne[k] = kne.get(k, frozenset()) | K
+                        kids.append((v, keq, kne, ctx_ins(j, m), 'slot'))
             elif isinstance(t, int):
                 n = at.get(t)
-                if id in rec['spd']: lv.add(('&',))
+                if id in rec['spd']: lv.add(('&', None, self.si))
                 elif id[1] == 'ix' or n is None: lv.add(('op',))
                 elif t in rec['cn']: lv.add(('call', cbase(rec['cn'][t]), id[1]) if id[1] in (0, 1) else ('junk',))
-                elif (t, id[1]) in rec['tr']: kids.append((rec['tr'][(t, id[1])], eq_at(bof(n), n), None))
+                elif (t, id[1]) in rec['tr']: kids.append((rec['tr'][(t, id[1])], eq_at(bof(n), n), ne_at(bof(n), n), ctx_at(bof(n)), 'tr'))
                 elif (t, id[1]) in rec['alu']:                  # one register and a constant: a constant where the register is known to be one here
-                    memo[id] = ({('op',)}, []); op, v, c = rec['alu'][(t, id[1])]; S = srcs(v, eq_at(bof(n), n)); K = next(iter(S)) if len(S) == 1 else None
-                    lv.add(self._cdesc(_alufold(op, K[1] & M32, c)) if (K is not None and K[0] == 'c') else ('op',))
-                else: lv.add(('ld', ('?',)) if ins[n].k in ('ld', 'ldm') else ('op',))
+                    memo[id] = ({('op',)}, []); op, v, c = rec['alu'][(t, id[1])]; S = srcs(v, eq_at(bof(n), n), ne_at(bof(n), n), ctx_at(bof(n))); K = next(iter(S)) if len(S) == 1 else None
+                    lv.add(self._cdesc(_alufold(op, K[1] & M32, c)) if (K is not None and K[0] == 'c') else opsrc(id, n, (S,)))
+                else: lv.add(('ld', ('?',)) if ins[n].k in ('ld', 'ldm') else opsrc(id, n))
             else: lv.add(('unk',))
             memo[id] = (lv, kids); return memo[id]
+        opdepth = [0]
+        def opsrc(id, n, known=None):
+            """The source 'computed' of the value named id, written by the instruction at index n: ('op', what it is computed from) -
+            the leaves (_leaves) of the sources of its register operands - or ('op',) where that is not known (an operand whose
+            source is not known, a value carried round a loop, a chain longer than OPDEPTH)."""
+            vals = rec['opr'].get((id[0], id[1]))
+            if (vals is None and known is None) or opdepth[0] >= OPDEPTH: return ('op',)
+            memo[id] = ({('op',)}, []); opdepth[0] += 1; out = set()
+            try:
+                if known is None: i = bof(n); eq = eq_at(i, n); ne = ne_at(i, n); cx = ctx_at(i)
+                for S in (known if known is not None else [srcs(v, eq, ne, cx) for v in vals]):
+                    for l in S:
+                        b = _leaves(l)
+                        if b is None: return ('op',)
+                        out |= b
+            finally: opdepth[0] -= 1
+            return ('op', frozenset(out))
+        _sst = {}
+        def slotdefs(id):
+            """The stores that reach a load from a stack slot of the function's own -> [(index of the store, value stored | None: not
+            followed)] with (None, None) for a way from the entry (or from a block whose predecessors are not known) on which nothing is
+            stored; None when the load is not such a one (a slot at or above the lowest local whose address is taken - a callee may write
+            there -, a position that is not known, a part of a word). The slot is looked at per path: a slot that holds one value in
+            most of the function and is written again on one way (a spill slot the compiler uses twice) gives each load what was
+            stored on the ways to it."""
+            x = rec['ld'].get((id[1], id[2])); n = at.get(id[1])
+            if x is None or x[0] is None or len(x[0]) != 1 or n is None or ins[n].w not in (4, 8): return None
+            a = next(iter(x[0]))
+            if a[0] != 'sp' or a[1] is None or a[1] & 3: return None
+            slot = a[1] + 4 * x[1]
+            if self.escaped and not (self.slowk is not None and slot < self.slowk): return None
+            if not _sst:                                        # block -> its stores to the stack in order: (index, slot | None: any, value)
+                _sst[-1] = None
+                for o, ws in rec['sst'].items():
+                    m = at.get(o)
+                    if m is not None: _sst.setdefault(bof(m), []).extend((m, q, v) for q, v in ws)
+                for b in _sst.values():
+                    if b: b.sort(key=lambda e: e[0])
+            out = []; seen = set(); work = [(bof(n), n)]
+            while work:
+                i, upto = work.pop(); hit = False
+                for m, q, v in reversed(_sst.get(i) or ()):
+                    if m >= upto or (q is not None and q != slot): continue
+                    out.append((m, v if q is not None else None))
+                    if q is None or not ins[m].cc: hit = True; break
+                if hit: continue
+                ps = [p_ for p_ in pred[i] if (p_, i) not in dead and OUT[p_] is not None]
+                if i == 0 or not ps: out.append((None, None))
+                for p_ in ps:
+                    if p_ not in seen: seen.add(p_); work.append((p_, ends[p_]))
+            return out
+        def width(v, depth=0):
+            """How wide the value named by the set v is where it is made -> a set of 'ub' / 'sb' / 'uh' / 'sh' (narrowed to 8 / 16 bits,
+            zero- or sign-extended: uxtb & co, a byte / halfword load, `and` with 0xff / 0xffff, a shift left and back by 24 / 16) and
+            'w' (a whole word: a word load from memory, a result of a call, an argument, something computed, a floating-point value
+            moved over), or None when that is not known of one of its values. A constant has no width of its own; a word read back
+            from a slot of the function's own is as wide as what was stored there (a spill), read back as a byte it is a byte."""
+            if v is None or depth > 6: return None
+            ws = set()
+            for a in v:
+                if a[0] == 'c': continue
+                if a[0] != 'o' or a[2]: ws.add('w'); continue
+                id = a[1]; t = id[0]
+                if t in ('ld', 'stk'):
+                    n = at.get(id[1]); I = ins[n] if n is not None else None
+                    if I is None or I.k != 'ld': return None
+                    if I.w in (1, 2): ws.add(('s' if I.mn.startswith('ldrs') else 'u') + ('b' if I.w == 1 else 'h')); continue
+                    if t == 'stk':
+                        ds = slotdefs(id)
+                        if not ds: return None
+                        for m, sv in ds:
+                            w_ = width(sv, depth + 1) if (m is not None and sv is not None) else None
+                            if w_ is None: return None
+                            ws |= w_
+                        continue
+                    ws.add('w'); continue
+                if t == 'in': ws.add('w'); continue
+                if not isinstance(t, int) or len(id) != 2 or id[1] == 'ix': return None
+                n = at.get(t)
+                if n is None: return None
+                I = ins[n]
+                if I.id in _EXTW: ws.add(_EXTW[I.id]); continue
+                x = rec['alu'].get((t, id[1]))
+                if x is not None and x[0] == _ID['AND'] and x[2] in (0xff, 0xffff): ws.add('ub' if x[2] == 0xff else 'uh'); continue
+                if x is not None and x[0] in (_ID['LSR'], _ID['ASR']) and x[2] in (24, 16) and x[1] is not None and len(x[1]) == 1:       # `lsl #24 ; lsr #24`: the narrowing of a core without uxtb
+                    b = next(iter(x[1])); y = rec['alu'].get((b[1][0], b[1][1])) if (b[0] == 'o' and not b[2] and len(b[1]) == 2 and isinstance(b[1][0], int)) else None
+                    if y is not None and y[0] == _ID['LSL'] and y[2] == x[2]: ws.add(('u' if x[0] == _ID['LSR'] else 's') + ('b' if x[2] == 24 else 'h')); continue
+                if I.k in ('ld', 'ldm', 'pop'): return None
+                ws.add('w')
+            return ws or None
         def shift(l, off):
             """A source with a constant added: an argument + n stays (a pointer and a member offset), a loaded value or a result + n is computed."""
             if not off: return l
-            return ('off', l, sx(off & M32, 32)) if l[0] == 'in' else (('op',) if l[0] in ('ld', 'call') else l)
+            if l[0] == 'in': return ('off', l, sx(off & M32, 32))
+            if l[0] not in ('ld', 'call'): return l
+            b = _leaves(l); return ('op',) if b is None else ('op', b)
         def basek(id): return {l[0] for l in srcs(V(('o', id, 0)), {})}
-        def srcs(v, eq):
-            out = set(); seen = {}; work = collections.deque(((v, eq, 0, ()),))     # (nearest first: a name is followed with the offset it is first met with)
-            while work:                                         # ctx: conditions of the flags assumed on this way (one conditional run after another on the same flags)
-                v, eq, add, ctx = work.popleft()
+        NOBAN = frozenset()
+        kadd = lambda K, off: (K + off) & M32 if isinstance(K, int) else (addc1(K, off) or K)       # what a compare told (a number, or an address atom) + an offset
+        kdesc = lambda K: self._cdesc(K) if isinstance(K, int) else (self.desc(K) or ('lbl',))
+        def cckey(id):
+            """Is the name that of a join of a conditional run (the conditions assumed on the way matter for such a name only)."""
+            t = id[1] if (id[0] == 'stk' and isinstance(id[1], tuple)) else id[0]
+            return isinstance(t, tuple) and t[0] == 'cc'
+        def srcs(v, eq, ne=None, ctx=()):
+            """Sources of the value set v, seen where the equalities eq, the inequalities ne (value name -> constants it is not) and the
+            conditions ctx of the flags (ctx_at) hold."""
+            out = set(); seen = {}; work = collections.deque(((v, eq, ne or {}, 0, ctx, NOBAN),))     # (nearest first: a name is followed with the offset it is first met with)
+            while work:                                         # ctx: conditions of the flags assumed on this way (one conditional run after another on the same flags, and
+                v, eq, ne, add, ctx, ban = work.popleft()       #      the branch that led out of the block of such a run); ban: what the value followed (+ add) is known not to be
                 if v is None: out.add(('ld', ('stk',))); continue
                 for a in v:
                     k = a[0]
                     if k == 'o':
-                        id = a[1]; off = a[2] + add; K = eq.get(id)
-                        if K is not None: out.add(self._cdesc(K + off)); continue
-                        if (id, ctx) in seen:
-                            if seen[(id, ctx)] != off: out.add(('op',))     # met again with something added (carried round a loop: a counter, a moving pointer): computed
+                        id = a[1]; off = a[2] + add; K = eq.get(id); nk = ne.get(id)
+                        bn = (ban | {kadd(q, off) for q in nk}) if nk else ban
+                        if K is not None:
+                            if kadd(K, off) not in bn: out.add(kdesc(kadd(K, off)))
                             continue
-                        seen[(id, ctx)] = off; lv, kids = expand(id)
-                        for l in lv: out.add(shift(l, off))
-                        for kv, keq, cond in kids:
-                            if cond is None: work.append((kv, keq, off, ())); continue
+                        if ctx and not cckey(id): ctx = ()
+                        sn = seen.get((id, ctx))
+                        if sn is not None:
+                            if sn[0] != off: out.add(('op',)); continue         # met again with something added (carried round a loop: a counter, a moving pointer): computed
+                            if bn >= sn[1]: continue
+                            bn = bn & sn[1]                                     # met again on a way that excludes less: followed once more with what both ways exclude
+                        seen[(id, ctx)] = (off, bn); lv, kids = expand(id)
+                        for l in lv:
+                            if not (bn and l[0] in ('c', 'amb') and (l[1] + off) & M32 in bn): out.add(shift(l, off))
+                        for kv, keq, kne, cond, kind in kids:
+                            kb = NOBAN if kind == 'tr' else bn                  # (a narrowed copy is another number than its source)
+                            if kind != 'cc': work.append((kv, keq, kne, off, cond, kb)); continue
+                            if cond is None: work.append((kv, keq, kne, off, (), kb)); continue
                             have = next((nm for fo, nm in ctx if fo == cond[0]), None)
-                            if have is None: work.append((kv, keq, off, ctx + (cond,)))
-                            elif have != _CCINV[cond[1]]: work.append((kv, keq, off, ctx))      # (the opposite condition holds on this way: that arm did not run)
-                    elif k == 'c': out.add(self._cdesc(a[1] + add))
-                    elif k in ('a', 'A', 'X'): out.add(self.desc((addc1(a, add) or a) if add else a) or ('lbl',))
-                    elif k == 'sp': out.add(('&',))
+                            if have is None: work.append((kv, keq, kne, off, ctx + (cond,), kb))
+                            elif have != _CCINV[cond[1]]: work.append((kv, keq, kne, off, ctx, kb))     # (the opposite condition holds on this way: that arm did not run)
+                    elif k == 'c':
+                        if (a[1] + add) & M32 not in ban: out.add(self._cdesc(a[1] + add))
+                    elif k in ('a', 'A', 'X'):
+                        q = (addc1(a, add) or a) if add else a
+                        if not (ban and (q in ban or (k == 'A' and q[1] & M32 in ban))): out.add(self.desc(q) or ('lbl',))
+                    elif k == 'sp': out.add(('&', None if a[1] is None else a[1] + add, self.si))       # which local: its position in this frame
                     else: out.add(('unk',))
             return out
         # ---- branches that are decided: the value compared is a constant on every way to the branch (an earlier branch has tested it), or
@@ -1175,7 +1525,8 @@ class Fn:
             c = _CCN.get(X.ccv) if X.k != 'cb' else ('EQ' if X.id == _ID['CBZ'] else 'NE'); o = X.o if X.k == 'cb' else flagdef(i, ends[i] - 1)
             if c not in ('EQ', 'NE') or o is None or o not in at: continue
             m = at[o]; e_ = eq_at(bof(m), m); cv = rec['cv'].get(o); Z = None
-            if cv is not None: Z = (e_[cv[0]] == cv[1]) if cv[0] in e_ else None
+            if cv is not None and cv[0] in e_:                  # (two different numbers are not equal; of two addresses, or an address and a number, that is not known)
+                Z = True if e_[cv[0]] == cv[1] else (False if (isinstance(cv[1], int) and isinstance(e_[cv[0]], int)) else None)
             elif any(v == 0 if isinstance(v, int) else (v is not None and srcs(v, e_) == {('c', 0)}) for v in rec['tst'].get(o, ())): Z = True
             tb = bof(at[f[1]]); e = ends[i]; ftb = bof(e) if (e < N and ins[e].o == X.o + X.n) else None
             if Z is not None and ftb is not None and tb != ftb: dead.add((i, ftb) if Z == (c == 'EQ') else (i, tb))
@@ -1190,7 +1541,7 @@ class Fn:
         for o, name, si, regs, stk, sp in rec['call']:
             n = at.get(o)
             if n is None or (alive is not None and bof(n) not in alive): continue
-            eq = eq_at(bof(n), n, True); sg = self.sites[si][2]; words, opn = self._nwords(name, regs, stk)
+            eq = eq_at(bof(n), n, True); ne = ne_at(bof(n), n, True); cx = ctx_ins(bof(n), n); sg = self.sites[si][2]; words, opn = self._nwords(name, regs, stk)
             if words is None: continue                          # argument count not known: not looked at
             if opn:                                             # the stack words written for this call (not the slots the function reads back: locals and spills next to them);
                 k = 0                                           # when one of them is a format string, no more than its conversions take
@@ -1201,9 +1552,15 @@ class Fn:
                     if d is not None and d[0] in ('s', 'ps') and b'%' in bytes(d[1]): k = min(k, _fmtwords(bytes(d[1]), 4 + q + 1) - 4); break
                 words = max(words, 4 + k)
             for p in range(min(words, 4 + STKARGS)):
-                S = srcs(regs[p], eq) if p < 4 else (srcs(stk[p - 4], eq) if (p - 4) in stk else {('unk',)})
+                v = regs[p] if p < 4 else stk.get(p - 4, 0)
+                S = {('unk',)} if v == 0 else (srcs(v, eq, ne, cx) or srcs(v, eq, None, cx))
                 S = {('junk',) if (d[0] == 'call' and d[2] == 1) else d for d in S}     # (r1 as a call left it: the high word of a double-word result at best)
-                for d in S: F.asrc.add((name, sg, p, d))
+                for d in S:
+                    if d[0] == '&': F.aloc.add((name, sg, p, d[1:] if d[1] is not None else None)); d = ('&',)      # the source is 'address of a local'; which one is a fact of its own
+                    F.asrc.add((name, sg, p, d))
+                if p < 4 and v != 0:                            # how wide the value in the register is (v11)
+                    wd = width(v)
+                    if wd is not None and len(wd) == 1: F.awid.add((name, sg, p, next(iter(wd))))
         # ---- returned value
         def back(n):
             """Indexes of the instructions that may run right before the one at index n (-1: the entry of the function)."""
@@ -1313,17 +1670,19 @@ class Fn:
                 F.rk.setdefault('r0', set()).add(('call', cb)); F.rk.setdefault('r1', set()).add(('call', cb))
                 if hard: F.rsrc.add(('d0', ('call', cb, 'd'))); F.rk.setdefault('d0', set()).add(('call', cb))
                 continue
-            eq = eq_at(bof(n), n, True); k0 = rdefs(n, 0); k1 = rdefs(n, 1)
+            eq = eq_at(bof(n), n, True); ne = ne_at(bof(n), n, True); cx = ctx_ins(bof(n), n); k0 = rdefs(n, 0); k1 = rdefs(n, 1)
             for reg, v, ks in (('r0', r0, k0), ('r1', r1, k1)):
-                for d in srcs(v, eq):
+                for d in (srcs(v, eq, ne, cx) or srcs(v, eq, None, cx)):
+                    if d[0] == '&': d = ('&',)
                     F.rsrc.add((reg, d))
-                    if 'temp' in ks and 'set' not in ks and d[0] not in ('call', 'in', 'junk'): F.rleft.add((reg, d))       # a temporary reaches this return, nothing written for the caller does
+                    if 'temp' in ks and 'set' not in ks and d[0] not in ('call', 'in', 'junk'): F.rleft.add((reg, _plain(d)))       # a temporary reaches this return, nothing written for the caller does
                 F.rk.setdefault(reg, set()).update(ks)
             if hard:
                 ds, kd = fdefs(n)
                 for d in ds:
+                    if d[0] == '&': d = ('&',)
                     F.rsrc.add(('d0', d))
-                    if 'temp' in kd and 'set' not in kd and d[0] not in ('call', 'in', 'junk'): F.rleft.add(('d0', d))
+                    if 'temp' in kd and 'set' not in kd and d[0] not in ('call', 'in', 'junk'): F.rleft.add(('d0', _plain(d)))
                 F.rk.setdefault('d0', set()).update(kd)
         return dead
 
@@ -1369,12 +1728,25 @@ class Fn:
         if F is not None and self.rec is not None and I.id in _EXT and len(I.ops) == 2 and I.ops[1][0] == 'r' and 0 <= I.ops[1][1] < 15 and I.ops[0][1] >= 0:
             self.rec['tr'][(I.o, I.ops[0][1])] = st.r[I.ops[1][1]]
         if F is not None and self.rec is not None and I.k in ('log', 'rsb', 'sh', 'mvn'): self._alurec(I, st)
+        if F is not None and self.rec is not None and I.rw and I.k in ('add', 'sub', 'rsb', 'log', 'sh', 'mov', 'mvn', 'gen'):      # what a computed value is computed from
+            vals = tuple(st.r[n] for n in I.rr if 0 <= n < 15)
+            for n in I.rw: self.rec['opr'][(I.o, n)] = vals
         if F is not None and self.rec is not None and I.rw and I.k in ('add', 'sub', 'rsb', 'log', 'sh', 'mov', 'gen'):       # computed from an address of the stack: an address of the stack
             spd = self.rec['spd']
             if any(a[0] == 'sp' or (a[0] == 'o' and a[1] in spd) for n in I.rr if 0 <= n < 15 for a in st.r[n]): spd.update((I.o, n) for n in I.rw)
         mem = set()                                         # the base of a memory operand is an address: maddr names what is accessed (base + displacement) - the
         for op in I.ops:                                    # base alone is no value of its own (an anchor is not the object in front of it, a pointer + offset no integer)
-            if op[0] == 'm': self.maddr(I, st, op, F, store=I.k in ('st', 'vst', 'stm')); mem.add(op[1])
+            if op[0] == 'm':
+                av = self.maddr(I, st, op, F, store=I.k in ('st', 'vst', 'stm')); mem.add(op[1])
+                if I.k == 'vst' or I.mn.startswith(('vst', 'strex')):       # a store the emulation does not follow (a floating-point register): the slots it writes hold no known value
+                    a = next(iter(av)) if (av is not None and len(av) == 1) else None; rec = self.rec if F is not None else None
+                    if a is not None and a[0] == 'sp' and a[1] is not None:
+                        if I.k == 'vst':
+                            for q in ((a[1] & ~3, (a[1] & ~3) + 4) if self.dreg(I) else (a[1] & ~3,)):
+                                st.s.pop(q, None)
+                                if rec is not None: rec['sst'].setdefault(I.o, []).append((q, None))
+                        elif rec is not None and not (self.slowk is not None and a[1] >= self.slowk): rec['sst'].setdefault(I.o, []).append((None, None))     # (several words, below every local)
+                    elif rec is not None and op[1] in (13, 7, 11) and (av is None or any(x[0] == 'sp' for x in av)): rec['sst'].setdefault(I.o, []).append((None, None))
         for n in I.rr:
             if n not in mem: self.use(st, n, F)
         for n in I.rw: self.wr(st, I, n, None)
@@ -1383,8 +1755,13 @@ class Fn:
             w = self.wide.get(I.o)
             if w is not None: self.fk[I.o] = self._widekey(I, st, w)
             else:
-                self.fk[I.o] = self._flagkey(I, st)
+                self.fk[I.o] = fk = self._flagkey(I, st)
                 if I.id == _ID['CMP'] and not I.cc: self._wv[I.o] = [self._word(op, st) for op in I.ops[:2]]
+                if fk is not None and fk[0] in ('lsl', 'lsr', 'asr'): self._shiftmask(I, fk, F)
+                elif fk is not None and fk[0] == 'tst0': self._maskfact(fk[1], F)
+        elif F is not None and I.k == 'cb' and I.ops and I.ops[0][0] == 'r':
+            fk = self._defkey(I.ops[0][1], st)
+            if fk is not None: self.fk[I.o] = fk; self._maskfact(fk[1], F)
         if F is not None and self.rec is not None and (I.sf or I.k == 'cb'): self._cmprec(I, st)
         self._step(I, st, F)
     def block(self, lo, hi, st, F):
@@ -1421,6 +1798,10 @@ class Fn:
             a = next(iter(v))
             if a[0] == 'sp': return a[1]
         return None
+    def _stkpos(self, v):
+        """The stack position a value is the address of (a word boundary), when it is one that is known."""
+        a = next(iter(v)) if len(v) == 1 else None
+        return a[1] if (a is not None and a[0] == 'sp' and a[1] is not None and not a[1] & 3) else None
     def num(self, F, v):
         if F is not None: F.val.add(self.desc(('c', v & M32)))
 
@@ -1476,7 +1857,7 @@ class Fn:
         if F is not None:
             F.call[name] += 1
             if handle is not None: F.cref[name] = handle
-            cb = cbase(name); sg = []; nw = ARGWORDS.get(cb, 12)
+            cb = cbase(name); sg = []; nw = self._argcap(name)
             for i in range(min(4, nw)):
                 if st.f >> i & 1:
                     for d in self.kdescs(st.r[i], True):
@@ -1666,6 +2047,11 @@ class Fn:
                         st.s[spo + 4 * i] = v; st.sf.add(spo + 4 * i)       # sf: slots written since the previous call (whether the value is known is asked at the call)
                     elif spo is not None:
                         st.s.pop(spo & ~3, None); st.sf.add(spo & ~3)
+                    if F is not None and self.rec is not None:              # for the value sources: which slot is written here, and with what
+                        if spo is None:                                     # (the stack pointer itself is not known here: any slot)
+                            if m[1] in (13, 7, 11): self.rec['sst'].setdefault(I.o, []).append((None, None))
+                        elif I.w in (4, 8) and not spo & 3: self.rec['sst'].setdefault(I.o, []).append((spo + 4 * i, v))
+                        else: self.rec['sst'].setdefault(I.o, []).extend(((spo & ~3, None),) + ((((spo & ~3) + 4, None),) if (spo & 3) + I.w > 4 else ()))
                 elif F is not None and av is not None:
                     for a in av:
                         dd = ('+', a[2] + 4 * i) if a[0] == 'o' else self.desc(a if a[0] != 'c' or self.rel else ('A', a[1]))
@@ -1681,6 +2067,8 @@ class Fn:
             sp = self.spk(st); n = len(ops)
             for op in ops:
                 if op[0] == 'r' and 0 <= op[1] < 4: st.f &= ~(1 << op[1])
+            if F is not None and self.rec is not None and I.o:      # (not the prologue) words pushed in the body: the slots hold values that are not followed
+                self.rec['sst'].setdefault(I.o, []).extend([(None, None)] if sp is None else [(sp - 4 * q, None) for q in range(1, n + 1)])
             R[13] = V(('sp', None if sp is None else sp - 4 * n)); return
         if k == 'pop':
             sp = self.spk(st); n = len(ops)
@@ -1689,7 +2077,10 @@ class Fn:
                 elif op[0] == 'r' and op[1] == 14: R[14] = opq(('pop', I.o, 14))
             R[13] = V(('sp', None if sp is None else sp + 4 * n)); return
         if k in ('vpush', 'vpop'):
-            sp = self.spk(st); R[13] = V(('sp', None if sp is None else sp + (I.x if k == 'vpop' else -I.x))); return
+            sp = self.spk(st); R[13] = V(('sp', None if sp is None else sp + (I.x if k == 'vpop' else -I.x)))
+            if k == 'vpush' and F is not None and self.rec is not None:
+                self.rec['sst'].setdefault(I.o, []).extend([(None, None)] if sp is None else [(sp - 4 * q, None) for q in range(1, I.x // 4 + 1)])
+            return
         if k == 'ldm':
             base = ops[0][1]; rs = [op[1] for op in ops[1:] if op[0] == 'r']; bv = R[base] if 0 <= base < 15 else ()
             o = self.inself(next(iter(bv))) if len(bv) == 1 else None
@@ -1703,10 +2094,14 @@ class Fn:
                         for i in range(len(rs)):
                             if a[2] + dec + 4 * i: F.off.add(a[2] + dec + 4 * i)
                     else: self.baseref(addc1(a, dec) or a, F)
-            spb = self.spk(st) if base == 13 else None
+            spb = self.spk(st) if base == 13 else self._stkpos(bv)        # (`add r4, sp, #60 ; ldm r4, {r4, r5, sl}`: slots read back through another register)
             for i, r in enumerate(rs):
                 v = self.lit(o + 4 * i) if o is not None else None
-                if v is None and spb is not None: v = st.s.get(spb + dec + 4 * i) or opq(('stk', I.o, r)); self.spread.add(spb + dec + 4 * i)
+                if v is None and spb is not None:
+                    v = st.s.get(spb + dec + 4 * i); self.spread.add(spb + dec + 4 * i)
+                    if v is None:
+                        v = opq(('stk', I.o, r))
+                        if F is not None and self.rec is not None: self.rec['ld'][(I.o, r)] = (V(('sp', spb + dec + 4 * i)), 0)
                 self.wr(st, I, r, v)
             if I.wb and base not in rs:
                 self.wr(st, I, base, addc(bv, 4 * len(rs)) if (bv and I.id not in (_ID['LDMDB'], _ID['LDMDA'])) else None)
@@ -1722,6 +2117,12 @@ class Fn:
                             for i in range(len(rs)):
                                 if a[2] + dec + 4 * i: F.off.add(a[2] + dec + 4 * i)
                         else: self.baseref(addc1(a, dec) or a, F)
+                spb = self._stkpos(bv)                              # (`add r4, sp, #60 ; stm r4, {r1, r2, r3}`: slots written through another register)
+                for i, r in enumerate(rs):
+                    if spb is not None and 0 <= r < 15 and r != 13:
+                        st.s[spb + dec + 4 * i] = R[r]; st.sf.add(spb + dec + 4 * i)
+                        if F is not None and self.rec is not None: self.rec['sst'].setdefault(I.o, []).append((spb + dec + 4 * i, R[r]))
+                    elif spb is not None: st.s.pop(spb + dec + 4 * i, None)
                 for r in rs: self.use(st, r, F)
             else:                                                   # several stores to the stack (stmib sp, {...}): same as per-slot stores
                 dec = -4 * len(rs) if I.id == _ID['STMDB'] else (-4 * (len(rs) - 1) if I.id == _ID['STMDA'] else (4 if I.id == _ID['STMIB'] else 0))
@@ -1730,6 +2131,7 @@ class Fn:
                     if r < 0 or r == 13 or r > 14: continue             # lr (r14) is used as a value register as well (stm sp, {r8, lr} - stack arguments)
                     if sp is not None:
                         st.s[sp + dec + 4 * i] = R[r]; st.sf.add(sp + dec + 4 * i)
+                    if F is not None and self.rec is not None: self.rec['sst'].setdefault(I.o, []).append((None, None) if sp is None else (sp + dec + 4 * i, R[r]))
                     self.spill(st, r, F)
             if I.wb: self.wr(st, I, base, addc(bv, 4 * len(rs)) if (bv and I.id not in (_ID['STMDB'], _ID['STMDA'])) else (addc(bv, -4 * len(rs)) if bv else None))
             return
@@ -1899,10 +2301,37 @@ def _immediate(v):
 M64 = (1 << 64) - 1
 WIDE = '/64'                 # suffix of the relation of a double-word compare
 _WIDECC = dict(cmp64=('EQ', 'NE', 'HS', 'LO', 'HI', 'LS'), cmp64s=('GE', 'LT', 'HS', 'LO'))
+def _bits(mask, set_):
+    """The test `value & mask` (set_: is not 0 / is 0) as a relation. A mask of the top bits down to bit n is a comparison with 2^n
+    (`tst x, #0xff000000 ; bne` = `x u>= 0x1000000`), the sign bit alone one with 0 (`x < 0`)."""
+    mask &= M32
+    if mask == 0x80000000: return ('<' if set_ else '>=', 0)
+    n = (mask & -mask).bit_length() - 1 if mask else 0
+    if n and mask == (M32 << n) & M32: return ('u>=' if set_ else 'u<', 1 << n)
+    return ('&!=0' if set_ else '&==0', mask)
+
 def guard_rel(kind, K, rev, cc):
     """Flag source + condition -> normalised relation (relation, constant|None) or None. `> K` reads as `>= K+1`, unsigned `>= 1` as `!= 0`;
-    without a constant only the class of the relation stays (operand order unknown: `<` and `>` are one class, `>=` and `<=` another)."""
+    without a constant only the class of the relation stays (operand order unknown: `<` and `>` are one class, `>=` and `<=` another).
+    A flag-setting shift by a constant n is the test of the bits it moves into the flags (v10) - the same relation as the `tst` or
+    `cmp` that asks the same of the value:
+      lsls #n   mi / pl  bit 31-n (the bit moved into the sign)      eq / ne  the low 32-n bits      cs / cc  bit 32-n (the last bit moved out)
+      lsrs #n, asrs #n   eq / ne  `u< 2^n` / `u>= 2^n` (nothing above the bits moved out)          cs / cc  bit n-1      asrs  mi / pl  `< 0` / `>= 0`
+    Any other condition of a shift keeps the mnemonic and the condition (`lsls hi`)."""
     if kind == 'switch': return ('switch', None)
+    if kind == 'tst0':                                  # a value made by masking or shifting, compared with 0 (Fn._defkey): the bit test, or the compare it is
+        if cc in ('EQ', 'NE'): return _bits(K, cc == 'NE')
+        kind = 'cmp'; K = 0
+    if kind in ('lsl', 'lsr', 'asr'):
+        if cc is None or not isinstance(K, int) or not 0 < K < 32: return None
+        if cc in ('HS', 'LO'): return _bits(1 << (32 - K if kind == 'lsl' else K - 1), cc == 'HS')
+        if kind == 'lsl':
+            if cc in ('MI', 'PL'): return _bits(1 << (31 - K), cc == 'MI')
+            if cc in ('EQ', 'NE'): return _bits((1 << (32 - K)) - 1, cc == 'NE')
+        else:
+            if cc in ('EQ', 'NE'): return _bits((M32 << K) & M32, cc == 'NE')
+            if kind == 'asr' and cc in ('MI', 'PL'): return ('<' if cc == 'MI' else '>=', 0)
+        return (kind + 's ' + cc.lower(), None)
     if kind in _WIDECC:                                 # a double-word compare: the same relations over 64 bits, named apart ('u</64') - a compare of
         if cc not in _WIDECC[kind]: return None         # another width is another comparison; only the conditions whose flags the pair really sets
         cc = _CCSWAP.get(cc) if rev else cc
@@ -1938,6 +2367,7 @@ def guard_rel(kind, K, rev, cc):
                 u += 1
             r = 'u>=' if cc in ('HS', 'HI') else 'u<'
             if u == 1: return ('!=' if r == 'u>=' else '==', 0)
+            if u == 0x80000000: return ('<' if r == 'u>=' else '>=', 0)       # (the sign bit, asked the unsigned way)
             return (r, sx(u, 32))
         if cc in ('GE', 'LT', 'GT', 'LE', 'MI', 'PL'):
             v = sx(K & M32, 32)
@@ -1948,7 +2378,7 @@ def guard_rel(kind, K, rev, cc):
         return None
     if kind == 'tst':
         if cc not in ('EQ', 'NE'): return None
-        return ('&==0' if cc == 'EQ' else '&!=0', None if K is None else K & M32)
+        return ('&==0' if cc == 'EQ' else '&!=0', None) if K is None else _bits(K, cc == 'NE')
     return (kind[2:] + ' ' + cc.lower(), None)      # other flag setters (shifts, float compares): the mnemonic and the condition only
 
 _NEGREL = {'==': '!=', '<': '>=', 'u<': 'u>=', '>': '<=', 'u>': 'u<=', '&==0': '&!=0'}; _NEGREL.update({v: k for k, v in list(_NEGREL.items())})
@@ -2010,6 +2440,7 @@ def unit_facts(O, si, L, seen=None):
 
 # ================================================================ value sources: argument words, float ABI, calls that leave no value
 STKARGS = 12                 # stack words of a call that are looked at
+STKFAR = 0x4000              # ... of a function's own arguments when the size of a structure passed by value is wanted (_stackwords)
 # more fixed prototypes (argument words), used for the value sources only
 ARGWORDS2 = dict(
     read=3, write=3, close=1, lseek=3, pread=4, pwrite=4, send=4, recv=4, socket=3, bind=3, connect=3, listen=2, accept=3, shutdown=2, select=5, setsockopt=5, getsockopt=5,
@@ -2217,17 +2648,28 @@ def _fbodies(L, name, exact=False):
     return ix[0].get(name, ()) if exact else ix[1].get(cbase(name), ())
 
 def _argwords(L, name, depth=0):
-    """Argument words of a function defined in L, read off its code -> (words, pushed, VFP mask) or None (not defined there, or bodies of
-    that name disagree). words: 1 + the highest of r0-r3 that is read before it is written on some path (4 + the stack words read
-    above the frame when there are any); pushed: how many of r0-r3 the first instruction pushes and nothing else - a function with
-    a variable argument list saves them next to its stack arguments (0 otherwise); VFP mask: which of d0-d7 are read before they
-    are written (floating-point arguments of the hard-float calling convention)."""
+    """Argument words of a function defined in L, read off its code -> (words, pushed, VFP mask, most) or None (not defined there, or
+    bodies of that name disagree). words: 1 + the highest of r0-r3 that is read before it is written on some path (4 + the stack
+    words read above the frame when there are any); pushed: how many of r0-r3 the first instruction pushes and nothing else - a
+    function with a variable argument list saves them next to its stack arguments (0 otherwise); VFP mask: which of d0-d7 are read
+    before they are written (floating-point arguments of the hard-float calling convention); most: the same count when every call
+    whose arguments are not known (through a pointer, a target that is neither in the tables nor defined in L nor named with its
+    parameter types) is taken to read all of r0-r3 - most == words: the code is conclusive, no argument register can reach such a
+    call unwritten; most > words: a register above the count may be an argument that the function only hands on."""
     c = L.__dict__.setdefault('_lint_argw', {})
     if name in c: return c[name]
     c[name] = None                                      # (while it is worked out: a cycle of calls)
     rs = {_argwords1(L, si, depth) for si in list(_fbodies(L, name, True))[:4]}
     c[name] = r = next(iter(rs)) if len(rs) == 1 else None
     return r
+
+def _argmask(L, name):
+    """Which of r0-r3 a function defined in L reads before it writes them (bit n = rn), as _argwords found it -> mask, or None (not
+    defined there, or its bodies disagree). A word below the count of _argwords that is not in the mask is padding - the odd
+    register in front of a 64-bit argument: the function never reads it."""
+    if _argwords(L, name) is None: return None
+    ms = {L.__dict__.get('_lint_argmask', {}).get(si) for si in list(_fbodies(L, name, True))[:4]}
+    return next(iter(ms)) if len(ms) == 1 else None
 
 def _argwords1(L, si, depth):
     try: X = Fn(L, si, L)
@@ -2238,18 +2680,21 @@ def _argwords1(L, si, depth):
     at = {I.o: n for n, I in enumerate(ins)}; I0 = ins[0]; pushed = 0
     if I0.k == 'push' and I0.ops and all(op[0] == 'r' and 0 <= op[1] < 4 for op in I0.ops) and max(op[1] for op in I0.ops) == 3: pushed = len(I0.ops)
     def cwords(nm):
-        cb = cbase(nm); w = ARGWORDS.get(cb)
+        cb = cbase(nm); w = ARGWORDS.get(cb, ARGWORDS2.get(cb))
         if w is not None: return w
         if cb in VARFMT: return VARFMT[cb] + 1
         w = _argwords(L, nm, depth + 1) if depth < 3 else None
-        return 0 if w is None else (w[0] if not w[1] else 4 - w[1])
-    use = [0] * N; kill = [0] * N; suc = [()] * N; wr = [0] * N; fuse = [0] * N; fkill = [0] * N
+        if w is None: return _mangled_words(nm, bool(X.hard)) if not _fbodies(L, nm, True) else None       # (not defined here: a C++ name tells its parameters)
+        return w[0] if not w[1] else 4 - w[1]
+    use = [0] * N; kill = [0] * N; suc = [()] * N; wr = [0] * N; fuse = [0] * N; fkill = [0] * N; unk = [0] * N
     for n, I in enumerate(ins):
         f = I.flow; nxt = [n + 1] if (n + 1 < N and ins[n + 1].o == I.o + I.n) else []; u = 0; k = 0
         tail = f is not None and f[0] == 'br' and f[1] is None and I.k == 'b' and not (f[3] is not None and 0 <= f[3] < X.B.size)
         if I.k in ('bl', 'icall') or tail or (f is not None and f[0] == 'jr'):
             direct = tail or (I.k == 'bl' and bool(I.ops) and I.ops[0][0] != 'r')
-            u = (1 << min(cwords(X.callee(I)[0]), 4)) - 1 if direct else 0
+            cw = cwords(X.callee(I)[0]) if direct else None
+            u = (1 << min(cw, 4)) - 1 if cw is not None else 0
+            if cw is None: unk[n] = 15
             for q in I.rr:
                 if q < 4: u |= 1 << q
             k = 15; fkill[n] = 0 if I.cc else 0xff
@@ -2274,16 +2719,17 @@ def _argwords1(L, si, depth):
                 if J.ccv == I.ccv: use[n] &= ~wr[m]
                 elif J.ccv == oc: kill[m] |= wr[m] & wr[n]
             m -= 1
-    live = [0] * N; flive = [0] * N
+    live = [0] * N; flive = [0] * N; most = [0] * N
     for _ in range(64):
         ch = False
         for n in range(N - 1, -1, -1):
-            o = fo = 0
-            for s in suc[n]: o |= live[s]; fo |= flive[s]
-            v = use[n] | (o & ~kill[n]); fv = fuse[n] | (fo & ~fkill[n])
-            if v != live[n] or fv != flive[n]: live[n] = v; flive[n] = fv; ch = True
+            o = fo = mo = 0
+            for s in suc[n]: o |= live[s]; fo |= flive[s]; mo |= most[s]
+            v = use[n] | (o & ~kill[n]); fv = fuse[n] | (fo & ~fkill[n]); mv = use[n] | unk[n] | (mo & ~kill[n])
+            if v != live[n] or fv != flive[n] or mv != most[n]: live[n] = v; flive[n] = fv; most[n] = mv; ch = True
         if not ch: break
-    words = (live[0] & 15).bit_length()
+    words = (live[0] & 15).bit_length(); hi = max(words, (most[0] & 15).bit_length())
+    far = -1                                            # the same without the limit of STKARGS (a structure passed by value takes many words): see _stackwords
     if not pushed:                                      # stack arguments: loads from above the frame the prologue sets up
         frame = 0; m = 0; top = -1
         while m < N and ins[m].flow is None and ins[m].k not in ('bl', 'icall'):
@@ -2292,14 +2738,35 @@ def _argwords1(L, si, depth):
             elif I.k == 'vpush': frame += I.x
             elif I.k == 'sub' and I.ops and I.ops[0][:2] == ('r', 13) and I.ops[-1][0] == 'i' and (len(I.ops) == 2 or I.ops[1][:2] == ('r', 13)): frame += I.ops[-1][1]
             elif 13 in I.rw: break
+            elif I.k == 'ld':                           # (a load between the steps of the prologue: above the frame as it is there - a stack argument
+                mo = next((op for op in I.ops if op[0] == 'm'), None)                                  # taken into a register before the first branch)
+                if mo is not None and mo[1] == 13 and mo[2] < 0 and not I.wb and frame <= mo[3] < frame + 4 * STKFAR: far = max(far, (mo[3] - frame + I.w - 1) // 4)
+                if mo is not None and mo[1] == 13 and mo[2] < 0 and not I.wb and frame <= mo[3] < frame + 4 * STKARGS: top = max(top, (mo[3] - frame + I.w - 1) // 4)
             m += 1
         if not any(13 in I.rw and I.k in ('push', 'sub', 'vpush') for I in ins[m:]):
             for I in ins[m:]:
                 if I.k != 'ld': continue
                 mo = next((op for op in I.ops if op[0] == 'm'), None)
                 if mo is not None and mo[1] == 13 and mo[2] < 0 and not I.wb and frame <= mo[3] < frame + 4 * STKARGS: top = max(top, (mo[3] - frame + I.w - 1) // 4)
+        for I in ins[m:]:                               # (for the far count: the loads up to where the stack pointer moves again)
+            if 13 in I.rw and I.k in ('push', 'sub', 'vpush'): break
+            if I.k != 'ld': continue
+            mo = next((op for op in I.ops if op[0] == 'm'), None)
+            if mo is not None and mo[1] == 13 and mo[2] < 0 and not I.wb and frame <= mo[3] < frame + 4 * STKFAR: far = max(far, (mo[3] - frame + I.w - 1) // 4)
         if top >= 0: words = 4 + top + 1
-    return (words, pushed, flive[0])
+    L.__dict__.setdefault('_lint_stkfar', {})[si] = far
+    L.__dict__.setdefault('_lint_argmask', {})[si] = live[0] & 15      # which of r0-r3 are read (see _argmask)
+    return (words, pushed, flive[0], max(words, hi))
+
+def _stackwords(L, name):
+    """How many words above its frame a function defined in L reads (1 + the highest stack word loaded, up to STKFAR words - a
+    structure passed by value lies there, and whatever follows it), 0 when it reads none -> the count, or None (not defined there,
+    its bodies disagree, a variable argument list, a stack pointer that moves behind the prologue)."""
+    w = _argwords(L, name)
+    if w is None or w[1]: return None
+    fs = {L.__dict__.get('_lint_stkfar', {}).get(si) for si in list(_fbodies(L, name, True))[:4]}
+    if len(fs) != 1 or None in fs: return None
+    return next(iter(fs)) + 1
 
 _NVBUSY = set()
 def _novalue(L, name, reg, depth=0):
@@ -2328,11 +2795,11 @@ def _novalue(L, name, reg, depth=0):
     return r
 
 # ================================================================ comparison
-CATS = ('str', 'call', 'flt', 'glob', 'line', 'num', 'cnt', 'arg', 'asrc', 'rundef', 'rsrc', 'goff', 'rb', 'follow', 'flip', 'path', 'small', 'fint', 'pathv', 'off', 'ret', 'store', 'ord', 'inl', 'smid')
+CATS = ('str', 'call', 'flt', 'glob', 'line', 'num', 'cnt', 'arg', 'asrc', 'awid', 'rundef', 'rsrc', 'goff', 'rb', 'follow', 'flip', 'path', 'small', 'fint', 'pathv', 'off', 'ret', 'store', 'ord', 'inl', 'smid')
 CATNAME = dict(str='string', call='call target', flt='float constant', glob='global / function address', line='log line number', num='integer constant', cnt='call count', arg='call argument',
-               asrc='argument source', rundef='return value undefined', rsrc='return value source', fint='float constant as integer',
+               asrc='argument source', awid='argument width', rundef='return value undefined', rsrc='return value source', fint='float constant as integer',
                goff='global offset', rb='read-only data', follow='call always followed by', flip='call condition reversed', path='call condition', pathv='call condition (no constant)', small='small constant', off='field offset', ret='return constant', store='constant store', ord='order of global stores', inl='only in expanded body', smid='address inside a string')
-GRADE = dict(str='A', call='A', flt='A', glob='A', line='A', num='B', cnt='B', arg='B', asrc='B', rundef='B', rsrc='B', goff='B', rb='B', follow='B', flip='B', path='C', pathv='C', small='C', fint='C', off='C', ret='C', store='C', ord='C', inl='C', smid='C')
+GRADE = dict(str='A', call='A', flt='A', glob='A', line='A', num='B', cnt='B', arg='B', asrc='B', awid='B', rundef='B', rsrc='B', goff='B', rb='B', follow='B', flip='B', path='C', pathv='C', small='C', fint='C', off='C', ret='C', store='C', ord='C', inl='C', smid='C')
 
 def _alts(d):
     """Candidate readings of a fact value (a value of a linked file that may be an address or an integer, data that may be a short string or an address table)."""
@@ -2381,7 +2848,9 @@ def _path(F, other, linepos={}):
         r = guard_rel(kind, K, rev, cc)
         if r is not None: out.add((cb, ssig(cb, sg), r))
     asrc = {(nm, ssig(cbase(nm), sg), p_, d) for nm, sg, p_, d in F.asrc if linepos.get(cbase(nm)) != p_}
-    return out, {(cb, ssig(cb, sg)) for cb, sg in F.ckey}, {((x[0], ssig(*x)), (e[0], ssig(*e))) for x, e in F.after}, asrc
+    aloc = {(nm, ssig(cbase(nm), sg), p_, d) for nm, sg, p_, d in F.aloc if linepos.get(cbase(nm)) != p_}
+    awid = {(nm, ssig(cbase(nm), sg), p_, d) for nm, sg, p_, d in F.awid if linepos.get(cbase(nm)) != p_}
+    return out, {(cb, ssig(cb, sg)) for cb, sg in F.ckey}, {((x[0], ssig(*x)), (e[0], ssig(*e))) for x, e in F.after}, asrc, aloc, awid
 
 def _overlap(ka, kb):
     """Call keys (target, arguments) of both sides that may not name the same sites on the two sides: a key that only one side has and that
@@ -2427,7 +2896,7 @@ def _split(F, other, linepos):
     calls = collections.Counter()
     for n, v in F.call.items(): calls[cbase(n)] += v
     c['call'] = set(calls); c['cnt'] = calls
-    p, c['pkey'], c['follow'], c['asrc'] = _path(F, other, linepos)
+    p, c['pkey'], c['follow'], c['asrc'], c['aloc'], c['awid'] = _path(F, other, linepos)
     c['rsrc'] = F.rsrc; c['rk'] = F.rk
     c['path'] = {q for q in p if q[2][1] is not None}; c['pathv'] = {q for q in p if q[2][1] is None}
     return c
@@ -2441,6 +2910,10 @@ def _diff(a, b):
             if x: out[k] = (x, [])
             continue
         if k in ('inl', 'smid', 'flip', 'rundef', 'fint'): continue
+        if k == 'awid':
+            x, y = _argwid(a, b)
+            if x or y: out[k] = (x, y)
+            continue
         if k in ('asrc', 'rsrc'):
             x, y = _argsrc(a, b) if k == 'asrc' else _retsrc(a, b)
             if k == 'asrc' and 'arg' in out:                # a constant the call argument category names already
@@ -2502,33 +2975,86 @@ def _diff(a, b):
     return out
 
 _WILD = (('ld', ('stk',)), ('unk',), ('lbl',), ('junk',))
+def _leaves(l):
+    """What a value source contributes to a value computed from it -> a set of ('in', r) an argument, ('&',) an address of a local,
+    ('x',) anything else that is known (a loaded value, the result of a call, a global); a constant contributes nothing; None: not
+    known (content of the stack that was not followed, a register nothing set, a computed value whose own leaves are not known)."""
+    k = l[0]
+    if k in ('c', 'flt'): return frozenset()
+    if k == 'in': return frozenset((l,))
+    if k == 'off': return _leaves(l[1])
+    if k == '&': return frozenset((('&',),))
+    if k == 'op': return l[1] if len(l) > 1 else None
+    if _wild(l): return None
+    return frozenset((('x',),))
+def _opleaves(S):
+    """What the computed sources of the set S are computed from, together (_leaves); None when that is not known of one of them."""
+    out = set()
+    for d in S:
+        if d[0] == 'op':
+            if len(d) < 2: return None
+            out |= d[1]
+    return out
+def _plain(d):
+    """A value source without what only tells two of its kind apart (what a computed value is computed from, which local)."""
+    return (d[0],) if d[0] in ('op', '&') else d
+NULLFREE = frozenset(('free', '_ZdlPv', '_ZdaPv', '_ZdlPvj', '_ZdaPvj', '_ZdlPvm', '_ZdaPvm'))     # a null pointer passed to these does nothing: the compiler may leave the call out on that way
 def _wild(d): return d in _WILD or (d[0] == 'off' and d[1] in _WILD)
 def _srcdiff(A, B):
     """Two sets of value sources -> (original only, rebuilt only). A side that holds a source that is not known (content of the stack that
     was not followed, an unknown block) may hide anything behind it: what the other side has more is then no finding. Likewise a
     register that nothing set (a variable that is not initialised on some path): what the other side has in its place may be whatever
     was left there."""
+    la = _opleaves(A); lb = _opleaves(B); A = {_plain(d) for d in A}; B = {_plain(d) for d in B}
     A = _settle(A, B); B = _settle(B, A)
     if any(d[0] == 'ld' and d[1][0] == 'gw' for d in A | B):       # loads from globals of position-independent code: 'a global', not which one
         A = {('ld', ('gw',)) if (d[0] == 'ld' and d[1][0] in ('g', 'gw')) else d for d in A}; B = {('ld', ('gw',)) if (d[0] == 'ld' and d[1][0] in ('g', 'gw')) else d for d in B}
     wa = any(_wild(d) for d in A); wb = any(_wild(d) for d in B)
-    def only(X, Y, w):                                  # 'computed' on one side and 'argument + n' / an address of a local on the other may be the same address (an element of an array)
-        if w: return []
-        op = ('op',) in Y; off = any(d[0] in ('off', '&') for d in Y); both = op and ('op',) in X      # computed on both sides: the constants each side
+    def only(X, Y, w, lx, ly):                          # 'computed' on one side and 'argument + n' / an address of a local on the other may be the same address (an element
+        if w: return []                                 # of an array) - when the computation starts from that argument / from a local, or it is not known what from (v10)
+        op = ('op',) in Y; both = op and ('op',) in X                                                   # computed on both sides: the constants each side
         mem = lambda d: d[0] == 'ld' and d[1][0] in ('+', '?')                                          # lists next to it are steps of a count
         ldq = ('ld', ('?',)) in Y; ldm = any(mem(d) for d in Y)        # a load through a pointer that was not followed (an index, a chosen address) may be any member
-        return sorted((d for d in X - Y if not _wild(d) and not (op and d[0] in ('off', '&')) and not (off and d == ('op',))
+        base = lambda d: ('&',) if d[0] == '&' else d[1]
+        opc = lambda d: op and (ly is None or base(d) in ly)            # d = argument + n / &local of X against the computed value of Y
+        off = any(d[0] in ('off', '&') and (lx is None or base(d) in lx) for d in Y)       # the computed value of X against those of Y
+        return sorted((d for d in X - Y if not _wild(d) and not (d[0] in ('off', '&') and opc(d)) and not (off and d == ('op',))
                        and not (both and d[0] == 'c') and not (ldq and mem(d)) and not (ldm and d == ('ld', ('?',)))), key=repr)
-    return only(A, B, wb), only(B, A, wa)
+    return only(A, B, wb, la, lb), only(B, A, wa, lb, la)
+
+def _argwid(a, b):
+    """How wide an argument word is as it is handed over (v11): per call site key both sides have, and per target as a whole - a
+    finding where each side has one width for the word and the two are not the same (`f((unsigned char)x)` against `f(x)`: one side
+    narrows the value on its way into the register - uxtb, a byte load of a spilled word, `and` 0xff - and the other hands over the
+    whole word). A word with several widths on a side (sites merged, a join) and a width that is not known tell nothing."""
+    def group(S):
+        g = {}; k = {}
+        for nm, sg, p, w in S: g.setdefault((nm, p), set()).add(w); k.setdefault((nm, sg, p), set()).add(w)
+        return g, k
+    ga, ka = group(a.get('awid', ())); gb, kb = group(b.get('awid', ())); xo = []; xr = []; hit = set()
+    if not ga or not gb: return xo, xr
+    keys = (a['pkey'] & b['pkey']) - _overlap(a['pkey'], b['pkey'])
+    one = lambda X, Y: len(X) == 1 and len(Y) == 1 and X != Y
+    for nm, sg, p in sorted(set(ka) & set(kb), key=repr):
+        if not sg or (cbase(nm), sg) not in keys or not one(ka[(nm, sg, p)], kb[(nm, sg, p)]): continue
+        xo.append((nm, sg, p, next(iter(ka[(nm, sg, p)])))); xr.append((nm, sg, p, next(iter(kb[(nm, sg, p)])))); hit.add((nm, p))
+    for nm, p in sorted(set(ga) & set(gb), key=repr):
+        if nm == '(indirect)' or (nm, p) in hit or not one(ga[(nm, p)], gb[(nm, p)]): continue
+        xo.append((nm, None, p, next(iter(ga[(nm, p)])))); xr.append((nm, None, p, next(iter(gb[(nm, p)]))))
+    return xo, xr
 
 def _argsrc(a, b):
     """Value sources of call arguments: per call site key both sides have (target + the same constant arguments), and per target as a
     whole (all sites together - merged or duplicated tails give the same sets); only the argument words both sides look at."""
-    def group(S):
-        g = {}; k = {}
+    def group(S, A):
+        g = {}; k = {}; loc = {}
         for nm, sg, p, d in S: g.setdefault(nm, {}).setdefault(p, set()).add(d); k.setdefault((nm, sg), {}).setdefault(p, set()).add(d)
-        return g, k
-    ga, ka = group(a['asrc']); gb, kb = group(b['asrc']); xo = []; xr = []; hit = set()
+        for nm, sg, p, q in A: loc.setdefault((nm, sg, p), set()).add(q); loc.setdefault((nm, None, p), set()).add(q)      # which local: (position, frame) - None when the position is not known
+        return g, k, loc
+    ga, ka, la = group(a['asrc'], a.get('aloc', ())); gb, kb, lb = group(b['asrc'], b.get('aloc', ())); xo = []; xr = []; hit = set()
+    for g in (ga, gb, ka, kb):                          # free(0): no call as far as the behaviour goes - one side may pass the 0 where the other skips the call
+        for key, ws in g.items():
+            if cbase(key if isinstance(key, str) else key[0]) in NULLFREE and 0 in ws: ws[0] = ws[0] - {('c', 0)}
     keys = (a['pkey'] & b['pkey']) - _overlap(a['pkey'], b['pkey'])
     for nm, sg in sorted(set(ka) & set(kb), key=repr):
         if not sg or (cbase(nm), sg) not in keys: continue
@@ -2540,6 +3066,37 @@ def _argsrc(a, b):
         for p in sorted(set(ga[nm]) & set(gb[nm])):
             x, y = _srcdiff(ga[nm][p], gb[nm][p])
             xo += [(nm, None, p, d) for d in x if (nm, p, d, 0) not in hit]; xr += [(nm, None, p, d) for d in y if (nm, p, d, 1) not in hit]
+    # ---- which local (v10). Both sides pass the address of a local: is it the same one? A stack position says nothing across two builds;
+    # a local is known by its roles - the argument words that are the address of this local and of no other, at the sites of a call
+    # key both sides have (or of a target as a whole). A role pairs the local of the original with the one of the rebuild that has
+    # it. Where a role pairs two locals each of which is paired with another local by more roles, the two sides pass different
+    # locals in that word (`log("... %s", path)` against `log("... %s", cmd)`, path and cmd each the destination of its own
+    # sprintf on both sides).
+    def roles(k, g, loc):
+        r = {}
+        for (nm, sg), ws in k.items():
+            if (cbase(nm), sg) not in keys: continue
+            for p, S in ws.items():
+                bs = loc.get((nm, sg, p))
+                if S == {('&',)} and bs is not None and len(bs) == 1 and None not in bs: r[(nm, sg, p)] = next(iter(bs))
+        for nm, ws in g.items():
+            if nm == '(indirect)': continue
+            for p, S in ws.items():
+                bs = loc.get((nm, None, p))
+                if S == {('&',)} and bs is not None and len(bs) == 1 and None not in bs: r[(nm, None, p)] = next(iter(bs))
+        return r
+    ra = roles(ka, ga, la) if la and lb else {}; rb = roles(kb, gb, lb) if ra else {}
+    common = set(ra) & set(rb); common -= {r for r in common if r[1] is None and any(q[0] == r[0] and q[2] == r[2] and q[1] is not None for q in common)}
+    if len(common) > 2:
+        vote = collections.Counter((ra[r], rb[r]) for r in common); order = sorted(common, key=repr)
+        def best(mine, other, side):                    # the local of the other side that shares most roles with this one, apart from `other` -> (number of roles, one of them)
+            c = [(n, q) for q, n in vote.items() if q[side] == mine and q[1 - side] != other]
+            if not c: return 0, None
+            n, q = max(c, key=lambda e: (e[0], repr(e[1])))
+            return n, min((r for r in order if (ra[r], rb[r]) == q), key=lambda r: (r[2], repr(r)))     # (named by its lowest argument word: the buffer a call fills)
+        for r in order:
+            bo, br = ra[r], rb[r]; n = vote[(bo, br)]; no, lo = best(bo, br, 0); nr, lr = best(br, bo, 1)
+            if no > n and nr > n: xo.append(r + (('&', lo),)); xr.append(r + (('&', lr),))
     return xo, xr
 
 def _retregs(a, b):
@@ -2613,12 +3170,12 @@ def compare_units(O, oi, R, ri, linepos, depth=2, reg=None):
         if not did: break
         d = _diff(_split(Fo2, Fr2, linepos), _split(Fr2, Fo2, linepos)); Fo, Fr = Fo2, Fr2; notes += did
     if notes or nopath:                                 # likewise after expanding an inlined body (conditions inside the body are relative to its own entry, and so are its arguments and what it returns)
-        for k in ('path', 'pathv', 'follow', 'flip', 'asrc', 'rsrc'): d.pop(k, None)
+        for k in ('path', 'pathv', 'follow', 'flip', 'asrc', 'awid', 'rsrc'): d.pop(k, None)
     _undef(d, Fo, Fr, O)
     if notes:                                           # one-sided item that came from the expanded body -> inl
         so = _split(Eo, Fr, linepos); sr = _split(Er, Fo, linepos); inl_o = []; inl_r = []
         for k in list(d):
-            if k in ('cnt', 'ord', 'inl', 'smid', 'follow', 'flip', 'path', 'pathv', 'asrc', 'rsrc', 'rundef', 'fint'): continue
+            if k in ('cnt', 'ord', 'inl', 'smid', 'follow', 'flip', 'path', 'pathv', 'asrc', 'awid', 'rsrc', 'rundef', 'fint'): continue
             a, b = d[k]
             ea = [x for x in a if x in so[k]]; eb = [x for x in b if x in sr[k]]
             if not ea and not eb: continue
@@ -2668,6 +3225,7 @@ def _fmt_item(k, x):
                                    '' if K is None and not rel[:1] in '=!<>u' else (' ?' if K is None else (' %d' % K if abs(K) < 4096 else ' 0x%x' % (K & (M64 if wide else M32)))))
     if k == 'store': return '%s←%s' % ('+0x%x' % x[0][1] if x[0][0] == '+' else _fmt_desc(x[0]), _fmt_desc(x[2]))
     if k == 'asrc': return '%s arg%d=%s' % (_fmt_key((x[0], x[1])), x[2], _fmt_src(x[3]))
+    if k == 'awid': return '%s arg%d: %s' % (_fmt_key((x[0], x[1])), x[2], {'w': 'whole word', 'ub': '8 bits (zero-extended)', 'sb': '8 bits (sign-extended)', 'uh': '16 bits (zero-extended)', 'sh': '16 bits (sign-extended)'}.get(x[3], x[3]))
     if k == 'rsrc': return '%s=%s' % (x[0], _fmt_src(x[1]))
     if k == 'rundef': return ('%s after %s()' % (x[0], x[1][1])) if x[1][0] == 'call' else '%s left over (%s)' % (x[0], _fmt_src(x[1]))
     return str(x)
@@ -2690,6 +3248,7 @@ def _fmt_src(d):
         return '[%s]' % ('stack' if w[0] == 'stk' else ('?' if w[0] == '?' else (('+0x%x' % w[1] if w[1] >= 0 else '-0x%x' % -w[1]) if w[0] == '+' else _fmt_desc(w))))
     if k == 'off': return '%s%+d' % (_fmt_src(d[1]), d[2])
     if k == 'flt': return _fmt_item('flt', d[1])
+    if k == '&' and len(d) == 2: return '&local (arg%d of %s)' % (d[1][2], _fmt_key(d[1][:2]))      # which local: the one that is this other argument too
     return {'op': 'computed', 'junk': 'not set', '&': '&local'}.get(k, '?')
 
 def top_grade(d):
@@ -2794,6 +3353,7 @@ def dump(O, si, L=None):
     for k in ('val', 'flt', 'off', 'arg', 'ret', 'store', 'guard', 'after'):
         out.append('  %-6s %s' % (k, sorted(getattr(F, k), key=repr)))
     out.append('  asrc   %s' % ', '.join(sorted(_fmt_item('asrc', x) for x in F.asrc)))               # value sources: every argument word looked at, per call site
+    out.append('  aloc   %s' % ', '.join(sorted('%s arg%d=&[%s]' % (_fmt_key((x[0], x[1])), x[2], '?' if x[3] is None else 'entry sp%+d' % x[3][0]) for x in F.aloc)))     # which local (its position in this frame)
     out.append('  rsrc   %s   written last before a return: %s' % (', '.join(sorted(_fmt_item('rsrc', x) for x in F.rsrc)), {k: sorted(map(str, v)) for k, v in sorted(F.rk.items())}))
     out.append('  call   %s' % dict(F.call)); return '\n'.join(out)
 
@@ -2816,8 +3376,16 @@ def target_objs(name, build=None, log=print):
     """Target (status name) -> (path of the original, [.o], status target). build=None: rebuild only when the copy is stale, True: always, False: never."""
     from . import status
     t = status.BYNAME[name]
-    status.use_copy(t, exclusive=True)                    # commands started together: one checks and rebuilds, the others wait and find the copy fresh
-    if build or (build is None and _stale(t)):
+    wait = (lambda how: (lambda: log('  %s: waiting for the build copy (%s) ...' % (name, how)))) if log else (lambda how: None)
+    if not build:
+        # the copy is read under the shared lock, and whether it is stale is checked under it too: commands on one unit run side by side
+        # (the exclusive lock is for the rebuild alone - held for the whole check it made every command wait for the one before it)
+        status.use_copy(t, on_wait=wait('another command is rebuilding it'))
+        if build is False or not _stale(t): return status.EB + '/' + t['prod'][0][0], status.objs_of(t), t
+    # stale, or a rebuild was asked for: one process rebuilds (it waits until the readers are done); commands started together wait here
+    # in turn and find the copy fresh
+    status.use_copy(t, exclusive=True, on_wait=wait('other commands are reading it; it is rebuilt when they are done'))
+    if build or _stale(t):
         if log: log('  %s: building the copy (%s) ...' % (name, 'requested' if build else 'sources changed'))
         r = status.build(t)
         if log: log('  %s: built in %.0f s, rc %d' % (name, r['sec'], r['rc']))
