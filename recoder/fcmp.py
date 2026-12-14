@@ -26,7 +26,7 @@ Usage: python -m recoder.fcmp <original ELF> <rebuilt .o> [function...] [-v] [-d
 Module: compare_obj(orig, obj) -> dict(funcs=[...], count={...});  difflines(orig, obj, [functions]);  compare_linked(orig, rebuilt)"""
 import os, re, sys, struct, bisect, difflib
 
-VERSION = 5            # bump when the judging rules change (part of the cache key of the search)
+VERSION = 6            # bump when the judging rules change (part of the cache key of the search)
 M32 = 0xffffffff
 SHF_WRITE, SHF_ALLOC, SHF_EXEC, SHF_MERGE, SHF_STRINGS = 1, 2, 4, 0x10, 0x20
 GRADES = ('match', 'align', 'diff', 'missing', 'extra', 'renum', 'foreign')
@@ -356,28 +356,42 @@ class Body:
         if obj.rel and sec in obj.relocs:
             R = obj.relocs[sec]; K = obj.relkeys(sec)
             for x in range(bisect.bisect_left(K, start), bisect.bisect_left(K, start + size)): self.rel[K[x] - start] = R[K[x]]
-        it = self.items = []; tb = None
         st = obj.mapstates(sec, start, size, 't' if thumb else 'a')
-        for k, (o, s) in enumerate(st):
-            end = st[k + 1][0] if k + 1 < len(st) else size
-            if s == 'd':
-                if tb:
-                    while o + tb[0] <= end: it.append((o, tb[0], 'J', tb[1])); o += tb[0]
-                tb = None
-                while o < end:
-                    n = 4 if end - o >= 4 else (2 if end - o >= 2 else 1)
-                    it.append((o, n, 'D', None)); o += n
-            elif s == 'a':
-                tb = None
-                while o + 4 <= end: it.append((o, 4, 'A', None)); o += 4
-                while o < end: it.append((o, 1, 'D', None)); o += 1
-            else:
-                while o + 2 <= end:
-                    hw = u16(d, o); n = 4 if (hw >> 11) in (0x1d, 0x1e, 0x1f) and o + 4 <= end else 2
-                    it.append((o, n, 'T', None)); tb = None
-                    if n == 4 and hw == 0xe8df and (u16(d, o + 2) & 0xffe0) == 0xf000: tb = (2 if u16(d, o + 2) & 0x10 else 1, o + 4)
-                    o += n
-                while o < end: it.append((o, 1, 'D', None)); o += 1
+        def split(cut):
+            """The items of the body. cut = {offset of a tbb / tbh table: where it ends} - without an entry a table runs to the
+            end of its data stretch."""
+            it = []; tb = None
+            for k, (o, s) in enumerate(st):
+                end = st[k + 1][0] if k + 1 < len(st) else size
+                if s == 'd':
+                    if tb:
+                        te = min(end, cut.get(o, end))
+                        while o + tb[0] <= te: it.append((o, tb[0], 'J', tb[1])); o += tb[0]
+                        if te < end:                                 # what follows the table in the same data stretch: padding up to the next word, then the words of a literal pool
+                            while o < end and (start + o) % 4:
+                                n = 1 if (start + o) % 2 or end - o < 2 else 2
+                                it.append((o, n, 'D', None)); o += n
+                    tb = None
+                    while o < end:
+                        n = 4 if end - o >= 4 else (2 if end - o >= 2 else 1)
+                        it.append((o, n, 'D', None)); o += n
+                elif s == 'a':
+                    tb = None
+                    while o + 4 <= end: it.append((o, 4, 'A', None)); o += 4
+                    while o < end: it.append((o, 1, 'D', None)); o += 1
+                else:
+                    while o + 2 <= end:
+                        hw = u16(d, o); n = 4 if (hw >> 11) in (0x1d, 0x1e, 0x1f) and o + 4 <= end else 2
+                        it.append((o, n, 'T', None)); tb = None
+                        if n == 4 and hw == 0xe8df and (u16(d, o + 2) & 0xffe0) == 0xf000: tb = (2 if u16(d, o + 2) & 0x10 else 1, o + 4)
+                        o += n
+                    while o < end: it.append((o, 1, 'D', None)); o += 1
+            return it
+        it = split({})
+        if any(x[2] == 'J' for x in it):
+            cut = self._table_ends(it)
+            if cut: it = split(cut)
+        self.items = it
         self.offs = [x[0] for x in it]
         self.pc = {}; ref = set(); self.loads = {}
         for i, (o, n, k, _) in enumerate(it):
@@ -413,6 +427,43 @@ class Body:
         self.keep = [i for i in range(N) if i not in pad]
         self.kidx = {i: j for j, i in enumerate(self.keep)}
         self._mov = None
+    def _table_ends(self, it):
+        """Where the tbb / tbh tables of a first reading end -> {offset of the table: offset of its end}, for the tables that do
+        not fill their data stretch. A literal pool may follow a table without a mapping symbol in between (one `$d` for both):
+        the words of the pool are no table entries. A table ends in front of the first byte a pc-relative load of the function
+        reads and in front of the first relocated place (a table entry is a distance the assembler fills in: it has no
+        relocation and nothing loads it), and - where the bound check `cmp rN, #K ; bhi` stands in front of the tbb / tbh on
+        rN - behind K + 1 entries, when that is earlier (the bytes between are padding)."""
+        d = self.d; ref = set(); out = {}
+        for o, n, k, _ in it:                                    # the places the code loads from (the code items of a first reading are right: a table and its pool hold none)
+            if k not in 'AT': continue
+            p = arm_info(u32(d, o), o) if k == 'A' else thumb_info(d, o, n, self.start)
+            if p and p[0] in ('ld', 'adr') and p[2] is not None: ref.update(range(p[2], p[2] + max(p[3], 1)))
+        i = 0; N = len(it)
+        while i < N:
+            if it[i][2] != 'J': i += 1; continue
+            j = i
+            while j < N and it[j][2] == 'J' and it[j][3] == it[i][3]: j += 1
+            o0 = it[i][0]; es = it[i][1]; end = it[j - 1][0] + es
+            lit = next((o for o, n, _, _ in it[i:j] if any((o + x) in ref or (o + x) in self.rel for x in range(n))), None)
+            if lit is not None and lit > o0:
+                te = lit; K = self._table_bound(it, i)
+                if K is not None and o0 + (K + 1) * es < te: te = o0 + (K + 1) * es
+                out[o0] = te
+            i = j
+        return out
+    def _table_bound(self, it, i):
+        """The K of `cmp rN, #K ; bhi <default> ; tbb / tbh [pc, rN]` in front of the table whose first entry is it[i] (the
+        table then has K + 1 entries), None when the three do not stand there like that."""
+        if i < 3 or any(it[i - x][2] != 'T' for x in (1, 2, 3)): return None
+        d = self.d; ot, nt = it[i - 1][:2]; ob, nb = it[i - 2][:2]; oc, nc = it[i - 3][:2]
+        if nt != 4 or u16(d, ot) != 0xe8df: return None
+        rn = u16(d, ot + 2) & 0xf; hb = u16(d, ob)
+        if not ((nb == 2 and (hb & 0xff00) == 0xd800) or (nb == 4 and (hb & 0xfbc0) == 0xf200 and (u16(d, ob + 2) & 0xd000) == 0x8000)): return None      # bhi / bhi.w
+        hc = u16(d, oc)
+        if nc == 2 and (hc & 0xf800) == 0x2800 and ((hc >> 8) & 7) == rn: return hc & 0xff
+        if nc == 4 and (hc & 0xfbf0) == 0xf1b0 and (hc & 0xf) == rn and not hc & 0x0400 and (u16(d, oc + 2) & 0xff00) == 0x0f00: return u16(d, oc + 2) & 0xff      # cmp.w rN, #imm8
+        return None
     def abs(self, off): return self.start + off
     def item_at(self, off):
         """Index of the item that contains the offset (None when there is none)."""
@@ -469,6 +520,24 @@ def same_data(X, xs, xa, Y, ys, ya):
     if n and X.kind(xs, xa) == 'ro' and Y.kind(ys, ya) == 'ro' and not X.reloc_in(xs, xa, n) and not Y.reloc_in(ys, ya, n):
         return X.read(xs, xa, n) == Y.read(ys, ya, n)
     return True
+
+def section_base(R, sh, L):
+    """Where section sh of the relocatable object R begins in the linked file L, as its named symbols say it: every symbol of
+    the section whose name L has exactly once gives (address in L - offset in R); the value the most symbols agree on is the
+    beginning - when at least two symbols and a quarter of those asked say so, else None (no telling). Kept per pair of files."""
+    c = getattr(R, '_secbase', None)
+    if c is None: c = R._secbase = {}
+    k = (sh, L.path)
+    if k not in c:
+        votes = {}; n = 0
+        for (s_, a), names in R.at.items():
+            if s_ != sh: continue
+            for nm in names:
+                ad = L.byname.get(nm)
+                if ad and len(set(ad)) == 1: n += 1; b = (ad[0] - a) & M32; votes[b] = votes.get(b, 0) + 1; break
+        best = max(votes.items(), key=lambda kv: kv[1]) if votes else None
+        c[k] = best[0] if best and best[1] >= 2 and best[1] * 4 >= n else None
+    return c[k]
 
 def ro_same(X, sx_, ax, Y, sy, ay):
     """Unnamed read-only data (strings, constant tables): when it starts with a letter compare up to the NUL, else the first 8 bytes (4 when it starts with 0)."""
@@ -560,12 +629,39 @@ class Pair:
         c = R.o.nearest(sh, loc)                                             # outside any symbol (anchor + large offset): relative to the nearest symbol before it
         if c and R.o.kind(sh) in ('data', 'bss'):
             return self.names_eq(c[0], L.o.names_at(None, (T - c[1]) & M32), R, sh, loc - c[1], L, None, (T - c[1]) & M32)
+        if not 0 <= loc < s['sh_size']: return self.anchor_same(R, sh, loc, L, T)      # an address outside the section itself: a section anchor that stands beyond its last object
         if L.o.names_at(None, T): return False                               # only one side has a name
         kr, kl = R.o.kind(sh), L.o.kind(None, T)
         if kr != kl: return False
         if kr == 'ro' and not R.o.reloc_in(sh, loc, 4): return ro_same(R.o, sh, loc, L.o, None, T)
         self.unver += 1
         return True
+
+    ANCHOR_REACH = 4096                  # how far from a section anchor the objects it serves stand (the offset of a load / an add: 12 bits)
+    def anchor_same(self, R, sh, loc, L, T):
+        """A relocation target section+loc of R (.o) that lies outside the section - no byte of the object is there, so no name
+        and no content says what it is: a section anchor (-fsection-anchors puts one every so many bytes, the last one beyond
+        the last object; the code reaches a switch table CSWTCH.N, a constant, with anchor - offset). It is the place T of the
+        linked file L when both hold: (1) T stands where the section of this object begins in the linked file plus loc - the
+        beginning as most of the named objects of the section say it (section_base: each symbol the linked file has once
+        under the same name gives its address minus its offset, the value most of them agree on counts; objects at the end
+        that are laid out another way do not outvote it); (2) an object the anchor can reach stands at the same distance
+        from both - a symbol of the section within ANCHOR_REACH of loc whose name (and size, and content when read-only)
+        the linked file has at T minus that distance. An anchor four bytes off fails (1) even when some object of a part
+        that is laid out another way happens to stand at the new distance."""
+        base = section_base(R.o, sh, L.o)
+        if base is None or (base + loc) & M32 != T: return False
+        R.o.nearest(sh, loc); K = R.o._neark[sh]; k = bisect.bisect_right(K, loc); cand = []
+        for j in range(k - 1, -1, -1):
+            if loc - K[j] > self.ANCHOR_REACH: break
+            cand.append(K[j])
+        for j in range(k, len(K)):
+            if K[j] - loc > self.ANCHOR_REACH: break
+            cand.append(K[j])
+        for a in sorted(cand, key=lambda a: abs(loc - a)):
+            t = (T - (loc - a)) & M32; ln = L.o.names_at(None, t)
+            if ln and same_data(R.o, sh, a, L.o, None, t) and self.names_eq(R.o.at[(sh, a)], ln, R, sh, a, L, None, t): return True
+        return False
 
     # ---- find the PIC base instruction (.LPICn): the first instruction that uses the register loaded from the literal together with pc
     def picbase(self, R, olit):
@@ -1075,16 +1171,22 @@ def compare_linked(orig, rebuilt, lo=None, hi=None):
     """Linked file against linked file (functions of the same name, chosen by address range). Without relocation information address words are masked by guess."""
     return compare_obj(orig, rebuilt)
 
-def fmt(res, v=False, only_bad=False, calls=False, sites=False):
+def fmt(res, v=False, only_bad=False, calls=False, sites=False, cases=False, frames=False):
     """Text of a comparison. A function whose scope tree in the debug information differs (r['scopes'], put there by scopes.attach:
     inlined call sites, lexical blocks, declaration lines, extents) says so behind its grade - also a matching one, which only_bad
     then keeps; calls: the lines that name the differences below it (scopes.lines - the first scopes.DETAIL of them); sites: every
-    such line, and the whole table of the entries of the function where the result carries it (r['sites'])."""
-    from . import scopes
+    such line, and the whole table of the entries of the function where the result carries it (r['sites']).
+    cases: the jump tables of the functions that have one (r['cases'], put there by switches.attach) - a line per table, and the
+    rows of its bodies where something differs ('all': of every table); a matching function whose tables differ is kept by only_bad.
+    frames: the stack frame of the functions that differ (r['frame'], put there by frames.attach) - `[frame 444/404 slots 5/40]`
+    behind the grade and a line that names the slots."""
+    from . import scopes, switches
+    from . import frames as _fr
     L = []
     for r in res['funcs']:
         g = r['grade']; tag = {'match': 'MATCH', 'align': 'ALIGN', 'diff': 'DIFF', 'missing': '(not in the rebuild)', 'extra': '(not in the original)'}[g]
-        if only_bad and g == 'match' and not r['renum'] and not r.get('scopes'): continue
+        tb = r.get('cases') if cases else None
+        if only_bad and g == 'match' and not r['renum'] and not r.get('scopes') and not (tb and switches.flags(tb, False)): continue
         s = '%-56s orig=%-6s rec=%-6s %s' % (r['name'], r['osize'] if r['osize'] is not None else '-', r['rsize'] if r['rsize'] is not None else '-', tag)
         if r['renum']: s += '*'
         if r.get('foreign'): s += '(foreign copy)'
@@ -1095,11 +1197,16 @@ def fmt(res, v=False, only_bad=False, calls=False, sites=False):
         if r['note'] and (v or g in ('align',) or r['renum']): s += '  [%s]' % r['note']
         if r['unver'] and v: s += '  (unverified masks %d)' % r['unver']
         if r.get('scopes'): s += '  <%s>' % scopes.brief(r['scopes'])
+        if tb: s += '  {%s}' % switches.brief(tb)
+        fr = r.get('frame') if frames else None
+        if fr: s += '  [%s]' % _fr.brief(fr)
         L.append(s)
+        if fr and (fr['slots'] or any(fr['unpaired'])): L.append('      slots (original → rebuild): ' + '; '.join(_fr.lines(fr)))
         if (calls or sites) and r.get('scopes'):
             D = scopes.lines(r['scopes'])
             L += ['      ' + x for x in (D if sites else D[:scopes.DETAIL])] + (['      ... (%d more line(s): --sites prints every line and the whole table of the call sites)' % (len(D) - scopes.DETAIL)] if len(D) > scopes.DETAIL and not sites else [])
         if sites and r.get('sites'): L += ['      ' + x for x in scopes.fmt_sites(r['sites'])]
+        if tb: L += ['      ' + x for x in switches.fmt(tb, full=cases == 'all')]
     c = res['count']
     L.append('MATCH %d / ALIGN %d / DIFF %d / MISSING %d / not in original %d / renumbered %d / foreign copy %d   (unverified masks %d)' % (
         c['match'], c['align'], c['diff'], c['missing'], c['extra'], c['renum'], c['foreign'], res['unver']))

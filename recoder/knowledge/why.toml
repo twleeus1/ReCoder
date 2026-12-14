@@ -1,0 +1,159 @@
+# Hints of `recoder why`: per kind of difference a title, what it means and what to try.
+# These are the general ones. A project adds its own - the numbered solutions of its notes - in the file `[knowledge] why` of its
+# configuration (default <project>/.recoder/knowledge/why.toml), in the same form; its hints are listed in front of these.
+#   [kind.<name>]  title = "...", means = "..."
+#   [[kind.<name>.hint]]  ref = "where it is described", text = "what to try", when = "<tag>" (optional: only for a result with that tag)
+# Tags a result can carry: thumb, arm, size-larger, size-smaller, reg-permutation, reg-mixed, push-differs, frame-differs, slot-swap,
+# store-order, ifconv-rebuilt (only the rebuild executes conditionally), ifconv-original, calls-differ, tail-fewer (the rebuild has a
+# tail less often), tail-more, sign, equal-blocks, data, named-by-cause.
+
+[kind.align]
+title = "alignment only"
+means = "instructions, constants and targets are those of the original; only padding differs - the cause is the size of the code in front of the function"
+[[kind.align.hint]]
+ref = "cmp -d"
+text = "nothing to fix here: make the functions in front of it the size of the original (`recoder cmp <unit> -q -d` names the padding and the shift)"
+
+[kind.pool]
+title = "literal pool order"
+means = "the same instructions and branch targets; equal literals stand in another slot of the pool"
+[[kind.pool.hint]]
+ref = "cmp -d"
+text = "the pool is filled in the order the constants are first used after block layout: look for two statements (or initialisers) whose order differs, and for a layout difference that only shows here"
+
+[kind.regs]
+title = "register allocation"
+means = "the same instructions with other registers: the allocator gave the values other registers (costs, frequencies, order of the pseudos)"
+[[kind.regs.hint]]
+ref = "variants --types"
+text = "types of the same width (int / unsigned / long), also of inlined callees' return types and parameters: `recoder variants <target> --types <function> [--combine line] [--callees]`"
+[[kind.regs.hint]]
+ref = "dump"
+text = "read the allocator dump (-fdump-rtl-ira / -fira-verbose=5: thread frequencies, costs, the order values are pushed) for the two values that swap"
+[[kind.regs.hint]]
+ref = "probe"
+text = "block frequencies set the costs: a branch probability of a block that holds one of the values (`recoder probe`, `recoder isolate --grid`) can move it"
+when = "reg-permutation"
+[[kind.regs.hint]]
+ref = "frames"
+text = "another set of saved registers: one value more (or fewer) lives across a call - look for a temporary the original does not keep"
+when = "push-differs"
+
+[kind.slots]
+title = "stack slots"
+means = "the same instructions with other sp offsets: locals or spill slots stand in another order, or the frame has another size"
+[[kind.slots.hint]]
+ref = "cmp --frames"
+text = "`recoder cmp <unit> <function> --frames`: frame sizes and the slots that pair with another offset; same frame = order of declarations, of case bodies, of the branches of an if"
+[[kind.slots.hint]]
+ref = "frames"
+text = "the frame differs by 4 / 8: a spill slot or a temporary more; by more: a local the original keeps apart shares a slot (block scope), or the other way round"
+when = "frame-differs"
+[[kind.slots.hint]]
+ref = "frames"
+text = "slots exchanged in pairs: the order of two declarations of one size, or of two stores of an initialisation (memset / zeroing) one after the other"
+when = "slot-swap"
+
+[kind.layout]
+title = "block layout"
+means = "the same instructions in blocks that stand in another order (branches inverted, jumps added): block frequencies - branch probabilities - or the order of the source"
+[[kind.layout.hint]]
+ref = "isolate --grid"
+text = "measure which branch has to have which probability: `recoder isolate <target> <function> --grid` (marked branches only), `recoder probe` for natural forms"
+[[kind.layout.hint]]
+ref = "cmp --cases"
+text = "a switch: the order of the case bodies in the source (`recoder cmp <unit> <function> --cases`)"
+[[kind.layout.hint]]
+ref = "source order"
+text = "the lines of the moved stretches say which statement stands elsewhere: an error path the original keeps apart or shares, an if / else written the other way round"
+
+[kind.order]
+title = "order inside a block"
+means = "the same instructions at another place of the same block: the order of statements or stores, or of the operands the compiler numbers"
+[[kind.order.hint]]
+ref = "source order"
+text = "exchange the two statements / initialisers the lines name; for stores of zero: the order of two memset calls or `= {0}` declarations"
+when = "store-order"
+[[kind.order.hint]]
+ref = "source order"
+text = "write a common subexpression the same way everywhere, split or join a call expression whose argument is evaluated first"
+
+[kind.ifconv]
+title = "if-conversion"
+means = "one side executes instructions conditionally (an `it` block, conditional ARM instructions) where the other branches around them"
+[[kind.ifconv.hint]]
+ref = "isolate --grid"
+text = "the compiler converts when the branch is unpredictable enough for the number of instructions: measure the probability the branch needs with `recoder isolate <target> <function> --grid`"
+[[kind.ifconv.hint]]
+ref = "source form"
+text = "the rebuild converts and the original does not: make the guarded code larger than the limit or the branch more predictable (a guard that is always true / false, nested ifs); look whether the original computes the value before the test"
+when = "ifconv-rebuilt"
+[[kind.ifconv.hint]]
+ref = "source form"
+text = "the original converts and the rebuild does not: the guarded statements must be few and free of calls and stores that cannot be made conditional - assign a default first, test afterwards (`x = a; if (c) x = b;`), `?:`"
+when = "ifconv-original"
+
+[kind.tail]
+title = "shared tails / calls"
+means = "a tail of instructions in front of a jump or return, or a call, that one side has more often: cross jumping merged it on one side, or code was duplicated / is missing"
+[[kind.tail.hint]]
+ref = "exec"
+text = "merged tails: the calls are the same, one side shares them - confirm with `recoder exec <unit> <function>` (no world differs: the same behaviour; `recoder lint` may still name an argument that differs per path as a constant of one side). What is left is why the instructions behind the call are equal on one side only: a value set behind the call here and in front of it there (which register holds it)"
+when = "tail-merged"
+[[kind.tail.hint]]
+ref = "lint"
+text = "calls missing: first `recoder lint <unit> <function>` - a call one side lacks on a path is a behaviour difference, not a layout matter; `recoder exec <unit> <function>` shows the worlds that differ"
+when = "calls-missing"
+[[kind.tail.hint]]
+ref = "exec"
+text = "merged tails or missing calls, not decided from the text: `recoder exec <unit> <function>` runs both sides (a world that differs: calls are missing), `recoder lint <unit> <function>` names the calls"
+when = "calls-unclear"
+[[kind.tail.hint]]
+ref = "probe --dump"
+text = "another inlining decision (a callee called on one side only): `recoder probe <target> <function> --dump` shows the inliner's reasons; until the two sides inline alike the numbers of the other calls say nothing"
+when = "inline-differs"
+[[kind.tail.hint]]
+ref = "source form"
+text = "the rebuild has the tail less often (merged): write the common clean-up apart in each branch so that the blocks differ, or let the results be used differently"
+when = "tail-fewer"
+[[kind.tail.hint]]
+ref = "source form"
+text = "the rebuild has the tail more often: give the branches one common exit (a `goto` to one clean-up block, one return) so that the tails are equal for at least the cross-jump minimum"
+when = "tail-more"
+
+[kind.sign]
+title = "signedness"
+means = "instructions whose meaning depends on the sign differ in number (signed / unsigned conditions, shifts, extensions, divisions)"
+[[kind.sign.hint]]
+ref = "variants --types --to sign"
+text = "a declaration has the other signedness: `recoder variants <target> --types <function> --to sign` and read the `sign` column"
+
+[kind.data]
+title = "static data layout"
+means = "the same static object is reached through another offset from its anchor: the static data of the unit is laid out another way - the cause is outside the function, usually one cause for a group of functions"
+[[kind.data.hint]]
+ref = "symbols"
+text = "list the symbols of the data section by address in the original and in the rebuilt object (`nm -n`): the first object whose distance from its neighbour differs is the cause - an object of another size, or objects in another order"
+[[kind.data.hint]]
+ref = "order"
+text = "anchored objects are placed in the order the functions that use them are emitted: a function emitted at another place (another inlining order, a clone the original does not have) moves the statics and strings it brings"
+
+[kind.const]
+title = "constants / symbols"
+means = "paired instructions differ in a constant or in what they name - a candidate behaviour difference"
+[[kind.const.hint]]
+ref = "lint"
+text = "`recoder lint <unit> <function>` and the disassembly of the original at the offsets named: correct the source towards the original"
+[[kind.const.hint]]
+ref = "note"
+text = "an address far from any symbol (a table base minus a constant) can read as different content on the two sides: compare the instructions that use it"
+
+[kind.struct]
+title = "structure"
+means = "instructions only one side has, which none of the other kinds explains: the code itself differs"
+[[kind.struct.hint]]
+ref = "first difference"
+text = "read the original from the first difference on (offset and line are given): a test, a conversion, a reload the rebuild lacks or has too much"
+[[kind.struct.hint]]
+ref = "lint / exec"
+text = "`recoder lint` and `recoder exec` tell whether it is a behaviour difference; a difference of size is settled before layout and registers are looked at"

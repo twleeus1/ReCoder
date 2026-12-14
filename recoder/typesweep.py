@@ -25,6 +25,19 @@ compares, shifts and converts as the original does.
 A function is named as in the source (f, Class::method), by its symbol, or as `file.c:f` when several files define the name.
 Names: <function>.ret.<type>, <function>.arg.<name>.<type>, <function>.L<line>.<variable | all>.<type>, <function>.L<line>.cast_c<column>.<type>
 - the line is the line of the source file (1 = the first), the type one of int uint long ulong llong ullong.
+
+Combinations (`combine`): one site at a time misses what only two changes together do - the classic case is one source line that
+declares several variables (`int n; unsigned int buf[2]; long kind; unsigned int raw;`): each variable is a site, each variant
+replaces that whole line, so two variants written out as edits cannot be put together by hand. `combine='line'` makes every
+combination of the types of the variables of one line (two or more of them at once, each with each of its alternatives - with
+`to='all'` the full grid of the line); a number K every combination of two .. K sites of the whole sweep (the pairs of a caller
+and a callee, of a cast and a local). The variants are built from the sites, not from the finished edits: several changes of one
+line are one new line. Named by their parts, `f.L10.kind.uint+L10.raw.int`.
+
+Callees (`callees`): the type a called function returns, and - once it is inlined - the types of its parameters, are types of the
+caller's code. With `callees=N` the return type (with the prototypes) and the parameters of the functions the named ones call are
+sites of the sweep too, as far as those functions are defined in the same file or in a header, N levels deep. Their own locals and
+casts are not (name the callee itself for those).
 The edits are whole lines with as many neighbours as make the text unique in its file, taken byte for byte from the sources
 (`raw`: no encoding or line-end translation) - a specification written by `--emit` loads as it is."""
 import os, re
@@ -139,9 +152,16 @@ def find(F, name, t=None):
         if r: return f, r[0], r[1]
     return None
 
-def _is_cpp(t, f):
-    cu = core.cu_of_src(t, f)
-    return cu is None or core.TARGETS[t]['cus'].get(cu, '').endswith(('.cpp', '.cc', '.cxx'))
+def _is_cpp(t, f, F=None):
+    """Is source file f C++: by the source its CU is compiled from; a header (no CU of its own) by the CUs that include it - C when
+    every one of them is a C source (F = the sources, to look for the include lines), C++ when that cannot be told."""
+    cpp = ('.cpp', '.cc', '.cxx'); cu = core.cu_of_src(t, f)
+    if cu is None and F is not None:
+        from . import variants as V
+        try: inc = V._includers(t, F, f)
+        except Exception: inc = ()
+        if inc: return any(core.TARGETS[t]['cus'].get(c, '').endswith(cpp) for c in inc)
+    return cu is None or core.TARGETS[t]['cus'].get(cu, '').endswith(cpp)
 
 def _class_at(code, i):
     """Name of the class / struct whose body line i of a file lies in (by the nearest opening `class X {` / `struct X {` above that
@@ -296,17 +316,84 @@ def _sub(line, s, e, text):
 def _label(name):
     return re.sub(r'[^A-Za-z0-9_.+=,@-]', '_', name.replace('::', '.')).lstrip('.+=,@-') or 'f'
 
-def sweep(t, funcs, F=None, kinds=KINDS, to='both', alias=None, mdl=None):
+LIMIT = 2000            # variants one sweep makes at most (combinations multiply: a sweep beyond it is refused, with the count)
+_CALLKW = frozenset('if while for switch return sizeof defined do else case goto new delete throw catch typeid alignof decltype static_cast dynamic_cast const_cast reinterpret_cast va_arg va_start va_end offsetof __builtin_expect'.split())
+
+def _render(atoms):
+    """The source lines a set of atoms changes -> {file object: {line: new text}}, or None when two of them do not go together (they
+    change the same text: the whole declaration and one of its variables, the same variable twice).
+    An atom is a list of operations: ('sub', file object, line, start, end, text) - a stretch of columns gets another text - and
+    ('split', file object, line, split record, alternative text) - one variable of `Q T a, b, c;` gets a type of its own. The
+    operations of one line are put together: the variables of one declaration into one new declaration text (`Q T a; Q ALT b, c;`
+    - neighbours of one type stay one declaration), then every stretch from the right to the left, so the columns stay true."""
+    per = {}; splits = {}
+    for ops in atoms:
+        for op in ops:
+            if op[0] == 'sub': per.setdefault((op[1], op[2]), []).append((op[3], op[4], op[5]))
+            else:
+                sp = op[3]; d = splits.setdefault((op[1], op[2], sp['qs'], sp['end']), (sp, {}))
+                if sp['n'] in d[1]: return None
+                d[1][sp['n']] = op[4]
+    for (X, i, qs, end), (sp, alt) in splits.items():
+        P = sp['parts']; Q = sp['quals']; segs = []; cur = None
+        for n, (ptxt, _, _) in enumerate(P):
+            ty = alt.get(n, sp['ty'])
+            if cur is not None and cur[0] == ty and (n in alt) == cur[2]: cur[1].append(ptxt)
+            else: cur = [ty, [ptxt], n in alt]; segs.append(cur)
+        per.setdefault((X, i), []).append((qs, end + 1, ' '.join('%s%s %s;' % (Q, ty, ', '.join(ps)) for ty, ps, _ in segs)))
+    out = {}
+    for (X, i), subs in per.items():
+        subs.sort(); line = X.lines[i]
+        if any(subs[k][1] > subs[k + 1][0] for k in range(len(subs) - 1)): return None
+        for a, b, text in reversed(subs): line = line[:a] + text + line[b:]
+        out.setdefault(X, {})[i] = line
+    return out
+
+def callees_of(t, F, Fs, f, a, b, name, depth=1, seen=None):
+    """The functions the body of a function (lines a .. b of file f) calls by name that are defined in the same file or in a header -
+    what the compiler may inline there, so that their return type and parameter types are types of the caller's code - and, up to
+    `depth` levels, the ones those call -> [(callee name, file, first line, last line, the function it was found in)]."""
+    seen = seen if seen is not None else {name}; out = []; C = Fs[f].code
+    j = next((k for k in range(a, b + 1) if '{' in C[k]), a); body = '\n'.join([C[j][C[j].index('{'):] if '{' in C[j] else ''] + C[j + 1:b + 1])
+    for cn in dict.fromkeys(re.findall(r'(?<![\w.>:])([A-Za-z_]\w*)\s*\(', body)):
+        if cn in _CALLKW or cn in seen: continue
+        hdr = {x: F[x] for x in F if core.gen_name(t, x).endswith(('.h', '.hpp', '.hh', '.inl'))}
+        pos = find({f: F[f]}, cn, t) or (find(hdr, cn, t) if hdr else None)
+        if not pos: continue
+        seen.add(cn); out.append((cn, pos[0], pos[1], pos[2], name))
+        if depth > 1: out += callees_of(t, F, Fs, pos[0], pos[1], pos[2], cn, depth - 1, seen)
+    return out
+
+def sweep(t, funcs, F=None, kinds=KINDS, to='both', alias=None, mdl=None, combine=None, callees=0, limit=LIMIT):
     """The type variants of the functions `funcs` (names as in the source, or symbols) of target t in the sources F (default: the
     current ones, read byte for byte) -> dict(variants = [(name, edits, meta)], notes = [text], funcs = {name asked for: dict(name,
     file, first, last (1-based lines), sites, variants)}, model).
     meta = dict(func, file, line, kind, what, old, new (the types as text), flip (the signedness changes), was, now (the changed
-    line before / after, stripped)). Raises SweepError when a function is not found or an option is not one of KINDS / TO."""
+    line before / after, stripped)); of a combination: kind 'combo', what / old / new the parts joined, parts = [meta of each].
+    combine: None - one site per variant; 'line' - besides, every combination of the types of the variables one source line
+    declares (two or more of its sites at once: `int n; long kind; unsigned int raw;` with `to='all'` gives all 4 x 4 x 4 lines);
+    a number K - besides, every combination of two .. K sites of the whole sweep; a list of both. A combination is named by its
+    parts: `f.L10.kind.uint+L10.raw.int`.
+    callees: N > 0 - the return type (with its prototypes) and the parameters of the functions the named ones call, as far as they
+    are defined in the same file or in a header (callees_of; N levels deep), are sites of the sweep too: the type a callee returns
+    decides how the caller's code converts and compares the value, and once the callee is inlined its parameter types are types
+    of the caller's code. Named `<callee>.ret.<type>` / `<callee>.arg.<name>.<type>`.
+    limit: the most variants one sweep makes. Raises SweepError when a function is not found, an option is not one of KINDS / TO, or
+    the sweep would make more than `limit` variants."""
     from . import variants as V
+    import itertools
     kinds = tuple(kinds or KINDS)
     bad = [k for k in kinds if k not in KINDS]
     if bad: raise SweepError('--kinds: %s is none of %s' % (', '.join(bad), ', '.join(KINDS)))
     if to not in TO: raise SweepError('--to: %s is none of %s' % (to, ', '.join(TO)))
+    modes = [combine] if isinstance(combine, (str, int)) else list(combine or ())
+    modes = [x for m in modes for x in (m.split(',') if isinstance(m, str) else [m]) if x not in ('', None)]
+    byline = 'line' in modes; ksz = 0
+    for m in modes:
+        if m == 'line': continue
+        try: ksz = max(ksz, int(m))
+        except (TypeError, ValueError): raise SweepError('--combine: %r is neither `line` nor a number of sites (2, 3 ...)' % (m,))
+    if ksz == 1 or ksz < 0: raise SweepError('--combine: a combination has two sites or more (--combine 2), or `line`')
     mdl = mdl or model(t); al = dict(ALIAS[mdl])
     for k, v in (alias or {}).items():
         c = v if v in TEXT else classify(v, {})
@@ -314,46 +401,50 @@ def sweep(t, funcs, F=None, kinds=KINDS, to='both', alias=None, mdl=None):
         al[k] = c
     F = F if F is not None else V.read_sources(t)
     Fs = {f: _File(f, s) for f, s in F.items()}; TY = type_rx(al)
-    out = []; notes = []; info = {}; seen = set()
-    def add(fn, what, alt, changes, meta):
-        """changes = {file object: {line: new text}}."""
-        name = '%s.%s.%s' % (_label(fn), what, LABEL[alt])
-        if name in seen: return
+    out = []; notes = []; info = {}; seen = set(); sites = []
+    def add(name, atoms, meta):
+        """One variant of the atoms (operation lists) together; False when they do not go together or change nothing."""
+        if name in seen: return False
+        changes = _render(atoms)
+        if changes is None: return False
         edits = []
         for X, ch in changes.items():
             ch = {i: s for i, s in ch.items() if s != X.lines[i]}
             if not ch: continue
             w = _window(X, ch)
-            if w is None: notes.append('%s: no unique place for the edit in %s - left out' % (name, X.name)); return
+            if w is None: notes.append('%s: no unique place for the edit in %s - left out' % (name, X.name)); return False
             edits += w
-        if not edits: return
-        seen.add(name); out.append((name, edits, meta))
-    for asked in funcs:
-        fm = re.match(r'^([\w./+-]+\.\w+):(?!:)(.+)$', asked); only = V.file_name(F, fm.group(1)) if fm else None        # `file.c:function` - a name that several files define
-        want = fm.group(2) if only else asked; Fq = {only: F[only]} if only else F
-        name = core.src_name(t, want) if (want.startswith('_Z') or '.' in want) else want
-        pos = find(Fq, name, t)
-        if not pos and name != want: pos = find(Fq, want, t); name = want if pos else name
-        if not pos: raise SweepError('no definition of %s in %s' % (want, only or 'the sources of %s' % t))
-        f, a, b = pos; X = Fs[f]; C = X.code; cpp = _is_cpp(t, f); n0 = len(out); nsite = 0
-        j = next((k for k in range(a, b + 1) if '{' in C[k]), a)
+        if not edits: return False
+        if len(out) >= limit: raise SweepError('the sweep makes more than %d variants (--limit) - narrow it: fewer functions, --kinds, --to width | sign, `--combine line` instead of a number, or raise --limit' % limit)
+        seen.add(name); out.append((name, edits, meta)); return True
+    def one(fn, f, a, b, knd, why=None):
+        """The sites of one function (lines a .. b of file f) of the kinds knd -> their number; every site is kept with its atoms."""
+        X = Fs[f]; C = X.code; cpp = _is_cpp(t, f, F); nsite = 0; name = fn; lab = _label(fn)
         head = C[a].rstrip('\r'); hm = re.search(r'(?<![\w~])%s\s*\(' % _name_rx(name), head) if '::' in name else re.search(r'(?<![\w:~])%s\s*\(' % re.escape(name), head)
         static = bool(hm and re.search(r'\bstatic\b', head[:hm.start()]))
-        protos = _prototypes(t, Fs, name, f, static) if (hm and ('ret' in kinds or 'param' in kinds)) else []
+        protos = _prototypes(t, Fs, name, f, static) if (hm and ('ret' in knd or 'param' in knd)) else []
         mk = lambda kind, line, what, cls, alt, X_, was, now: dict(func=name, file=X_.name, line=line + 1, kind=kind, what=what, old=TEXT[cls], new=TEXT[alt], flip=(cls in SIGNED) != (alt in SIGNED),
                                                                  was=was.strip(), now=now.strip())
-        if hm and 'ret' in kinds:
+        def site(what, line, cls, ops_of, kind, mwhat, decl=None):
+            """A site and its atoms: ops_of(alternative) -> the operations."""
+            atoms = []
+            for alt in alternatives(cls, mdl, to):
+                ops = ops_of(alt); ch = _render([ops]) or {}
+                atoms.append(dict(name='%s.%s' % (what, LABEL[alt]), ops=ops, meta=mk(kind, line, mwhat, cls, alt, X, X.lines[line], ch.get(X, {}).get(line, X.lines[line]))))
+            sites.append(dict(fn=lab, func=name, file=f, line=line, what=what, atoms=atoms, decl=decl, whole=decl is not None and mwhat == 'all'))
+        if hm and 'ret' in knd:
             r = _ret_span(head, hm.start(), TY, al)
             if r:
                 nsite += 1
-                for alt in alternatives(r[2], mdl, to):
-                    ch = {X: {a: _sub(X.lines[a], r[0], r[1], TEXT[alt])}}
+                def ops_ret(alt, r=r):
+                    ops = [('sub', X, a, r[0], r[1], TEXT[alt])]
                     for P, i, pa, pb in protos:
                         ps = P.code[i].rstrip('\r'); pm = re.search(r'(?:[A-Za-z_]\w*\s*::\s*)?%s\s*$' % re.escape(name.split('::')[-1]), ps[:pa])
                         pr = _ret_span(ps, pm.start(), TY, al) if pm else None
-                        if pr and pr[2] == r[2]: ch.setdefault(P, {})[i] = _sub(ch.get(P, {}).get(i, P.lines[i]), pr[0], pr[1], TEXT[alt])
-                    add(name, 'ret', alt, ch, mk('ret', a, 'ret', r[2], alt, X, X.lines[a], ch[X][a]))
-        if hm and 'param' in kinds:
+                        if pr and pr[2] == r[2]: ops.append(('sub', P, i, pr[0], pr[1], TEXT[alt]))
+                    return ops
+                site('ret', a, r[2], ops_ret, 'ret', 'ret')
+        if hm and 'param' in knd:
             pa = hm.end() - 1; pb = _close(head, pa)
             if cpp:
                 if pb > 0 and any(c for _, _, c, _ in _params(head, pa, pb, TY, al)): notes.append('%s: the parameter types are part of the symbol name in C++ (the name of the original says them) - not varied' % name)
@@ -362,29 +453,68 @@ def sweep(t, funcs, F=None, kinds=KINDS, to='both', alias=None, mdl=None):
                 for k, (s_, e_, cls, pn) in enumerate(ps):
                     if cls is None: continue
                     nsite += 1
-                    for alt in alternatives(cls, mdl, to):
-                        ch = {X: {a: _sub(X.lines[a], s_, e_, TEXT[alt])}}
+                    def ops_par(alt, k=k, s_=s_, e_=e_, cls=cls):
+                        ops = [('sub', X, a, s_, e_, TEXT[alt])]
                         for P, i, qa, qb in protos:
                             pp = _params(P.code[i].rstrip('\r'), qa, qb, TY, al)
-                            if len(pp) == len(ps) and pp[k][2] == cls: ch.setdefault(P, {})[i] = _sub(ch.get(P, {}).get(i, P.lines[i]), pp[k][0], pp[k][1], TEXT[alt])
-                        add(name, 'arg.%s' % (pn or k + 1), alt, ch, mk('param', a, pn or 'parameter %d' % (k + 1), cls, alt, X, X.lines[a], ch[X][a]))
+                            if len(pp) == len(ps) and pp[k][2] == cls: ops.append(('sub', P, i, pp[k][0], pp[k][1], TEXT[alt]))
+                        return ops
+                    site('arg.%s' % (pn or k + 1), a, cls, ops_par, 'param', pn or 'parameter %d' % (k + 1))
             else: notes.append('%s: the parameters of the definition run over several lines - not varied' % name)
         fixed = [] if cpp else None
-        for st in _sites(X, a, b, TY, al, kinds, fixed):
-            nsite += 1; i = st['line']; line = X.lines[i]
-            for alt in alternatives(st['cls'], mdl, to):
-                sp = st['split']
-                if sp is None: new = _sub(line, st['s'], st['e'], TEXT[alt])
-                else:                                        # `Q T a, b, c;` -> `Q T a; Q ALT b; Q T c;` on the same line
-                    P = sp['parts']; n = sp['n']; Q = sp['quals']; segs = []
-                    if n: segs.append('%s%s %s;' % (Q, sp['ty'], ', '.join(p for p, _, _ in P[:n])))
-                    segs.append('%s%s %s;' % (Q, TEXT[alt], P[n][0]))
-                    if n + 1 < len(P): segs.append('%s%s %s;' % (Q, sp['ty'], ', '.join(p for p, _, _ in P[n + 1:])))
-                    new = line[:sp['qs']] + ' '.join(segs) + line[sp['end'] + 1:]
-                add(name, 'L%d.%s' % (i + 1, st['what']), alt, {X: {i: new}}, mk(st['kind'], i, st['what'], st['cls'], alt, X, line, new))
+        for st in (_sites(X, a, b, TY, al, knd, fixed) if any(k in knd for k in ('local', 'cast')) else ()):
+            nsite += 1; i = st['line']; sp = st['split']
+            if sp is None: site('L%d.%s' % (i + 1, st['what']), i, st['cls'], lambda alt, st=st, i=i: [('sub', X, i, st['s'], st['e'], TEXT[alt])], st['kind'], st['what'], decl=(i, st['s']) if st['kind'] != 'cast' else None)
+            else: site('L%d.%s' % (i + 1, st['what']), i, st['cls'], lambda alt, i=i, sp=sp: [('split', X, i, sp, TEXT[alt])], st['kind'], st['what'], decl=(i, st['s']))
         if fixed: notes.append('%s: %s left alone - the address is taken (&x), in C++ the type is fixed by what takes the pointer' % (name, ', '.join(dict.fromkeys(fixed))))
-        info[asked] = dict(name=name, file=f, first=a + 1, last=b + 1, sites=nsite, variants=len(out) - n0)
-        if len(out) == n0: notes.append('%s (%s:%d-%d): no declaration of an integer type that has a partner (%s)' % (name, f, a + 1, b + 1, ', '.join(kinds)))
+        return nsite
+    done = set()
+    for asked in funcs:
+        fm = re.match(r'^([\w./+-]+\.\w+):(?!:)(.+)$', asked); only = V.file_name(F, fm.group(1)) if fm else None        # `file.c:function` - a name that several files define
+        want = fm.group(2) if only else asked; Fq = {only: F[only]} if only else F
+        name = core.src_name(t, want) if (want.startswith('_Z') or '.' in want) else want
+        pos = find(Fq, name, t)
+        if not pos and name != want: pos = find(Fq, want, t); name = want if pos else name
+        if not pos: raise SweepError('no definition of %s in %s' % (want, only or 'the sources of %s' % t))
+        f, a, b = pos; n0 = len(sites); ns = one(name, f, a, b, kinds); done.add(name)
+        info[asked] = dict(name=name, file=f, first=a + 1, last=b + 1, sites=ns, variants=0, _sites=(n0, len(sites)))
+        if ns == 0: notes.append('%s (%s:%d-%d): no declaration of an integer type that has a partner (%s)' % (name, f, a + 1, b + 1, ', '.join(kinds)))
+    if callees:
+        cs = []
+        for asked, v in list(info.items()): cs += [c for c in callees_of(t, F, Fs, v['file'], v['first'] - 1, v['last'] - 1, v['name'], int(callees), set(done) | {c[0] for c in cs})]
+        for cn, f, a, b, of in cs:
+            if cn in done: continue
+            n0 = len(sites); ns = one(cn, f, a, b, ('ret', 'param')); done.add(cn)
+            if ns: info['callee:' + cn] = dict(name=cn, file=f, first=a + 1, last=b + 1, sites=ns, variants=0, callee_of=of, _sites=(n0, len(sites)))
+        if not any(k.startswith('callee:') for k in info): notes.append('--callees: none of the functions called is defined in the same file or a header with an integer return type or parameter that has a partner')
+    # ---- one site per variant, in the order of the sites
+    for S in sites:
+        for A in S['atoms']: add('%s.%s' % (S['fn'], A['name']), [A['ops']], A['meta'])
+    # ---- combinations
+    def cname(parts):
+        return '+'.join(('%s.%s' % (S['fn'], A['name'])) if (k == 0 or S['fn'] != parts[k - 1][0]['fn']) else A['name'] for k, (S, A) in enumerate(parts))
+    def cmeta(parts):
+        ms = [A['meta'] for S, A in parts]; ch = _render([A['ops'] for S, A in parts]) or {}; X0 = Fs[ms[0]['file']]; l0 = ms[0]['line'] - 1
+        return dict(func=ms[0]['func'] if len({m['func'] for m in ms}) == 1 else '+'.join(dict.fromkeys(m['func'] for m in ms)), file=ms[0]['file'], line=ms[0]['line'], kind='combo',
+                    what='+'.join(m['what'] if m['func'] == ms[0]['func'] else '%s:%s' % (m['func'], m['what']) for m in ms), old=', '.join(m['old'] for m in ms), new=', '.join(m['new'] for m in ms),
+                    flip=any(m['flip'] for m in ms), was=ms[0]['was'], now=ch.get(X0, {}).get(l0, X0.lines[l0]).strip() + ('' if len({(m['file'], m['line']) for m in ms}) == 1 else '  (+ %d more line(s))' % (len({(m['file'], m['line']) for m in ms}) - 1)), parts=ms)
+    def combos(group, kmax):
+        for k in range(2, min(kmax, len(group)) + 1):
+            for pick in itertools.combinations(group, k):
+                if len({(S['file'], S['decl']) for S in pick if S['whole']} & {(S['file'], S['decl']) for S in pick if not S['whole'] and S['decl'] is not None}): continue      # the whole declaration and one of its variables
+                for atoms in itertools.product(*[S['atoms'] for S in pick]):
+                    parts = list(zip(pick, atoms)); add(cname(parts), [A['ops'] for A in atoms], cmeta(parts))
+    if byline:
+        lines_ = {}
+        for S in sites: lines_.setdefault((S['file'], S['line']), []).append(S)
+        for key, group in lines_.items():
+            var = [S for S in group if not S['whole']]                  # (the variables one by one cover what the whole declaration does)
+            if len(var) >= 2: combos(var, len(var))
+    if ksz >= 2: combos(sites, ksz)
+    for v in info.values():
+        v.pop('_sites', None)
+        v['variants'] = sum(1 for n, e, m in out if (m.get('parts') or [m])[0]['func'] == v['name'])
+    if modes: notes.append('combinations (--combine %s): %d of the %d variant(s) change two sites or more' % (','.join(str(m) for m in modes), sum(1 for n, e, m in out if m.get('kind') == 'combo'), len(out)))
     return dict(variants=out, notes=notes, funcs=info, model=mdl)
 
 def variants(t, funcs, **kw):

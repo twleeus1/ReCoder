@@ -269,12 +269,13 @@ def g6_diag_gate():
         assert 'force' not in src[src.find('guards.check(') - 80:src.find('guards.check(') + 60], fn + ': the diagnostic-marker check is skipped with --force'
     src = inspect.getsource(cli.p_crossport); assert 'p_apply_patch(' in src and 'force=False' in src
 
-def _fake_cc1(kind, decoy=True, slot=True):
+def _fake_cc1(kind, decoy=True, slot=True, more=()):
     """Bytes shaped like a GCC compiler proper as far as tools/expectpatch looks: an ELF / PE header with one loaded range, the names of
     the first predictors, and the predictor table {name, hitrate, flags} (kind: 'elf32' | 'elf64be' | 'pe32')."""
     import struct
     names = [b'combined', b'DS theory', b'first match', b'no prediction', b'unconditional jump', b'loop iterations', b'__builtin_expect', b'guessed loop iterations', b'continue']
     rates = [(10000, 0), (10000, 0), (10000, 0), (10000, 0), (10000, 1), (10000, 1), (9996, 1), (10000, 1), (5000, 0)]
+    for n_, h_, f_ in more: names.append(n_); rates.append((h_, f_))                       # (further entries behind `continue`)
     ps, bo = (8, '>') if kind == 'elf64be' else (4, '<'); pf = bo + ('Q' if ps == 8 else 'I')
     hdr = {'elf32': 52 + 32, 'elf64be': 64 + 56, 'pe32': 0x40 + 24 + 96 + 40}[kind]; va0 = 0x400000 + (0x1000 if kind == 'pe32' else 0)
     blob = b'\0'; at = {}
@@ -2443,7 +2444,7 @@ def g15_probe_control():
     the preprocessed CU holds a __builtin_expect; a hit rate at which the control differs from the baseline is shown in brackets
     and read nowhere: not for the best, the combinations, the verdict or the hints."""
     import sqlite3
-    t = next(iter(core.TARGETS)); fn = 'f'; ctx = _ctx(); text = '\n'.join(SAMPLE); calls = []
+    t = next(iter(core.TARGETS)); fn = 'f'; ctx = _ctx(); text = '\n'.join(SAMPLE); calls = []; shifted = []
     con = sqlite3.connect(':memory:'); con.execute('create table functions(target, cu, func, base, state)'); con.execute('insert into functions values(?,?,?,?,?)', (t, 'x', fn, fn, 'diff'))
     class TC:
         caps = dict(expect_prob=False, dumps={})
@@ -2458,6 +2459,7 @@ def g15_probe_control():
             if cond != 'a == -1': continue
             pr = (N if way == '1' else 100 - N) if N is not None else (99.96 if way == '1' else 0.04)
             d = 0 if 60 <= pr <= 80 else (30 if pr < 1 else 40)
+        if any(cond in shifted for cond, way in marks): d = 41                                      # (a marker that changes the code by itself: never the baseline, whatever the hit rate)
         if not marks and N is not None and (drift == 'all' or N in drift): d = 38                 # the function moves by itself at these hit rates
         return 'h', dict(match=5 + (d == 0), total=9, numgap=0, line=0, linebad=[], rows={}, funcs={fn: (64, 64, 'MATCH' if d == 0 else 'DIFF')}, fdiff={fn: (64, 64, d)})
     keep = (probe.db, search.resolve, core.base_dir, search.read_src, search.make_ctx, core.tc, search.evaluate, search.pool, probe.predicted, probe.foreign_expect)
@@ -2470,6 +2472,10 @@ def g15_probe_control():
         probe.predicted = lambda *a: {4: [dict(bb=2, comb=20.7, heur=[('early return', 39.0), ('call', 29.0)])]}
         # the option itself, a CU without any __builtin_expect: no control, as before
         r, txt = go('param', seen={}); assert 'control' not in r and 'unstable' not in r and r['best']['ok'] and r['verdict'] == 'probability-cause' and not any(not m_ and x for m_, x in calls), r.get('control')
+        assert all(e['reference'] for e in r['branches']) and r['marker_changes'] == [] and r['best']['reference'] and '! marker' not in txt and 'statement' not in r['best']            # the baseline comes back with every marker; nothing is measured again unless asked (verify)
+        shifted.append('a > 3'); r2, txt2 = go('param', seen={}); shifted.clear(); k_ = next(e['k'] for e in r2['branches'] if e['cond'] == 'a > 3')
+        assert r2['marker_changes'] == [k_] and [e['k'] for e in r2['branches'] if not e['reference']] == [k_] and r2['best']['ok'] and r2['best']['reference'], (r2['marker_changes'], [(e['k'], e['cond'], e['reference']) for e in r2['branches']])
+        assert '! marker: with the marker on #%d the function is the baseline at no setting of the sweep' % k_ in txt2 and '`recoder isolate %s f --grid` measures a branch with a statement marker' % t in txt2 and txt2.count('! marker: the baseline comes back at no setting') == 1, txt2
         r, txt = go('param', seen=None); assert 'control' not in r and r['best']['ok']                                 # (a CU that cannot be preprocessed: nothing is known, nothing is added)
         # the option itself, the CU holds a __builtin_expect: the control is compiled; it is stable - nothing changes
         r, txt = go('param', seen={'stdio.h': 7}); assert set(r['control']) == {str(N) for N in C.probe_probs} and 'unstable' not in r and '! control' not in txt and r['best']['ok'] and r['hints'], txt
@@ -2988,8 +2994,10 @@ def j1_scope_trees():
 def j2_call_sites_by_offset():
     """Where the bytes of a function are the same its call sites are also paired by the offset their code begins at (scopes._pair):
     that pairing names for each site the call line the original has there, whatever the order of the entries - the reading by
-    order pairs the n-th with the n-th and takes a line for another one where the order differs as well. The counts stay those
-    of the reading by order; `cmp --sites` prints the whole table of both sides (by offset for the same bytes, by order else)."""
+    order pairs the n-th with the n-th and takes a line for another one where the order differs as well. The count of such a
+    function is that of the pairing by offset (a site with another line, a site at another place, a site without a partner one
+    each; a site whose code begins elsewhere pairs with what is left by order) - the head line and the count say the same;
+    `cmp --sites` prints the whole table of both sides (by offset for the same bytes, by order else)."""
     from .. import scopes, fcmp
     I = lambda dd, idp, callee, call, ext, par=-1: (dd, idp, 'I', callee, call, 'h.h:3', ext, par)
     B = lambda dd, idp, ext, par=-1: (dd, idp, 'B', '', '', '', ext, par)
@@ -2999,21 +3007,29 @@ def j2_call_sites_by_offset():
     a = rec([I(1, 1, 'log', 'a.c:20', E(0x10, 0x18)), I(1, 1, 'log', 'a.c:21', E(0x20, 0x28)), I(1, 1, 'log', 'a.c:22', E(0x30, 0x38)), I(1, 1, 'get', 'a.c:30', E(0x40, 0x48))])
     b = rec([I(1, 1, 'log', 'a.c:20', R(0x10, 0x18)), I(1, 1, 'log', 'a.c:23', R(0x30, 0x38)), I(1, 1, 'log', 'a.c:21', R(0x20, 0x28)), I(1, 1, 'get', 'a.c:30', R(0x40, 0x48))])
     d0 = scopes.diff(a, b); d = scopes.diff(a, b, ka, kb, exact=True)
-    assert 'bysite' not in d0 and (d['calls'], d['kinds'], d['detail']) == (d0['calls'], d0['kinds'], d0['detail']) and d['dig'] != scopes.diff(a, b, ka, (7, 4), exact=True)['dig'], d      # the count and the lines by order are what they were
-    assert d['detail'] == ['call line   log  original a.c:21 | rebuilt a.c:23', 'call line   log  original a.c:22 | rebuilt a.c:21'], d['detail']                               # by order: two lines, both wrong
-    bs = d['bysite']; assert (bs['sites'], bs['paired'], bs['line'], bs['moved'], bs['only']) == ([4, 4], 4, 1, 1, [0, 0]), bs
+    assert 'bysite' not in d0 and 'by' not in d0 and (d0['calls'], d0['kinds']) == (2, ['line']) and d['dig'] != scopes.diff(a, b, ka, (7, 4), exact=True)['dig'], d0      # code that differs: the reading by order, as before
+    assert d0['detail'] == ['call line   log  original a.c:21 | rebuilt a.c:23', 'call line   log  original a.c:22 | rebuilt a.c:21'], d0['detail']                             # by order: two lines, both wrong
+    bs = d['bysite']; assert (bs['sites'], bs['paired'], bs['line'], bs['moved'], bs['only'], bs['rest'], bs['n']) == ([4, 4], 4, 1, 1, [0, 0], 0, 2), bs
+    assert (d['by'], d['calls'], d['kinds'], d['detail']) == ('offset', 2, ['line', 'order'], bs['text']), d                                                                  # the same bytes: the count is that of the pairing by offset - one line, one entry at another place
     assert bs['text'] == ['call line   log +0x30  original a.c:22 | rebuilt a.c:23', 'call moved  log +0x20 @a.c:21  original: call site 2 of 4 | rebuilt: 3 of 4'], bs['text']   # by offset: one line (the right pair), one entry at another place
     L = scopes.lines(d); assert L[0].startswith('by offset   4 of 4 call site(s) pair with the original by where their code begins') and '1 with another call line, 1 at another place' in L[0] and L[1:] == bs['text'], L
     assert scopes.lines(d, head=False) == bs['text'] + [bs['head']] and scopes.lines(d0) == d0['detail']
     # only the order differs: every call line is the original's
     c = rec([a['ents'][0], I(1, 1, 'log', 'a.c:22', R(0x30, 0x38)), I(1, 1, 'log', 'a.c:21', R(0x20, 0x28)), I(1, 1, 'get', 'a.c:30', R(0x40, 0x48))]); c['ents'][0] = I(1, 1, 'log', 'a.c:20', R(0x10, 0x18))
     x = scopes.diff(a, c, ka, kb, exact=True); assert x['bysite']['line'] == 0 and x['bysite']['moved'] == 1 and "every call line is the original's, only the order of the entries differs" in x['bysite']['head'], x['bysite']
+    assert (x['calls'], x['kinds']) == (1, ['order'])
     # a site that begins a few bytes earlier on one side pairs by the code it shares (the extent differs, the site is the same); one without code in common has no partner
     e1 = rec([I(1, 1, 'cp', 'a.c:40', E(0x10, 0x20))]); e2 = rec([I(1, 1, 'cp', 'a.c:40', R(0x14, 0x20))]); e3 = rec([I(1, 1, 'cp', 'a.c:41', R(0x50, 0x58))])
     assert scopes._pair(e1['ents'], e2['ents'], ka, kb)[0] == {0: 0} and scopes._pair(e1['ents'], e3['ents'], ka, kb)[0] == {}
     y = scopes.diff(e1, e3, ka, kb, exact=True); assert 'bysite' not in y and scopes.lines(y) == y['detail']                                                          # nothing pairs: the reading by order alone
     two = rec([I(1, 1, 'cp', 'a.c:40', E(0x10, 0x20)), I(1, 1, 'cp', 'a.c:44', E(0x60, 0x68))]); z = scopes.diff(two, rec([I(1, 1, 'cp', 'a.c:41', R(0x10, 0x20)), I(1, 1, 'cp', 'a.c:45', R(0x70, 0x78))]), ka, kb, exact=True)
-    assert z['bysite']['only'] == [1, 1] and z['bysite']['paired'] == 1 and any(l.startswith('by order') for l in scopes.lines(z)) and all(l in scopes.lines(z) for l in z['detail']), scopes.lines(z)   # not every site pairs: both readings
+    assert z['bysite']['only'] == [0, 0] and (z['bysite']['paired'], z['bysite']['rest'], z['bysite']['line'], z['calls'], z['kinds']) == (1, 1, 2, 2, ['line']), z['bysite']      # a site whose code begins elsewhere pairs with what is left by order
+    assert 'by offset   1 of 2 call site(s) pair' in z['bysite']['head'] and ', 1 more by their order' in z['bysite']['head'] and 'call line   cp +0x60 | +0x70 (paired by order: its code begins elsewhere)  original a.c:44 | rebuilt a.c:45' in z['detail'], z['detail']
+    zt = scopes.sites(two, rec([I(1, 1, 'cp', 'a.c:41', R(0x10, 0x20)), I(1, 1, 'cp', 'a.c:45', R(0x70, 0x78))]), ka, kb, exact=True); assert [(r['o'], r['r'], r['at'], r['marks']) for r in zt['rows']] == [(1, 1, [0x10, 0x10], ['line']), (2, 2, [0x60, 0x70], ['line', 'extent'])], zt['rows']
+    assert '+0x60 | +0x70' in '\n'.join(scopes.fmt_sites(zt))
+    w = scopes.diff(two, rec([I(1, 1, 'cp', 'a.c:40', R(0x10, 0x20)), I(1, 1, 'mv', 'a.c:44', R(0x70, 0x78))]), ka, kb, exact=True)                                              # ... and one that pairs with nothing is a site one side alone has: one each
+    assert (w['calls'], w['kinds'], w['bysite']['only']) == (2, ['inline'], [1, 1]) and any(l.startswith('- cp @a.c:44 +0x60') for l in w['detail']) and any(l.startswith('+ mv @a.c:44 +0x70') for l in w['detail']), w['detail']
+    assert scopes.VERSION == 4
     assert scopes._stay([1, 3, 2, 4]) in ({0, 1, 3}, {0, 2, 3}) and scopes._stay([]) == set() and scopes._stay([5, 1, 2, 3]) == {1, 2, 3}
     # the whole table: by offset (rows in the order of the original, the place in the rebuild beside it), with a block and a nested call
     n1 = rec([I(1, 1, 'put', 'a.c:12', E(0x10, 0x30)), I(2, 2, 'low', 'h.h:5', E(0x14, 0x18), 0), B(1, 0, E(0x40, 0x60)), I(2, 1, 'get', 'a.c:14', E(0x44, 0x48), 2)])
@@ -3168,10 +3184,1284 @@ def k4_wait_finds_commands_by_their_own_arguments():
     with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', '--pid', str(os.getpid()), '--interval', '0.2', '--timeout', '0.5']))
     assert r['timeout'] and r['_exit'] == 3 and r['left'] == [os.getpid()] and 'timeout after' in buf.getvalue(), r
     with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', 'no-such-command-word-xyzzy']))
-    assert r == dict(waited=r['waited'], ended=[], left=[], timeout=False) and 'nothing to wait for' in buf.getvalue()
+    assert r == dict(waited=r['waited'], ended=[], left=[], timeout=False, mine=r['mine'], skipped=[]) and 'nothing to wait for' in buf.getvalue()
 
-TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g13_probe_sweep_with_50, g14_probe_first_match, g15_probe_control, g10_line_numbers, g11_case_guard_entries, g12_case_groups_that_run_on, p1_prov_marks_and_mentions, p2_prov_counts_functions, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h14_error_reasons, h15_port_arg_count, h16_port_structure, h8_port_helpers, h9_states_of_current_sources, h20_skipped_pairs, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, h17_line_layout, h19_line_directives, h18_line_judge, h23_rows_of_functions_an_edit_does_not_touch, h24_line_directive_still_in_force_at_a_pin, h26_line_directive_judged_by_the_line_table, h27_directive_paths_stay_the_destination_s, h28_a_definition_the_carried_call_needs, k1_locks, k2_lock_waits_are_told, k3_log_options_need_a_name, k4_wait_finds_commands_by_their_own_arguments, h5_patch_names, h21_edited_copy_names, h22_evidence_comments, l1_guard_relations, l2_value_source_rules, l3_bit_tests_locals_and_computed,
-         i3_cxx_names, i10_brackets_in_comments, i4_plugin_interface, i11_container_names, i12_variants_spec_and_edits, i13_variants_rows_keep_and_names, i14_cmp_names, i15_type_sweep, i16_signs_verdicts_and_a_pool_that_survives, h25_pins_locals_and_heads, g16_probe_quick_and_progress, g17_probe_bisect, j1_scope_trees, j2_call_sites_by_offset, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts]
+def j3_variants_tell_function_order_and_lost_matches():
+    """`recoder variants` says what a variant does to the functions it does not watch: `num A→B` when the functions of a CU are
+    emitted in an order further from (or nearer to) the original's - with the functions that changed places against the baseline
+    (core.code_state order, variants._orderchg) -, and `LOST MATCH: f` in front of the cells when a function of the CU that
+    matched does not any more. A variant that is closer, or a new match, and pays with either is `mixed`: an edit in one function
+    of a large CU can move another one or push it over the inlining budget, and the table of the watched functions alone hid it."""
+    from .. import variants as V, fcmp
+    from . import demo
+    Vd = V.verdict
+    assert Vd(False, False, 0, False, -5) == 'better' and Vd(False, False, 0, False, -5, num_away=True) == 'mixed' and Vd(False, False, 0, False, -5, lost=True) == 'mixed'
+    assert Vd(False, False, 0, True, -5) == 'match' and Vd(False, False, 0, True, -5, num_away=True) == 'mixed' and Vd(False, False, 0, True, -5, lost=True) == 'mixed'      # a match gained and one lost (dcu 0): mixed
+    assert Vd(False, False, -1, False, -5, lost=True) == 'worse' and Vd(False, False, 0, False, 3, num_away=True) == 'worse' and Vd(False, False, 0, False, 0, num_away=True) == 'worse' and Vd(False, False, 0, False, 0) == 'same'      # (the watched functions as far as before and the order further: worse - it used to be `same`)
+    assert Vd(False, False, 0, False, -5, sign_away=True, num_away=True) == 'suspect' and Vd(True, False, 0, False, 0, num_away=True) == 'no-change'
+    b = dict(code=dict(order=['a', 'b', 'c', 'd', 'e'])); link = {k: k for k in 'abcde'}
+    assert V._orderchg(b, dict(code=dict(order=['a', 'b', 'c', 'd', 'e'])), link, 'x') == [] and V._orderchg(b, dict(code={}), link, 'x') is None and V._orderchg(dict(), b, link, 'x') is None
+    assert V._orderchg(b, dict(code=dict(order=['a', 'c', 'd', 'b', 'e'])), link, 'x') == [dict(func='b', cu='x', by=2)]                              # one function two places further back
+    assert V._orderchg(b, dict(code=dict(order=['e', 'a', 'b', 'c', 'd'])), link, 'x') == [dict(func='e', cu='x', by=-4)]
+    assert V._orderchg(b, dict(code=dict(order=['a', 'c.part.1', 'b', 'd', 'new'])), dict(link, c='c.part.1'), 'x') == [dict(func='b', cu='x', by=1)]      # a clone under another number is the same function; one only one side has does not count
+    if demo.have_fixtures():
+        st = core.code_state(demo.fix('util.o')); assert st['order'] and set(st['order']) == set(st['funcs']) and len(st['order']) == len(set(st['order'])), st['order']
+    assert core.CODE_VERSION >= 4 and "'|fcmp%d|code%d' % (fcmp.VERSION, core.CODE_VERSION)" in inspect.getsource(search.evaluate)                    # (a result cached without the order is compiled again)
+    cell = lambda d: dict(state='DIFF', osize=8, rsize=8, dist=d, d=d, bt=0, pool=0, rows=0, lines=0)
+    row = dict(name='v1', judge='mixed', cu={'c': [3, 4]}, dcu=0, funcs={'f': cell(3)}, drows=0, dline=0, rowchg=[], scopechg=None, moved=0, lostmatch=['g'], num=2, dnum=2,
+               order=[dict(func='h', cu='c', by=1)], other=[dict(func='k', cu='c', before='DIFF', after='DIFF', rsize=[8, 12]), dict(func='g', cu='c', before='MATCH', after='DIFF', rsize=[4, 4])])
+    res = dict(target='demo', cus=['c'], watched=['f'], base=dict(cu={'c': [3, 4]}, funcs={'f': cell(5)}, num=0), variants=[row, dict(row, name='v2', judge='better', lostmatch=[], other=[], num=0, dnum=0, order=[])], counts={'mixed': 1, 'better': 1}, jobs=3, kept=None)
+    T = V.table(res); l1 = next(l for l in T if l.lstrip().startswith('v1')); l2 = next(l for l in T if l.lstrip().startswith('v2'))
+    assert 'mixed' in l1 and 'cu 3/4   LOST MATCH: g   f DIFF d3' in l1 and 'num 0→2 (order: h +1)' in l1 and 'also changed: g MATCH->DIFF, k DIFF' in l1, l1                 # the lost match in front, and first among the others
+    assert 'num' not in l2 and 'LOST' not in l2 and 'num' not in T[1], (l2, T[1])                                                                                     # nothing is said where nothing moved
+    res['base']['num'] = 2; row2 = dict(row, name='v3', judge='better', lostmatch=[], other=[], num=0, dnum=-2, order=[dict(func='h', cu='c', by=-1)]); res['variants'] = [row2]
+    T = V.table(res); assert T[1].rstrip().endswith('num 2') and 'num 2→0 (order: h -1)' in T[2], T[1:3]                                                              # ... the baseline says its own num, a variant that brings the order back shows it
+    for k in ('lostmatch[]', 'dnum', 'order[{func, cu, by}]', 'emitted in an order further'): assert k in contracts.CONTRACTS['variants'][2], k
+    assert 'num A→B' in V.__doc__ and 'LOST MATCH' in V.__doc__
+
+def j4_jump_tables_parse_and_text():
+    """`recoder cmp --cases` (switches.py): the option, the contract and the text of a table whose case bodies stand in another
+    order in the source - the fixture test (test_fixtures f23) compares real objects."""
+    import collections
+    from .. import switches as SW, fcmp
+    ps = cli.build_parser(); assert ps.parse_args(['cmp', 'u', 'f', '--cases']).cases and not ps.parse_args(['cmp', 'u']).cases
+    assert 'cases[{at[' in contracts.CONTRACTS['cmp'][2] and 'switches.attach' in inspect.getsource(cli.p_cmp) and 'cases=' in inspect.getsource(fcmp.fmt).split('"""')[0]
+    assert SW._values([1, 2, 6]) == '1,2,6' and SW._values([3, 4, 5, 6, 9]) == '3-6,9' and SW._values([0]) == '0' and SW._values([]) == ''
+    assert SW.label(dict(values=[1, 2], default=False)) == '1,2' and SW.label(dict(values=[], default=True)) == 'default' and SW.label(dict(values=[3, 5], default=True)) == '3,5+default'
+    C = collections.Counter; assert SW.sim(C(), C()) == 1.0 and SW.sim(C(a=2, b=1), C(a=1, c=1)) == 0.25 and SW.sim(C(a=1), C(b=1)) == 0.0
+    assert SW._moved(['4', '0', '1,2,6'], ['4', '1,2,6', '0']) in (['0'], ['1,2,6']) and SW._moved(['a', 'b'], ['a', 'b']) == []
+    assert SW._pair_tables([dict(n=5, low=0), dict(n=33, low=4)], [dict(n=33, low=4), dict(n=5, low=0)]) == [(0, 1), (1, 0)]                    # the tables of a function that differs may come in another order
+    assert SW._pair_tables([dict(n=5, low=0)], [dict(n=5, low=0), dict(n=7, low=0)]) == [(0, 0), (None, 1)] and SW._pair_tables([dict(n=5, low=0)], [dict(n=6, low=0)]) == [(0, 0)]
+    side = lambda at, a, b: dict(at=at, size=16, lines=[a, b], mid=a, file='a.c', entered=[], content=['#1'], calls=[])
+    d = dict(at=[0x20, 0x24], n=[3, 3], low=[0, 0], flags=['order', 'layout'], layout=dict(orig=['2', '0', '1'], rebuilt=['2', '1', '0'], same=False),
+             order=dict(by='line', file=['a.c', 'a.c'], orig=['1', '0', '2'], rebuilt=['0', '1', '2'], first=[[10, 14, 18], [10, 14, 18]], same=False),
+             bodies=[dict(label='0', values=[0], default=False, orig=side(0x40, 14, 16), rebuilt=side(0x60, 10, 12), sim=1.0), dict(label='1', values=[1], default=False, orig=side(0x60, 10, 12), rebuilt=side(0x40, 14, 16), sim=1.0)])
+    d['text'] = SW._verdict(d); L = SW.fmt([d], full=False)
+    assert 'SOURCE ORDER differs: the case bodies of the original stand in the order 1 → 0 → 2, those of the rebuild 0 → 1 → 2' in L[0] and 'lines of a.c' in L[0] and 'at +0x20 | +0x24' in L[0], L[0]
+    assert any('case 0' in l and '+0x40 lines 14-16 | +0x60 lines 10-12' in l for l in L) and 'first lines, original: 1@10  0@14  2@18' in L[-2], L
+    assert SW.brief([d]) == 'tables 1 (source order differs, layout differs)' and SW.flags([d], False) == ['order'] and 'another order in the source in 1: f' in SW.summary({'f': [d]}) and SW.summary({}).startswith('jump tables: none')
+    same = dict(d, flags=[], order=dict(d['order'], rebuilt=['1', '0', '2'], same=True), layout=dict(orig=['a'], rebuilt=['a'], same=True)); same['text'] = SW._verdict(same)
+    assert same['text'] == 'source order as in the original (1 → 0 → 2)' and len(SW.fmt([same], full=False)) == 1 and len(SW.fmt([same], full=True)) == 3              # the rows only where something differs, or for a function asked for
+    assert 'every value leads to the same body' in SW.summary({'f': [same]})
+    res = dict(funcs=[dict(name='f', grade='match', osize=8, rsize=8, renum=False, at=None, why='', note='', unver=0, cases=[d]), dict(name='g', grade='match', osize=8, rsize=8, renum=False, at=None, why='', note='', unver=0, cases=[same])],
+               count=dict(match=2, align=0, diff=0, missing=0, extra=0, renum=0, foreign=0), unver=0)
+    T = fcmp.fmt(res, only_bad=True, cases=True); assert 'MATCH  {tables 1 (source order differs, layout differs)}' in T and 'switch 1    at +0x20 | +0x24' in T and '\ng ' not in T, T      # -q keeps a matching function whose tables differ
+    assert '{tables' not in fcmp.fmt(res) and 'g ' in fcmp.fmt(res, cases=True)
+
+def k5_wait_limit():
+    """One `recoder wait` can be limited (`[wait] limit` of the configuration, RECODER_WAIT_LIMIT): it ends with exit code 3 after
+    that many seconds whatever --timeout says, and tells to run it again - a caller that moves a long foreground command to the
+    background (an agent harness) never has a wait that goes on unseen."""
+    old = os.environ.get('RECODER_WAIT_LIMIT')
+    try:
+        os.environ['RECODER_WAIT_LIMIT'] = '0.4'; assert cli.wait_limit() == 0.4
+        ps = cli.build_parser()
+        if os.path.isdir('/proc/%d' % os.getpid()):
+            for tm in ('500', '0'):                                  # a long timeout and no timeout at all: both end at the limit
+                with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', '--pid', str(os.getpid()), '--interval', '0.2', '--timeout', tm]))
+                assert r['timeout'] and r['_exit'] == 3 and r['limit'] == 0.4 and r['waited'] < 5 and 'run the same wait again' in buf.getvalue() and 'one wait is limited to 0 s' not in buf.getvalue() and 'RECODER_WAIT_LIMIT' in buf.getvalue(), (r, buf.getvalue())
+            os.environ['RECODER_WAIT_LIMIT'] = '60'
+            with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', '--pid', str(os.getpid()), '--interval', '0.2', '--timeout', '0.4']))
+            assert r['timeout'] and 'run the same wait again' in buf.getvalue() and 'limited' not in buf.getvalue(), buf.getvalue()                 # (the timeout of the caller itself: no word about a limit)
+        os.environ['RECODER_WAIT_LIMIT'] = 'x'; assert cli.wait_limit() == 0.0
+        os.environ['RECODER_WAIT_LIMIT'] = '0'; assert cli.wait_limit() == 0.0
+    finally:
+        if old is None: os.environ.pop('RECODER_WAIT_LIMIT', None)
+        else: os.environ['RECODER_WAIT_LIMIT'] = old
+    h = inspect.getsource(cli.build_parser)
+    assert '--timeout 150' in h and 'RECODER_WAIT_LIMIT' in h and 'limit' in contracts.CONTRACTS['wait'][2] and '[wait]' in config.__doc__
+
+def m1_tables_one_side_has():
+    """`recoder cmp --cases`: a table only one side has (the other decides the switch by compares) is told with its bodies - each
+    carries that one side - and the text of it is written like any other (it raised KeyError: 'rebuilt' for a whole unit); the
+    value outside the table goes where a conditional jump falls through to, not to a branch in front of the bound compare (the
+    fixture test f24 reads real code)."""
+    from .. import switches as SW
+    side = lambda at: dict(at=at, size=16, lines=[10, 12], mid=10, file='a.c', entered=[], content=['#1', 'sink()'], calls=[])
+    for key, flag, col in (('orig', 'original only', '+0x40 lines 10-12 | -'), ('rebuilt', 'rebuilt only', '- | +0x40 lines 10-12')):
+        d = dict(at=[0x20, None] if key == 'orig' else [None, 0x20], n=[3, None] if key == 'orig' else [None, 3], low=[0, None] if key == 'orig' else [None, 0], order=None, layout=None, flags=[flag],
+                 bodies=[{'label': '0', 'values': [0], 'default': False, key: side(0x40)}, {'label': 'default', 'values': [], 'default': True, key: dict(side(0x60), entered=['0', '1'])}],
+                 text='the %s alone has this table' % ('original' if key == 'orig' else 'rebuild'))
+        L = SW.fmt([d], full=False); assert len(L) == 3 and 'values 0..2, 2 bodies' in L[0] and col in L[1].replace('   ', ' ').replace('  ', ' ') and 'case 0' in L[1], L
+        assert '2 other bodies run into it' in L[2] and SW.brief([d]) == 'tables 1 (%s)' % flag and SW.flags([d], False) == [flag] and ('a table the %s alone has in 1: f' % ('original' if key == 'orig' else 'rebuild')) in SW.summary({'f': [d]})
+    src = inspect.getsource(SW.tables); assert 'if I.cc and n + 1 < len(ins)' in src and 'kc + 1 if kc is not None' in src and "'push'" in src     # (the default: the fall-through of a conditional jump; the low value across a prologue)
+
+def m2_wait_sessions():
+    """`recoder wait <word>` looks at every recoder command of the machine, another session's too (another agent runs `recoder status`
+    as well). --mine narrows the words and --any to the commands whose environment has the same RECODER_CONTAINER_PREFIX as this
+    one; `[wait] mine` / RECODER_WAIT_MINE make that the default, --all undoes it; what is left out, or taken in from another
+    session, is said. --pid is never narrowed."""
+    ps = cli.build_parser(); a = ps.parse_args(['wait', 'status', '--mine']); assert a.mine and not a.all and ps.parse_args(['wait', 'status', '--all']).all
+    old = {k: os.environ.get(k) for k in ('RECODER_WAIT_MINE', 'RECODER_CONTAINER_PREFIX')}
+    try:
+        os.environ.pop('RECODER_WAIT_MINE', None)
+        base = cli.wait_mine(ps.parse_args(['wait', 'x']))                                  # (what the configuration of the run says)
+        os.environ['RECODER_WAIT_MINE'] = '1'; assert cli.wait_mine(ps.parse_args(['wait', 'x'])) and not cli.wait_mine(ps.parse_args(['wait', 'x', '--all']))
+        os.environ['RECODER_WAIT_MINE'] = '0'; assert not cli.wait_mine(ps.parse_args(['wait', 'x'])) and cli.wait_mine(ps.parse_args(['wait', 'x', '--mine']))
+        if not os.path.isdir('/proc/%d' % os.getpid()): return
+        assert cli.proc_session(os.getpid()) == (old['RECODER_CONTAINER_PREFIX'] or '') and cli.proc_session(2 ** 22 + 12345) is None
+        os.environ['RECODER_CONTAINER_PREFIX'] = 'k5a_'; word = 'xyzzy%d' % os.getpid()
+        # a fake recoder command (`python -c ... -m recoder status <word>`), started by a process between that is none: the child of a
+        # recoder command is one of its workers (this test may run below `recoder selftest`), and a wait leaves workers out
+        mid = 'import subprocess, sys; subprocess.call([sys.executable, "-c", "import time; time.sleep(%s)", "-m", "recoder", "status", "%s"])'
+        fake = lambda secs, pfx: subprocess.Popen([sys.executable, '-c', mid % (secs, word)], env=dict(os.environ, RECODER_CONTAINER_PREFIX=pfx))
+        started = [fake(1.5, 'k5a_'), fake(4.0, 'k5b_')]; pids = []
+        try:
+            import time
+            for _ in range(40):
+                P = {x['session']: x for x in cli.recoder_procs() if word in x['args']}
+                if {'k5a_', 'k5b_'} <= set(P): break
+                time.sleep(0.1)
+            assert {'k5a_', 'k5b_'} <= set(P) and not P['k5a_']['worker'] and not P['k5b_']['worker'], P
+            mine, other = P['k5a_']['pid'], P['k5b_']['pid']; pids = [mine, other]
+            with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', 'status', word, '--mine', '--interval', '0.2', '--timeout', '20']))
+            t = buf.getvalue(); assert r['ended'] == [mine] and r['skipped'] == [other] and r['mine'] and not r['timeout'] and cli._alive(other), (r, t)
+            assert 'not waited for (--mine: 1 matching command(s) of another session' in t and '--all waits for them too' in t, t
+            with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', 'status', word, '--all', '--interval', '0.2', '--timeout', '0.6']))      # every session: the other one is waited for, and marked
+            t = buf.getvalue(); assert r['timeout'] and r['left'] == [other] and not r['mine'] and '[another session]' in t and '--mine waits for the commands of this session only' in t, (r, t)
+            with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait']))
+            run = {x['pid']: x for x in r['running']}; assert run[other]['mine'] is False and run[other]['session'] == 'k5b_' and 'another session: RECODER_CONTAINER_PREFIX=k5b_' in buf.getvalue(), r
+        finally:
+            for q in pids:
+                try: os.kill(q, 9)
+                except OSError: pass
+            for q in started:
+                if q.poll() is None: q.kill()
+                q.wait()
+    finally:
+        for k, v in old.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+    h = inspect.getsource(cli.build_parser); assert '--mine' in h and 'RECODER_WAIT_MINE' in h and 'mine' in contracts.CONTRACTS['wait'][2] and 'mine' in config.__doc__
+
+TS_L = '''#include "util.h"
+static long pick(unsigned int n) { return n + 1; }
+int gather(int k)
+{
+\tint cnt; unsigned int buf[2]; long kind; unsigned int raw;
+\tint a, b;
+\tfd = pick(k); buf[0] = cnt; kind = buf[0]; raw = kind + helper2(k);
+\ta = b = raw;
+\treturn a + b + grab(k);
+}
+'''
+TS_LH = 'static inline int grab(int v) { return v * 2; }\nextern int helper2(int v);\n'
+
+def m3_type_sweep_combinations_and_callees():
+    """recoder variants --types --combine / --callees: the variants are built from sites, so several changes of one source line are
+    one new line - `--combine line` gives every combination of the types of the variables a line declares (what the edits of
+    `--emit` cannot be put together to: each replaces the whole line), `--combine K` every combination of up to K sites;
+    `--callees` takes the return type and the parameters of the functions called (defined in the same file or a header) into the
+    sweep. One site per variant stays what it was."""
+    from .. import variants as V, typesweep as TS
+    keep = core.TARGETS.get('zz'); core.TARGETS['zz'] = dict(cxxnames=True, cus={'codec': 'src/codec.c'})
+    try:
+        F = {'codec.c.src': TS_L, 'util.h.src': TS_LH}; ap = lambda e: V.apply_edits(F, [V._edit(x, None, 't') for x in e])
+        line = lambda G, n: G['codec.c.src'].split('\n')[n - 1]
+        one = TS.sweep('zz', ['gather'], F=F, mdl='ilp32', kinds=['local'], to='all'); n1 = [n for n, e, m in one['variants']]
+        assert len(n1) == 12 + 9 and 'gather.L5.kind.uint' in n1 and 'gather.L6.all.long' in n1 and not any('+' in n for n in n1), n1
+        sw = TS.sweep('zz', ['gather'], F=F, mdl='ilp32', kinds=['local'], to='all', combine='line'); v = {n: (e, m) for n, e, m in sw['variants']}
+        assert list(v)[:len(n1)] == n1 and {n: v[n][0] for n in n1} == {n: e for n, e, m in one['variants']}                                  # the single sites first, as without --combine
+        L5 = [n for n in v if '+' in n and 'L5.' in n]; L6 = [n for n in v if '+' in n and 'L6.' in n]
+        assert len(L5) == 243 and len(L6) == 9 and not [n for n in v if 'L5.' in n and 'L6.' in n] and not [n for n in L6 if '.all.' in n], (len(L5), len(L6))
+        grid = set()
+        for n in [x for x in v if 'L5.' in x]:
+            G, err = ap(v[n][0]); assert err is None, (n, err)
+            grid.add(line(G, 5)); assert G['codec.c.src'].count('\n') == TS_L.count('\n') and line(G, 6) == line(F, 6)
+        assert len(grid) == 4 ** 4 - 1 and line(F, 5) not in grid                                                                             # every type combination of the four variables but the one that is there
+        G, err = ap(v['gather.L5.kind.uint+L5.raw.int'][0]); assert err is None and line(G, 5) == '\tint cnt; unsigned int buf[2]; unsigned int kind; int raw;', line(G, 5)
+        G, err = ap(v['gather.L5.cnt.ulong+L5.buf.long+L5.kind.int+L5.raw.long'][0]); assert line(G, 5) == '\tunsigned long cnt; long buf[2]; int kind; long raw;', line(G, 5)
+        G, err = ap(v['gather.L6.a.long+L6.b.uint'][0]); assert line(G, 6) == '\tlong a; unsigned int b;', line(G, 6)
+        G, err = ap(v['gather.L6.a.long+L6.b.long'][0]); assert line(G, 6) == '\tlong a, b;', line(G, 6)                                    # (neighbours of one type stay one declaration)
+        m = v['gather.L5.kind.uint+L5.raw.int'][1]
+        assert m['kind'] == 'combo' and m['what'] == 'kind+raw' and m['old'] == 'long, unsigned int' and m['new'] == 'unsigned int, int' and m['flip'] and m['line'] == 5 and len(m['parts']) == 2 and m['now'].endswith('unsigned int kind; int raw;'), m
+        assert 'combo kind+raw: long, unsigned int → unsigned int, int (signedness)' in V._fmt_types(m) and any(x.startswith('combinations (--combine line): 252 of the 273') for x in sw['notes']), sw['notes']
+        # a number: every combination of up to K sites of the whole sweep - across lines too; the whole declaration never with one of its variables
+        s2 = TS.sweep('zz', ['gather'], F=F, mdl='ilp32', kinds=['local'], to='width', combine=2); v2 = {n: (e, m) for n, e, m in s2['variants']}
+        assert 'gather.L5.cnt.long+L6.a.long' in v2 and 'gather.L5.cnt.long+L5.buf.ulong' in v2 and not [n for n in v2 if 'L6.all' in n and ('L6.a.' in n or 'L6.b.' in n)], sorted(v2)[:6]
+        G, err = ap(v2['gather.L5.cnt.long+L6.a.long'][0]); assert err is None and line(G, 5).startswith('\tlong cnt; unsigned int buf[2];') and line(G, 6) == '\tlong a; int b;', (err, G and line(G, 6))
+        assert len(v2) == 7 + (6 * 5 // 2 + 6 * 1 - 0 - 2) and all(ap(e)[1] is None for e, m in v2.values()), len(v2)                       # 7 single ones; pairs of the 7 sites less the two of `all` with its own variables
+        both = TS.sweep('zz', ['gather'], F=F, mdl='ilp32', kinds=['local'], to='width', combine=['line', '2']); assert set(v2) <= {n for n, e, m in both['variants']} and 'gather.L5.cnt.long+L5.buf.ulong+L5.kind.int+L5.raw.ulong' in {n for n, e, m in both['variants']}
+        P = TS._File('x.c', 'int a, b;\nint c; long d;\n'); sp = dict(qs=0, end=8, parts=[('a', 'plain', 'a'), ('b', 'plain', 'b')], quals='', ty='int')
+        assert TS._render([[('split', P, 0, dict(sp, n=0), 'long')], [('split', P, 0, dict(sp, n=1), 'unsigned int')]])[P][0] == 'long a; unsigned int b;'
+        assert TS._render([[('sub', P, 0, 0, 3, 'long')], [('split', P, 0, dict(sp, n=1), 'long')]]) is None and TS._render([[('split', P, 0, dict(sp, n=1), 'long')], [('split', P, 0, dict(sp, n=1), 'int')]]) is None
+        assert TS._render([[('sub', P, 1, 0, 3, 'unsigned int')], [('sub', P, 1, 7, 11, 'int')]])[P][1] == 'unsigned int c; int d;'      # two stretches of one line: from the right, the columns stay true
+        # the functions called: return type and parameters of what is defined in the file or a header - not what is only declared, not their locals
+        sc = TS.sweep('zz', ['gather'], F=F, mdl='ilp32', kinds=['ret'], to='width', callees=1); vc = {n: (e, m) for n, e, m in sc['variants']}
+        assert list(vc) == ['gather.ret.long', 'pick.ret.int', 'pick.arg.n.ulong', 'grab.ret.long', 'grab.arg.v.long'], list(vc)
+        assert sc['funcs']['callee:pick']['callee_of'] == 'gather' and sc['funcs']['callee:grab']['file'] == 'util.h.src' and 'callee:helper2' not in sc['funcs'] and sc['funcs']['gather']['variants'] == 1, sc['funcs']
+        G, err = ap(vc['pick.ret.int'][0]); assert err is None and 'static int pick(unsigned int n)' in G['codec.c.src']
+        G, err = ap(vc['grab.arg.v.long'][0]); assert err is None and G['util.h.src'].startswith('static inline int grab(long v)') and G['codec.c.src'] == TS_L
+        assert not TS.sweep('zz', ['gather'], F=F, mdl='ilp32', kinds=['ret'], to='width')['funcs'].get('callee:pick')
+        sp2 = TS.sweep('zz', ['gather'], F=F, mdl='ilp32', kinds=['ret'], to='width', callees=1, combine=2); n2 = [n for n, e, m in sp2['variants']]
+        assert 'gather.ret.long+pick.ret.int' in n2 and 'pick.ret.int+arg.n.ulong' in n2 and len(n2) == 5 + 10, n2                          # (another function: its name in front; the same one: the site alone)
+        G, err = ap(dict((n, e) for n, e, m in sp2['variants'])['pick.ret.int+arg.n.ulong']); assert err is None and 'static int pick(unsigned long n)' in G['codec.c.src']
+        for bad, why in ((dict(combine='lines'), '--combine'), (dict(combine=1), '--combine'), (dict(combine='line', to='all', limit=40), '--limit')):
+            try: TS.sweep('zz', ['gather'], F=F, mdl='ilp32', kinds=['local'], **bad); raise AssertionError('accepted %r' % (bad,))
+            except TS.SweepError as e: assert why in str(e), e
+        spec = V.empty_spec(); rs = V.read_sources; V.read_sources = lambda t, srcdir=None: dict(F)
+        try:
+            V.with_types('zz', spec, ['gather'], kinds=['local'], to='sign', combine=['line'], take=['gather.L5.kind.ulong+L5.raw.int'])
+            assert len(spec['base']) == 1 and 'unsigned long kind; int raw;' in spec['base'][0]['new'] and 'gather.L5.kind.long+L5.raw.uint' in [n for n, e, x in spec['variants']], [n for n, e, x in spec['variants']][:6]
+            sp3 = V.empty_spec(); sw3 = V.with_types('zz', sp3, ['gather'], kinds=['ret'], callees=1); assert any('pick (called by gather)' in x for x in sp3['notes']), sp3['notes']
+        finally: V.read_sources = rs
+    finally:
+        if keep is None: core.TARGETS.pop('zz', None)
+        else: core.TARGETS['zz'] = keep
+    ps = cli.build_parser(); a = ps.parse_args(['variants', 'demo', '--types', 'f', '--combine', 'line,2', '--callees', '--limit', '50'])
+    assert a.combine == ['line,2'] and a.callees == 1 and a.limit == 50 and ps.parse_args(['variants', 'demo', '--types', 'f', '--callees', '2']).callees == 2 and ps.parse_args(['variants', 'demo', '--types', 'f']).callees == 0
+    try: cli.p_variants(ps.parse_args(['variants', next(iter(core.TARGETS), 'demo'), 'spec.py', '--combine', 'line'])); raise AssertionError('--combine without --types')
+    except SystemExit as e: assert '--combine belongs to --types' in str(e.code) or 'no target' in str(e.code), e.code
+    assert '--combine line' in V.__doc__ and '--callees' in V.__doc__ and 'combine' in TS.__doc__ and 'callees' in TS.__doc__
+    assert "spec['watch_named']" in inspect.getsource(cli.p_variants) and "spec.get('watch_named')" in inspect.getsource(V.run)      # (--callees: the named functions stay the watched ones - where they have a symbol)
+
+def m4_stack_frames():
+    """The stack frame of a function against the original's (frames.py): `frame A/B` - the bytes the prologue takes from sp -
+    and `slots N/M` - the sp offsets of the original that the aligned instructions pair with another offset of the rebuild; a
+    slot that only moved with a larger frame does not count. In the cells of `recoder variants` (a figure the variant changes
+    reads `308→316`), below them with --rows, and behind the grade of `recoder cmp --frames`. The fixture test f25 reads real code."""
+    from .. import frames as FR, variants as V, fcmp
+    K = lambda *ks: [(4 * i, (k,), s) for i, (k, s) in enumerate(ks)]
+    a = dict(frame=64, push=8, ins=K(('ld', 4), ('add', 36), ('st', 4), ('mov', None), ('ld', 36), ('st', 8)))
+    b = dict(frame=64, push=8, ins=K(('ld', 36), ('add', 4), ('st', 36), ('mov', None), ('ld', 4), ('st', 8)))
+    c = FR.compare(a, b); assert c == dict(frame=[64, 64], push=[8, 8], slots=2, of=3, pairs=[[4, 36, 2, 2], [36, 4, 2, 2]], unpaired=[0, 0]), c
+    assert FR.brief(c) == 'frame 64 slots 2/3' and FR.lines(c) == ['sp+4 → sp+36 (2 of 2 uses)', 'sp+36 → sp+4 (2 of 2 uses)'] and FR.compare(a, a)['slots'] == 0 and FR.brief(FR.compare(a, a)) == 'frame 64'
+    big = dict(frame=88, push=12, ins=K(('ld', 28), ('add', 60), ('st', 28), ('mov', None), ('ld', 60), ('st', 8), ('x', 16)))      # 24 bytes more: every slot above moved with the frame, the one at the bottom stayed
+    d = FR.compare(a, big); assert d['frame'] == [64, 88] and d['slots'] == 0 and d['of'] == 3 and d['unpaired'] == [0, 1] and FR.brief(d) == 'frame 64/88 push 8/12', (d, FR.brief(d))
+    assert FR.brief(d, base=c) == 'frame 64/64→88 push 8/12 slots 2→0/3' and FR.brief(c, base=c) == 'frame 64 slots 2/3' and FR.brief(None) == '' and 'not paired: 0 slot(s) only the original uses, 1 only the rebuild' in FR.lines(d)
+    assert FR.brief(dict(c, frame=[None, 64])) == 'frame -/64 slots 2/3'                                                              # (a form of the prologue that is not read)
+    cell = lambda fr, st='DIFF': dict(state=st, osize=100, rsize=104, dist=7, d=7, bt=0, pool=0, rows=0, lines=0, frame=fr['frame'], push=fr['push'], slots=fr['slots'], slots_of=fr['of'], slot_pairs=fr['pairs'], slots_unpaired=fr['unpaired'])
+    assert V._fmt_cell(cell(c)) == 'DIFF d7 bt0 100/104 frame 64 slots 2/3' and V._fmt_cell(cell(d), cell(c)).startswith('DIFF d7 bt0 100/104 frame 64/64→88 push 8/12 slots 2→0/3'), (V._fmt_cell(cell(c)), V._fmt_cell(cell(d), cell(c)))
+    assert V._frame_lines(str, 'f', cell(c)) == ['      f slots 2/3 (original → rebuild): sp+4 → sp+36 (2 of 2 uses); sp+36 → sp+4 (2 of 2 uses)'] and V._frame_lines(str, 'f', cell(c), cell(c)) == [] and V._frame_lines(str, 'f', cell(FR.compare(a, a))) == []
+    r = dict(funcs={'f': [100, 104, 'DIFF']}, fdiff={'f': [100, 104, 7, 7, 0, 0]}, frames={'f': c}); cc = V._cell(r, 'f'); assert cc['frame'] == [64, 64] and cc['slots'] == 2 and cc['slots_of'] == 3 and cc['slot_pairs'][0] == [4, 36, 2, 2], cc
+    assert 'frame' not in V._cell(dict(funcs={'f': [100, 100, 'MATCH']}, frames={'f': c}), 'f') and 'frame' not in V._cell(dict(funcs={'f': [100, 104, 'DIFF']}, fdiff={'f': [100, 104, 7, 7, 0, 0]}), 'f')
+    assert core.CODE_VERSION >= 5 and 'frames.state(core.orig(t), o' in inspect.getsource(search.evaluate) and 'slots N/M' in V.__doc__ and 'frame A/B' in V.__doc__
+    ps = cli.build_parser(); assert ps.parse_args(['cmp', 'u', '--frames']).frames and not ps.parse_args(['cmp', 'u']).frames and 'frame{frame[' in contracts.CONTRACTS['cmp'][2] and 'slots' in contracts.CONTRACTS['variants'][2]
+    res = dict(funcs=[dict(name='f', osize=8, rsize=8, grade='diff', renum=False, at=4, why='bytes', note='', unver=0, frame=c)], count=dict(match=0, align=0, diff=1, missing=0, extra=0, renum=0, foreign=0), unver=0)
+    t = fcmp.fmt(res, frames=True); assert '[frame 64 slots 2/3]' in t and 'slots (original → rebuild): sp+4 → sp+36 (2 of 2 uses)' in t and '[frame' not in fcmp.fmt(res), t
+
+def m5_lint_inlined_destructor():
+    """lint v12: `E always follows X` on one side only, where E is a destructor the other side has inlined - the inlined body of
+    ~string still calls _M_destroy on a path of its own, and every X site of that side can reach such a call - is the same
+    destructor as a call here and as its body there: grade C (`call always followed by (inlined on the other side)`), not B, so
+    it is no reason for `apply-patch` to refuse. Without that call on the other side it stays the B finding it was."""
+    from .. import lint
+    import collections
+    D, A, M = '_ZNSsD1Ev', '_ZNSs6assignEPKcj', '_ZNSs4_Rep10_M_destroyERKSaIcE'
+    def side(follow=(), mfol=(), calls=(D, A, M)):
+        c = {k: set() for k in lint.CATS}; c['inl'] = []; c['ord'] = []; c['cnt'] = collections.Counter({n: 1 for n in calls}); c['call'] = set(calls)
+        c['pkey'] = {(A, None), (D, None)}; c['follow'] = set(follow); c['mfol'] = set(mfol); c['aloc'] = set(); c['rk'] = {}; return c
+    item = ((A, None), (D, None))
+    d = lint._diff(side([item]), side([], [((A, None), M)])); assert 'follow' not in d and d['finl'] == ([item], []), d
+    d = lint._diff(side([], [((A, None), M)]), side([item])); assert 'follow' not in d and d['finl'] == ([], [item]), d                   # the other way round: the rebuild calls, the original has it inlined
+    d = lint._diff(side([item]), side([], [])); assert d.get('follow') == ([item], []) and 'finl' not in d, d                            # no _M_destroy that X can reach on the other side: the finding stays
+    other = ((A, None), ('free', None)); d = lint._diff(side([item, other], calls=(D, A, M, 'free')), side([], [((A, None), M)], calls=(D, A, M, 'free')))
+    assert d['finl'] == ([item], []) and 'follow' not in d or d.get('follow'), d                                                             # (a follower that is no such destructor is judged as before)
+    assert lint.VERSION >= 12 and lint.GRADE['finl'] == 'C' and lint.GRADE['follow'] == 'B' and 'finl' in lint.CATS and lint.INLINED[D] == M and 'inlined on the other side' in lint.CATNAME['finl']
+    assert lint.keyset(dict(finl=([item], []))) == set() and len(lint.keyset(dict(follow=([item], [])))) == 1 and lint._fmt_item('finl', item) == '%s after %s' % (D, A)
+    F = lint.Facts(); F.mayafter.add(((A, None), M)); G = F.copy(); H = lint.Facts(); H.merge(G); assert G.mayafter == F.mayafter == H.mayafter
+
+def m6_bool_results_of_callees():
+    """`recoder exec`: which callees return bool is read from the sources (declarations and definitions with the result type bool;
+    a name declared in two ways is not) and from the debug information; such a call out is answered with 0 / 1 only, unless
+    `[exec] bool_returns = false` / --no-bool-returns (test_exec e22 runs the fixture)."""
+    from .. import emulib, execcmp as X
+    T = '''bool ready(int x);
+static inline bool   quick (void) { return true; }
+int count(int x);
+bool Box::full() const { return n > 7; }
+int Box::size() const { return n; }
+   virtual bool open(const char *name) = 0;
+bool twice(int a);
+int twice(double a);
+/* bool hidden(int); */
+bool *where(bool *p);
+    return ready(3);
+    bool flag = ready(4);
+_Bool c_style(void);
+'''
+    b = emulib.bool_results(T)
+    assert b['ready'] == {True} and b['quick'] == {True} and b['count'] == {False} and b['Box::full'] == {True} and b['full'] == {True} and b['size'] == {False} and b['open'] == {True} and b['c_style'] == {True}, b
+    assert b['twice'] == {True, False} and b['where'] == {False} and 'hidden' not in b and 'flag' not in b, b
+    sg = emulib.Sigs(None, False); sg.bools = b
+    assert sg.isbool('ready') and sg.isbool('_Z5readyi') and sg.isbool('_ZNK3Box4fullEv') and sg.isbool('ready.constprop.3') and not sg.isbool('count') and not sg.isbool('twice') and not sg.isbool('_ZNK3Box4sizeEv') and not sg.isbool('nowhere')
+    sg2 = emulib.Sigs(None, False); sg2.bools = dict(b, **{'Other::full': {False}}); assert sg2.isbool('_ZNK3Box4fullEv') and not sg2.isbool('_ZNK5Other4fullEv')      # the qualified name decides where the sources have one
+    assert emulib.BOOLVALS == (0, 1) and 'bool_returns' in inspect.getsource(X.options) and 'bool_sources' in inspect.getsource(X.sigs_for) and 'boolret' in inspect.getsource(emulib.Lib.stub)
+    ps = cli.build_parser(); assert ps.parse_args(['exec', 'u', '--no-bool-returns']).no_bool_returns and not ps.parse_args(['exec', 'u']).no_bool_returns
+    assert 'bool_returns' in config.__doc__ and 'bool_calls' in contracts.CONTRACTS['exec'][2]
+
+def _fake_cc1_code(extra_pred=None, one_site=False):
+    """_fake_cc1('elf32') with code behind the table, shaped like the part of predict.c that tools/expectpatch.find_split reads: a
+    function that reads the hit-rate column of the table, and calls of it with the predictor as a constant argument on the stack -
+    "__builtin_expect" (6) with the outcome 0 and with the outcome 1, another predictor (11), and extra_pred when given."""
+    import struct
+    from ..tools import expectpatch as X
+    b = bytearray(_fake_cc1('elf32')); at = X.find(bytes(b)); tab = 0x400000 + at['offset'] - 4 - 6 * 12
+    b += b'\x90' * (-len(b) % 16); fn = len(b)
+    b += b'\x8b\x4c\x24\x08' + b'\x8b\x14\x95' + struct.pack('<I', tab + 4) + b'\xc3'                 # mov ecx, [esp+8] ; mov edx, [edx*4 + table + 4] ; ret
+    b += b'\x90' * 5
+    def call(pred, outcome):
+        nonlocal b
+        b += b'\xc7\x44\x24\x08' + struct.pack('<I', outcome) + b'\xc7\x44\x24\x04'; at_ = len(b); b += struct.pack('<I', pred) + b'\x89\x3c\x24'
+        b += b'\xe8' + struct.pack('<i', fn - (len(b) + 5)) + b'\x90\x90\x90'; return at_
+    zero = call(6, 0); one = None if one_site else call(6, 1); call(11, 1)
+    if extra_pred is not None: call(extra_pred, 1)
+    struct.pack_into('<II', b, 52 + 16, len(b), len(b))                                                  # the loaded range covers the code too
+    return bytes(b), zero, one
+
+def m7_isolate_pruning_and_marked_probability():
+    """`recoder isolate` without a compiler. Pruning: the function under test and what its text names stay, every other function
+    body goes - a plain function becomes a declaration, a member function is removed -, the lines keep their numbers,
+    preprocessor lines and pins stay; level `data` also keeps the functions that touch static data. The marker is one the
+    neutral macro leaves alone. A hit rate for the non-zero expectation alone: tools/expectpatch.find_split finds the two calls
+    that predict an expectation and a free first-match entry in front of "__builtin_expect"; the copy changes one byte of code
+    and that entry's hit rate; the plug-in turns --recoder-marked-probability=N into -B<copy>."""
+    import struct
+    from .. import isolate as IS, srctext
+    from ..tools import expectpatch as X
+    C = ('#include <stdio.h>\nstatic int counter;\nstatic int helper(int x)\n{\n    return x + 1;\n}\nint other(int a)\n{\n#if 1\n    static int memo;\n#endif\n    memo += a;\n    return memo;\n}\n'
+         'int unrelated(int a) {\n    return a * 2;   /* } */\n}\n@40\nint bump(void)\n{\n    return ++counter;\n}\nint target(int a)\n{\n    if (a > 3 && helper(a)) return 1;\n    return 0;\n}\n')
+    L = C.split('\n'); sp = IS.spans(L); assert [x[4] for x in sp] == ['helper', 'other', 'unrelated', 'bump', 'target'] and sp[2][1:4] == (14, 21, 16), sp
+    a, b = srctext.find_func(L, 'target')
+    mods, info = IS.prune({'m.c': C}, 'm.c', a, b, 'closure'); N = mods['m.c'].split('\n')
+    assert len(N) == len(L) and info['kept'] == 2 and info['stripped'] == 3 and info['functions'] == 5 and info['kept_names'] == ['helper', 'target'], info
+    assert N[2:6] == L[2:6] and N[a:b + 1] == L[a:b + 1] and N[6] == 'int other(int a)' and N[7] == ';' and N[8] == '#if 1' and N[9] == '' and N[10] == '#endif' and N[11:14] == ['', '', ''], N[:14]
+    assert N[14] == 'int unrelated(int a) ;' and N[15] == N[16] == '' and N[17] == '@40' and N[18] == 'int bump(void)' and N[19] == ';', N[14:20]
+    mods, info = IS.prune({'m.c': C}, 'm.c', a, b, 'data'); N = mods['m.c'].split('\n')                 # a function-local static, a variable of the file: those functions stay
+    assert info['kept_names'] == ['bump', 'helper', 'other', 'target'] and N[6:14] == L[6:14] and N[18:22] == L[18:22] and N[14] == 'int unrelated(int a) ;', (info, N[14])
+    assert IS.prune({'m.c': C}, 'm.c', a, b, 'unit') == ({}, dict(level='unit', functions=None, kept=None, stripped=0, kept_names=[]))
+    P = 'struct K { int a; K(); int m(int); };\nK::K() : a(1)\n{\n}\nint K::m(int x)\n{\n    return x + a;\n}\ntemplate <class T> T twice(T v)\n{\n    return v + v;\n}\nint target(int v)\n{\n    return v + 1;\n}\n'
+    LP = P.split('\n'); a2, b2 = srctext.find_func(LP, 'target'); mods, info = IS.prune({'k.cpp': P}, 'k.cpp', a2, b2, 'closure'); N = mods['k.cpp'].split('\n')
+    assert len(N) == len(LP) and N[0] == LP[0] and N[1:8] == [''] * 7 and N[8] == 'template <class T> T twice(T v)' and N[9] == ';' and N[10:12] == ['', ''] and N[12:16] == LP[12:16], N        # the members are removed, the template is declared
+    # the marker
+    from .. import probe
+    F = L[a:b + 1]; brs = probe.branches(F, 1); assert [x['cond'] for x in brs] == ['a > 3 && helper(a)', 'a > 3', 'helper(a)'], brs
+    M = IS.mark(F, [(brs[0], 1)]); assert M[2] == '    if ((__builtin_expect)(!!(a > 3 && helper(a)), 1)) return 1;' and M[:2] == F[:2] and IS.MARK not in '\n'.join(F), M[2]
+    assert IS.mark(F, [(brs[1], 1), (brs[2], 0)])[2] == '    if ((__builtin_expect)(!!(a > 3), 1) && !(__builtin_expect)(!(helper(a)), 1)) return 1;' and IS.mark(F, [(brs[0], 1), (brs[1], 1)]) is None
+    assert '__builtin_expect(' in IS.NEUTRAL and '(e)' in IS.NEUTRAL and not re.search(r'\b__builtin_expect\(', M[2])               # (the function-like macro does not touch the marker)
+    assert IS._ranges([1, 3, 5, 20, 99], [1, 3, 5, 7, 20, 50, 99]) == '1..5, 20, 99' and len(IS.PROBS) == len(set(IS.PROBS)) and all(0 < q < 100 for q in IS.PROBS)
+    res = dict(probs=[10, 50, 90], dist_now=7, marked=dict(mode='control', unstable=[10]), branches=[
+        dict(k=0, at='L5', kind='if', cond='a > b', match=[90], best=0, best_at=[90], moved=[90], errors=[], cells={}),
+        dict(k=1, at='L6', kind='for', cond='i < n', match=[], best=3, best_at=[50], moved=[50, 90], errors=[], cells={}),
+        dict(k=2, at='L7', kind='if', cond='p', match=[], best=7, best_at=[50, 90], moved=[], errors=[], cells={})])
+    t = '\n'.join(IS.table(res)); assert 'MATCH at 90' in t and 'closer: d3 at 50' in t and 'does nothing' in t and 'hit rates 10 are left out' in t, t
+    # the non-zero expectation apart
+    b, zero, one = _fake_cc1_code(); at = X.find_split(b)
+    assert (at['site'], at['zero_site'], at['spare'], at['spare_name'], at['index'], at['hitrate'], at['spare_hitrate']) == (one, zero, 5, 'loop iterations', 6, 9996, 10000), at
+    c = X.patched_split(b, 30, at); diff = [i for i in range(len(b)) if b[i] != c[i]]
+    assert len(c) == len(b) and c[one] == 5 and b[one] == 6 and c[zero] == 6 and struct.unpack_from('<i', c, at['spare_offset'])[0] == 3000 and X.find(c)['hitrate'] == 9996 and set(diff) <= {one} | set(range(at['spare_offset'], at['spare_offset'] + 4)), diff
+    b5, _, _ = _fake_cc1_code(extra_pred=5); assert X.find_split(b5)['spare'] == 4 and X.find_split(b5)['spare_name'] == 'unconditional jump'       # (an entry some call names is not free)
+    for bad, word in ((_fake_cc1_code(one_site=True)[0], 'found 1 (outcome 0)'), (_fake_cc1('elf32'), 'no instruction reads the hit-rate column'), (_fake_cc1('elf64be'), '32-bit little-endian x86 code only')):
+        try: X.find_split(bad); raise AssertionError('found the sites in: ' + word)
+        except X.ExpectPatchError as e: assert word in str(e), e
+    for pct in (0, 100):
+        try: X.patched_split(b, pct); raise AssertionError('accepted %d' % pct)
+        except X.ExpectPatchError: pass
+    d_ = _tmp('spl_')
+    try:
+        open(d_ + '/cc1', 'wb').write(b); open(d_ + '/cc1plus', 'wb').write(_fake_cc1('elf32')); w = d_ + '/w'; os.makedirs(w); T = dict(cus={'a': 'a.c', 'b': 'b.cpp'}, inc='')
+        tc = toolchain.from_config('t-split', dict(kind='local', cc='xcc', cxx='x++', caps=dict(expect_prob=False, expect_patch=[d_ + '/cc1', d_ + '/cc1plus'])))
+        assert tc.marked_mode(T, 'a') == (True, None) and tc.marked_mode(T, 'b')[0] is False and 'cc1plus' in tc.marked_mode(T, 'b')[1], (tc.marked_mode(T, 'a'), tc.marked_mode(T, 'b'))
+        assert tc.expect(T, w, 'a', '-fz --recoder-marked-probability=70') == '-fz -B%s/' % toolchain.base.EXPECT_DIR
+        cp = open('%s/%s/cc1' % (w, toolchain.base.EXPECT_DIR), 'rb').read(); assert cp[one] == 5 and struct.unpack_from('<i', cp, at['spare_offset'])[0] == 7000 and X.find(cp)['hitrate'] == 9996 and open(d_ + '/cc1', 'rb').read() == b
+        assert tc.expect(T, w, 'a', '--param builtin-expect-probability=60') == '-B%s/' % toolchain.base.EXPECT_DIR and X.find(open('%s/%s/cc1' % (w, toolchain.base.EXPECT_DIR), 'rb').read())['hitrate'] == 6000       # (the ordinary option: the one hit rate of every expectation, as before)
+        none = toolchain.from_config('t-nosplit', dict(kind='local', cc='xcc', cxx='x++')); assert none.marked_mode(T, 'a')[0] is False and 'caps.expect_patch' in none.marked_mode(T, 'a')[1]
+        try: none.expect(T, w, 'a', '--recoder-marked-probability=70'); raise AssertionError('no error without caps.expect_patch')
+        except X.ExpectPatchError as e: assert 'caps.expect_patch' in str(e)
+    finally: shutil.rmtree(d_, ignore_errors=True)
+
+def g18_branches_not_in_comments_and_over_lines():
+    """The branch list reads the code only: an `if (...)` inside a `/* */` comment (on one line, or begun on an earlier line),
+    behind `//`, in a string, on a preprocessor line or under `#if 0` is no branch, and a condition that ends on a later line is
+    one (with its operands, each on its line) - the marker goes round it across the lines, pins and comments in between stay."""
+    from .. import srctext, isolate as IS
+    L = ['int f(int a, char **v)', '{', '    if (a > 1 /* was: `if (ctx != NULL)` and', '       `if (old)` */', '@40', "        && (v[0][0] == '0' || q(v[0], \"if (x)\") == 0)) a++;   // if (dead)",
+         '#if 0', '    if (e) a--;', '#else', '    if (live) a -= 2;', '#endif', '#define CHECK(x) \\', '    if (x) return -1', '    if (r != 0) if (r != 0) LOG("x"); /* inner if(always true) */', '    while (a < 3 &&', '           v != 0) a++;',
+         '    for (i = 0; i < a; i++) { if (v[i]) a--; }', '    return a;', '}']
+    M = srctext.code_mask(L); assert [len(x) for x in M] == [len(x) for x in L] and M[3].strip() == '' and M[7].strip() == '' and M[9] == L[9] and M[12].strip() == '' and 'if' not in M[5][M[5].index('q('):] and M[4] == '   ', M
+    B = probe.branches(L, 1); got = [(b['k'], b['kind'], b['cond'], b['i'], b.get('i2')) for b in B]
+    assert got == [(0, 'if', "a > 1 && (v[0][0] == '0' || q(v[0], \"if (x)\") == 0)", 2, 5), (1, 'if&&', 'a > 1', 2, None), (2, 'if&&', "(v[0][0] == '0' || q(v[0], \"if (x)\") == 0)", 5, None), (3, 'if', 'live', 9, None),
+                   (4, 'if', 'r != 0', 13, None), (5, 'if', 'r != 0', 13, None), (6, 'while', 'a < 3 && v != 0', 14, 15), (7, 'while&&', 'a < 3', 14, None), (8, 'while&&', 'v != 0', 15, None), (9, 'for', 'i < a', 16, None), (10, 'if', 'v[i]', 16, None)], got
+    N = probe.inject(L, [(B[0], 1)]); assert N[2].startswith('    if (__builtin_expect(!!(a > 1 /* was:') and N[3] == L[3] and N[4] == '@40' and N[5].endswith('== 0)), 1)) a++;   // if (dead)') and len(N) == len(L), N[2:6]
+    N = probe.inject(L, [(B[1], 1), (B[2], 0)]); assert N[2].startswith('    if (__builtin_expect(!!(a > 1), 1) /* was:') and "&& __builtin_expect(!!((v[0][0] == '0' ||" in N[5] and N[5].count('), 0)') == 1, (N[2], N[5])
+    assert probe.inject(L, [(B[0], 1), (B[2], 0)]) is None and probe.inject(L, [(B[6], 1), (B[8], 1)]) is None                    # a whole condition and one of its operands, also across lines
+    N = IS.mark(L, [(B[6], 0)]); assert N[14] == '    while (!(__builtin_expect)(!(a < 3 &&' and N[15] == '           v != 0), 1)) a++;', N[14:16]
+    assert not list(probe.nat_dup_nested(_ctx(), dict(B[0], kind='if'))) and probe.branches(['void g(void) {', '    /* if (a) */ // if (b)', '    if (MACRO(x) { y; }', '}'], 0) == []      # (a natural form is offered for a one-line condition only; brackets a macro leaves open make no branch)
+
+def m8_isolate_grid_passes_verdicts_pairs():
+    """`recoder isolate --grid` without a compiler: the passes (the ends and the middle of the coarse list for every branch, the
+    rest of the coarse list and then the whole list only where the function is not the same at all of them - a window between
+    two coarse points is found, a branch that does nothing costs three compiles, one that moves at the very end of the list is seen), the verdict of a row (the marker is read as a
+    probability only when the marked function is the reference at some probability; else `marker changes the code`, constant
+    or not, and nothing of it counts as a match), the natural probabilities tried, the pairs (named branches whatever they do
+    alone; the branch that gets closest with every other one), the label marker, and the text with d and bt apart."""
+    from .. import isolate as IS
+    P = list(IS.PROBS); C = IS.coarse_of(P); assert C == [1, 5, 17, 30, 50, 70, 83, 95, 99] and IS.first_of(C) == [1, 50, 99] and IS.coarse_of([10, 50, 90]) == [10, 50, 90] and IS.first_of([50, 70, 83, 95]) == [50, 70, 83, 95]
+    assert IS.coarse_of([p for p in P if p >= 50]) == [50, 70, 83, 95, 99] and IS.first_of([50, 70, 83, 95, 99]) == [50, 83, 99] and len(IS.coarse_of(list(range(2, 100, 2)))) == 9
+    # ---- a session that answers from a table: branch k at probability N -> (distance, signature)
+    src = ['int f(int a, int b, int c, int d)', '{', '    if (a > 0) b++;', '    if (b > 1) c++;', '    if (c > 2) d++;', '    if (d > 3) a++;', '    if (a && b) c--;', '    return a + b + c + d;', '}']
+    brs = probe.branches(src, 1); assert [x['cond'] for x in brs] == ['a > 0', 'b > 1', 'c > 2', 'd > 3', 'a && b', 'a', 'b']
+    for x in brs: x.update(at='L%d' % (x['i'] + 1), line=x['i'] + 1)
+    def world(marked, N):
+        """What the 'compiler' gives: branch 0 does nothing; 1 has a window at 20..25 where the function matches; 2 never gives the
+        reference back but moves; 3 is one other function at every probability; 4 gets closer from 60 up; 5 + 6 match together at 91."""
+        ks = sorted(k for k, d in marked); ref = dict(dist=9, d=8, bt=1, sig='ref', same=True)
+        if ks == [0]: return ref
+        if ks == [1]: return dict(dist=0, d=0, bt=0, sig='m') if 20 <= N <= 25 else (ref if N < 20 else dict(dist=12, d=10, bt=2, sig='w'))
+        if ks == [2]: return dict(dist=7, d=7, bt=0, sig='c7') if N >= 80 else dict(dist=11, d=9, bt=2, sig='c11')
+        if ks == [3]: return dict(dist=10, d=10, bt=0, sig='k', ref_d=4)
+        if ks == [4]: return dict(dist=5, d=4, bt=1, sig='g') if N >= 60 else ref
+        if ks == [5]: return ref
+        if ks == [6]: return dict(dist=9, d=9, bt=0, sig='s') if N >= 97 else ref
+        if ks == [5, 6]: return dict(dist=0, d=0, bt=0, sig='M') if (N == 91 and all(d == 1 for k, d in marked)) else (ref if N < 97 else dict(dist=9, d=9, bt=0, sig='s'))
+        return dict(dist=9, d=8, bt=1, sig='o%s%d' % (ks, N // 40))
+    class S:
+        pruned = {}; F = {'f.c': '\n'.join(src)}; prefix = ''; root = 'root'; ref = 'ref.o'; rootkey = 'k'; extra0 = ''; opt = '-N=%d'; bad = {}; mode = 'param'; log = []
+        ctx = type('C', (), dict(fname='f.c', a=0, b=len(src) - 1))
+        def control(self, Ns): return list(Ns)
+        def job(self, root, mods=None, extra='', **kw): return dict(mods=mods, extra=extra)
+        def cpp(self, f): return False
+        def run(self, jobs, label=None, groups=None):
+            out = []
+            for j in jobs:
+                t = j['mods']['f.c'].split('\n'); marked = []
+                for x in brs:
+                    seg = t[x['i']]
+                    if 'i2' not in x and (IS.MARK + '(!!(' + x['cond'] + '), 1)') in seg: marked.append((x['k'], 1))
+                    elif 'i2' not in x and ('!' + IS.MARK + '(!(' + x['cond'] + '), 1)') in seg: marked.append((x['k'], 0))
+                marked = [m for m in marked if not (m[0] in (5, 6) and any(q[0] == 4 for q in marked))]            # (the whole condition holds the text of its operands)
+                N = int(j['extra'].split('=')[1]); r = dict(grade='diff', rsize=100, pool=0, **world(marked, N)); r['same'] = bool(r.get('same')); r['grade'] = 'match' if r['dist'] == 0 else 'diff'
+                self.log.append((tuple(marked), N)); out.append(r)
+            return out
+    s_ = S(); G = IS.Grid(s_, brs, P, C); keys = [((x['k'], 1),) for x in brs]; n = G.sweep(keys, 'grid')
+    per = {k[0][0]: len(G.R[k]) for k in keys}; assert per == {0: 3, 1: 29, 2: 29, 3: 3, 4: 29, 5: 3, 6: 29} and n == sum(per.values()) == len(s_.log), (per, n)        # 125 compiles where the whole list takes 203
+    E = {x['k']: IS.judge(G.R[((x['k'], 1),)], set(P), 9, natural=(30,) if x['k'] in (2, 3) else ()) for x in brs}
+    assert E[0]['marker'] == 'neutral' and not E[0]['moved'] and E[0]['const'] and E[0]['points'] == 3
+    assert E[1]['marker'] == 'neutral' and E[1]['match'] == [20, 25] and E[1]['best'] == 0, E[1]                                # the window between the coarse points 17 and 30
+    assert E[2]['marker'] == 'changes' and not E[2]['const'] and E[2]['match'] == [] and E[2]['with']['best'] == 7 and E[2]['with']['closer'] and E[2]['natural'] == [30] and E[2]['with']['at_natural'] == 'd9 bt2', E[2]
+    assert E[3]['marker'] == 'changes' and E[3]['const'] and E[3]['best_dbt'] == 'd10 bt0' and E[3]['with']['from_ref'] == 4 and E[2]['with']['from_ref'] is None and E[4]['marker'] == 'neutral' and E[4]['best'] == 5 and E[4]['best_dbt'] == 'd4 bt1' and E[4]['best_at'][0] == 61, (E[3], E[4])
+    assert IS.judge({50: dict(dist=3, d=3, bt=0, rsize=8, sig='a'), 70: dict(dist=4, d=4, bt=0, rsize=8, sig='b')}, {50, 70}, 9)['marker'] == 'unverified' and IS.judge({50: dict(error='x')}, {50}, 9)['marker'] == 'error'
+    a = IS.judge({50: dict(dist=0, d=0, bt=0, rsize=8, sig='a'), 70: dict(dist=4, d=4, bt=0, rsize=8, sig='b')}, {50, 70}, 9, natural=(70,)); assert a['marker'] == 'changes' and a['match'] == [] and a['with']['match'] == [50], a      # a match with a marker that is not neutral is not counted
+    # ---- the natural probabilities of the dump, by line
+    nat = {2: [dict(comb=28.0)], 6: [dict(comb=71.0), dict(comb=13.76)]}; np_ = IS.natural_of(brs, nat)
+    assert np_ == {0: [28], 4: [71, 13, 14], 5: [71], 6: [13, 14]}, np_
+    # ---- pairs
+    rows = [dict(E[x['k']], k=x['k']) for x in brs]
+    assert IS.pair_plan([r for r in rows if r['k'] in (5, 6)], 'auto', named=True) == [(5, 6, 'named')]                          # named: branch 5 does nothing alone
+    assert [p[:2] for p in IS.pair_plan(rows, 'moving')] == [(1, 4), (1, 2), (1, 6), (2, 4), (4, 6), (2, 6)]                      # the closest first; branch 2 moves the function though its marker is not neutral, 0 / 3 / 5 do not
+    lead = IS.pair_plan(rows, 'lead'); assert [p[:2] for p in lead] == [(0, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6)] and {p[2] for p in lead} == {'lead'}
+    auto = IS.pair_plan(rows, 'auto'); assert [p[2] for p in auto].count('moving') == 6 and [p[:2] for p in auto if p[2] == 'lead'] == [(0, 1), (1, 3), (1, 5)], auto
+    G2 = IS.Grid(s_, [x for x in brs if x['k'] in (5, 6)], P, C); G2.sweep([((5, 1), (6, 1)), ((5, 1), (6, 0))], 'pairs')
+    c = G2.R[((5, 1), (6, 1))]; assert len(c) == 29 and [N for N in c if c[N]['dist'] == 0] == [91], sorted(c)                 # the pair is swept like a branch: the match at 91 lies between the coarse points 83 and 95
+    assert IS.Grid(s_, brs, P, C).mods(((4, 1), (5, 1))) is None                                                                                    # a whole condition with one of its operands
+    b0 = len(s_.log); G3 = IS.Grid(s_, brs, P, C); assert G3.sweep(keys, 'grid', budget=10) == 10 and len(s_.log) == b0 + 10
+    Gf = IS.Grid(s_, brs[:1], P, C, full=True); assert Gf.sweep(keys[:1], 'grid') == 29
+    # ---- the functions a function takes in (--inlined): named in its text, defined in the sources, not called in the object
+    src2 = 'static int small(int x)\n{\n    if (x > 2) return 1;\n    return deep(x);\n}\nstatic int deep(int x) { return x ? 2 : 3; }\nstatic int big(int x)\n{\n    return x * 3;\n}\nint target(int a)\n{\n    if (small(a) && big(a)) return helper(a);\n    return 0;\n}\n'
+    fake = type('S', (), dict(F={'m.c': src2}, pruned={}, ref='r.o', fn='target', ctx=type('C', (), dict(fname='m.c', a=10, b=14, L=src2.split('\n')[10:15]))))()
+    keep = IS._calls_of; IS._calls_of = lambda o, sym: {'_ZL3bigi': 1, 'helper': 1}
+    try: got = IS.Session.inlined(fake)
+    finally: IS._calls_of = keep
+    assert got == [('small', 'm.c', 0, 4, 1), ('deep', 'm.c', 5, 5, 5)], got                                                      # big is called (its mangled name), helper is not defined here; deep comes in through small
+    # ---- progress lines (stderr of the command): the stretch, compiles done / to do, branches through, what came from the cache, time
+    said = []; keep = (IS.search.pool, IS.PROGRESS_EVERY)
+    def fake_pool(jobs, J, fn=None, tick=None):
+        out = []
+        for i, j in enumerate(jobs):
+            out.append(('k%d' % i, dict(cached=i < 2)))
+            if tick: tick(i, out[-1])
+        return out
+    IS.search.pool = fake_pool; IS.PROGRESS_EVERY = 0
+    try:
+        fs = type('S', (), dict(res=dict(jobs=0, name='f'), J=2, progress=said.append, stay=False, _pool=IS.Session._pool))(); R = IS.Session.run(fs, [1, 2, 3, 4], label='grid, pass 1 of 3', groups=['a', 'a', 'b', 'b'])
+        quiet = type('S', (), dict(res=dict(jobs=0, name='f'), J=2, progress=None, stay=False, _pool=IS.Session._pool))(); assert len(IS.Session.run(quiet, [1, 2], label='x')) == 2
+    finally: IS.search.pool, IS.PROGRESS_EVERY = keep
+    assert len(R) == 4 and fs.res['jobs'] == 4 and len(said) == 4 and said[-1].startswith('  [isolate f] grid, pass 1 of 3: 4/4 compile(s), branch 2/2 (2 from the cache), 0:00 elapsed') and 'left' not in said[-1], said
+    assert said[0].startswith('  [isolate f] grid, pass 1 of 3: 1/4 compile(s), branch 0/2 (1 from the cache), 0:00 elapsed, about 0:00 left'), said[0]
+    # ---- a marker without temporaries
+    Lc = ['int f(int a)', '{', '    if (a > 1) {', '        a++;', '    }', '    if (a == 2) a = 0;', '    if (a == 3) return -1;', '    if (a == 4) { goto out; }', '    while (a < 9 && a) a++;', '    do { a--; } while (a > 3);', '    for (;a < 5; a++) if (a) a--;', '    return a;', '}']
+    bl = probe.branches(Lc, 1); by = {x['cond']: x for x in bl}
+    assert IS.mark_label(Lc, by['a > 1'], True)[2] == '    if (a > 1) { %s: __attribute__((hot));' % (IS.LABEL % 0) and IS.mark_label(Lc, by['a == 2'], False)[5] == '    if (a == 2) %s: __attribute__((cold)) a = 0;' % (IS.LABEL % 0)
+    assert IS.mark_label(Lc, by['a == 2'], False, cpp=True)[5] == '    if (a == 2) { %s: __attribute__((cold)); a = 0; }' % (IS.LABEL % 0)
+    for c_ in ('a == 3', 'a == 4', 'a > 3', 'a < 9'): assert IS.mark_label(Lc, by[c_], True) is None, c_                         # a body that only leaves, a do-while, an operand
+    assert IS.mark_label(Lc, by['a < 5'], True)[10] == '    for (;a < 5; a++) %s: __attribute__((hot)) if (a) a--;' % (IS.LABEL % 0) and IS.mark_label(Lc, by['a < 5'], True, cpp=True) is None
+    assert len(IS.mark_label(Lc, by['a < 9 && a'], True)) == len(Lc)
+    # ---- the text
+    res = dict(probs=P, allprobs=P, dist_now=9, now='d8 bt1', marked=dict(mode='neutral'), branches=[dict(E[x['k']], k=x['k'], at=x['at'], kind=x['kind'], cond=x['cond'], errors=[], cells={}) for x in brs])
+    res['branches'][2]['label'] = dict(never=dict(grade='diff', d=8, bt=1, pool=0, dist=9, rsize=100, same=True), always=dict(grade='diff', d=5, bt=0, pool=0, dist=5, rsize=100, same=False))
+    tr = [e for e in res['branches'] if e['marker'] == 'neutral']
+    res['summary'] = dict(branches=7, trusted=len(tr), changes=[2, 3], unverified=[], match=[dict(k=1, at=[20, 25])], closer=[], with_marker_match=[], label_match=[], compiles=125)
+    res['pairs'] = dict(rows=[dict(a=5, b=6, opposite=False, why='named', match=[91], best=0, best_dbt='match', best_at=[91], points=29, alone=9, trusted=True)], jobs=58, sec=1, mode='named', pairs=1)
+    t = '\n'.join(IS.table(res))
+    for k in ('(now d8 bt1; d = instructions that differ, bt = branch targets', 'does nothing (the function is the reference at every probability tried: 3)', 'MATCH at 20..25', 'closer: d4 bt1 at 61..99',
+              'marker changes the code (structure, not probability): the reference comes back at no probability, the natural 30 % (d9 bt2) included; with the marker: best d7 bt0 at 80..99',
+              'without temporaries (a cold / hot label in the body): never taken = the reference, always taken = d5 bt0 - closer', 'marker changes the code (structure, not probability): d10 bt0 at every probability tried (3), 4 instruction(s) from the reference - the probability of this branch does nothing',
+              'read as probability: 5 of 7 branch(es)', 'marker changes the code: 2 (#2, #3)', 'MATCH: #1 at 20..25', '#5 + #6  MATCH at N = 91'): assert k in t, (k, t)
+    uv = dict(IS.judge({50: dict(dist=3, d=3, bt=0, rsize=8, sig='a'), 70: dict(dist=4, d=4, bt=0, rsize=8, sig='b')}, {50, 70}, 9), k=0, at='L9', kind='if', cond='p == 0', errors=[], cells={}, natural_p=[2])
+    t = '\n'.join(IS.table(dict(probs=[50, 70], dist_now=9, now='d9 bt0', marked=dict(mode='split'), branches=[uv])))
+    assert 'not verified (marker or probability): the reference comes back at no probability tried and the natural probability of the branch (2 %) is none of the hit rates that can be given here; with the marker: best d3 bt0 at 50' in t, t
+    assert IS._dbt(dict(dist=12, d=9, bt=2, pool=1)) == 'd9 bt2 pool1' and IS._dbt(dict(dist=0)) == 'match' and IS._hms(75) == '1:15' and IS._hms(3725) == '1:02:05'
+
+def m9_statement_marker_and_predictor_copy():
+    """The statement marker of `recoder isolate`: a statement the compiler takes a prediction from and nothing else - no
+    temporary, the condition untouched. `do { continue; } while (0);` at the head of the guarded block (the predictor
+    "continue": 50 % and combined in the table, so it says nothing as the compiler stands), or a label with the attribute hot
+    (behind the if statement where the body only leaves). A copy of the compiler proper makes the entry a first match with a
+    hit rate of its own - in the table, and in the code where the compiler carries the hit rate of a predictor it names itself
+    as a constant; one copy carries that and a patched __builtin_expect together. The probability of the branch decides the
+    hit rate by the side the statement stands on; the dump's predictions are put together exactly for the control at the
+    natural probability."""
+    import struct
+    from .. import isolate as IS
+    from ..tools import expectpatch as X
+    b = _fake_cc1('elf32'); T = X.table(b); assert [x[1] for x in T][-3:] == ['__builtin_expect', 'guessed loop iterations', 'continue'] and T[-1][2:4] == (5000, 0) and T[6][2:4] == (9996, 1), T
+    at = X.find_predict(b); assert (at['index'], at['hitrate'], at['flags'], at['code']) == (8, 5000, 0, []), at
+    c = X.patched_predict(b, 9500); T2 = X.table(c); assert T2[-1][2:4] == (9500, 1) and T2[:-1] == T[:-1] and sum(1 for i in range(len(b)) if b[i] != c[i]) <= 8 and X.find(c)['hitrate'] == 9996, T2[-1]
+    for bad in (0, 10000):
+        try: X.patched_predict(b, bad); raise AssertionError('accepted %d' % bad)
+        except X.ExpectPatchError: pass
+    try: X.find_predict(b, X.HOT_LABEL); raise AssertionError('found a hot label')
+    except X.ExpectPatchError as e: assert 'no entry "hot label"' in str(e), e
+    # a compiler that was built with optimisation: the call that predicts a hot label passes its hit rate as a constant next to the predictor's number
+    b2 = bytearray(_fake_cc1('elf32', more=((b'hot label', 8500, 0),)))
+    b2 += b'\x90' * 7 + b'\xba'; site = len(b2); b2 += struct.pack('<I', 8500) + b'\xbe' + struct.pack('<I', 9) + b'\x4c\x89\xe7\xe8\0\0\0\0'      # mov edx, 8500 ; mov esi, 9 ; mov rdi, r12 ; call
+    b2 += b'\x90' * 5 + b'\xba'; other = len(b2); b2 += struct.pack('<I', 8500) + b'\xbe' + struct.pack('<I', 3) + b'\xc3'; b2 = bytes(b2)            # the same figure with another predictor: left alone
+    at2 = X.find_predict(b2, X.HOT_LABEL); assert (at2['index'], at2['hitrate'], at2['code']) == (9, 8500, [site]), at2
+    c2 = X.patched_predict(b2, 300, X.HOT_LABEL); assert X.table(c2)[-1][2:4] == (300, 1) and struct.unpack_from('<I', c2, site)[0] == 300 and struct.unpack_from('<I', c2, other)[0] == 8500 and X.table(c2)[8][2:4] == (5000, 0)
+    d_ = _tmp('prd_')
+    try:
+        open(d_ + '/cc1', 'wb').write(b); open(d_ + '/cc1plus', 'wb').write(b2); w = d_ + '/w'; os.makedirs(w); T_ = dict(cus={'a': 'a.c', 'b': 'b.cpp'}, inc='')
+        tc = toolchain.from_config('t-pred', dict(kind='local', cc='xcc', cxx='x++', caps=dict(expect_prob=False, expect_patch=[d_ + '/cc1', d_ + '/cc1plus'])))
+        assert tc.predict_mode(T_, 'a') == ('continue', None) and tc.predict_mode(T_, 'b') == ('label', None) and tc.predictors(T_, 'a')['continue'] == (8, False) and tc.predictors(T_, 'b')['hot label'] == (9, False) and tc.predictors(T_, 'a')['loop iterations'] == (5, True)
+        ED = toolchain.base.EXPECT_DIR
+        assert tc.expect(T_, w, 'a', '-fz --recoder-predict=continue:9500') == '-fz -B%s/' % ED and X.table(open('%s/%s/cc1' % (w, ED), 'rb').read())[-1][2:4] == (9500, 1) and open(d_ + '/cc1', 'rb').read() == b
+        assert tc.expect(T_, w, 'a', '--param builtin-expect-probability=60 --recoder-predict=continue:2000') == '-B%s/' % ED                 # one copy carries both
+        cp = open('%s/%s/cc1' % (w, ED), 'rb').read(); assert X.find(cp)['hitrate'] == 6000 and X.table(cp)[-1][2:4] == (2000, 1)
+        assert tc.expect(T_, w, 'b', '--recoder-predict=hot_label:300') == '-B%s/' % ED and struct.unpack_from('<I', open('%s/%s/cc1plus' % (w, ED), 'rb').read(), site)[0] == 300
+        tp = toolchain.from_config('t-predparam', dict(kind='local', cc='xcc', cxx='x++', caps=dict(expect_prob=True, expect_patch=[d_ + '/cc1', d_ + '/cc1plus'])))
+        assert tp.expect_mode(T_, 'a')[0] == 'param' and tp.expect(T_, w, 'a', "'-Dm(e)=(e)' --param builtin-expect-probability=60 --recoder-predict=continue:2000") == "'-Dm(e)=(e)' --param builtin-expect-probability=60 -B%s/" % ED
+        cp = open('%s/%s/cc1' % (w, ED), 'rb').read(); assert X.find(cp)['hitrate'] == 9996 and X.table(cp)[-1][2:4] == (2000, 1)             # (the compiler takes --param itself: the copy carries the predictor alone)
+        forced = toolchain.from_config('t-predforce', dict(kind='local', cc='xcc', cxx='x++', caps=dict(expect_patch=[d_ + '/cc1', d_ + '/cc1plus'], predict_marker=dict(cxx='continue'))))
+        assert forced.predict_mode(T_, 'b') == ('continue', None)
+        none = toolchain.from_config('t-nopred', dict(kind='local', cc='xcc', cxx='x++')); assert none.predict_mode(T_, 'a')[0] is None and 'caps.expect_patch' in none.predict_mode(T_, 'a')[1] and none.predictors(T_, 'a') == {}
+        try: none.expect(T_, w, 'a', '--recoder-predict=continue:70'); raise AssertionError('no error without caps.expect_patch')
+        except X.ExpectPatchError as e: assert 'caps.expect_patch' in str(e)
+        open(d_ + '/cc1', 'wb').write(X.patched_predict(b, 7000))                                    # a compiler whose "continue" already says something: the statement would not be neutral
+        odd = toolchain.from_config('t-oddpred', dict(kind='local', cc='xcc', cxx='x++', caps=dict(expect_patch=[d_ + '/cc1'])))
+        assert odd.predict_mode(T_, 'a')[0] is None and 'not 50 %' in odd.predict_mode(T_, 'a')[1], odd.predict_mode(T_, 'a')
+    finally: shutil.rmtree(d_, ignore_errors=True)
+    # ---- where the statement goes
+    L = ['int f(int a, char **v)', '{', '    if (a > 1) {', '        a++;', '    }', '    if (a == 2) a = 0;', '    if (a == 3)', '        return f(1,', '              v);', '    a += 2;', '    for (i = 0; i < a; i++) if (v[i]) a--; else a++;',
+         '    while (a < 9 && v) a++;', '    do { a--; } while (a > 3);', '    if (a == 8) goto out;', 'out:', '    if (a == 9) { return 1; }', '    else a = 4;', '    if (a == 5) { break; }', '}']
+    B = {x['cond']: x for x in probe.branches(L, 1)}; P_ = IS.PREDICT
+    def one(cond, kind):
+        r = IS.mark_stmt(L, B[cond], kind, 7)
+        return None if r is None else ([x for x, y in zip(r[0], L) if x != y], r[1])
+    assert one('a > 1', 'continue') == (['    if (a > 1) { ' + P_], 'body') and one('a == 2', 'continue') == (['    if (a == 2) { %s a = 0; }' % P_], 'body')
+    assert one('a == 3', 'continue') == (['        { %s return f(1,' % P_, '              v); }'], 'body') and one('i < a', 'continue') == (['    for (i = 0; i < a; i++) { %s if (v[i]) a--; else a++; }' % P_], 'body')
+    assert one('v[i]', 'continue') == (['    for (i = 0; i < a; i++) if (v[i]) { %s a--; } else a++;' % P_], 'body') and one('a == 8', 'continue') == (['    if (a == 8) { %s goto out; }' % P_], 'body')
+    for c_ in ('a < 9', 'v', 'a > 3'): assert one(c_, 'continue') is None and one(c_, 'label') is None, c_             # operands, a do-while
+    lab = '%s: __attribute__((hot));' % (IS.STMT_LABEL % 7)
+    assert one('a > 1', 'label') == (['    if (a > 1) { ' + lab], 'body') and one('a == 2', 'label') == (['    if (a == 2) { %s a = 0; }' % lab], 'body') and one('a < 9 && v', 'label') == (['    while (a < 9 && v) { %s a++; }' % lab], 'body')
+    assert one('a == 3', 'label') == (['              v); ' + lab], 'after')                                           # the body only leaves: the label goes behind the statement (the way past the body)
+    assert one('a == 8', 'label') is None and one('a == 9', 'label') is None and one('a == 5', 'label') is None        # ... unless a label, an else or the end of the block follows
+    assert all(len(IS.mark_stmt(L, x, k)[0]) == len(L) for x in B.values() for k in ('continue', 'label') if IS.mark_stmt(L, x, k))   # no line is added
+    # ---- the function's own `continue` statements as plain jumps (they are predicted by the table entry the marker uses)
+    Lc = ['void f(int n)', '{', '    for (i = 0; i < n; i++) {', '        if (a[i]) continue;   /* continue; */', '        while (b) { if (c) continue; b--; }', '        do if (d) continue; while (e);', '        x("continue;");', '    }', '    for (;;) if (z) continue; else break;', '}']
+    Nc, nc = IS.plain_continues(Lc); c0, c1, c2, c3 = (IS.CONT_LABEL % q for q in range(4))
+    assert nc == 4 and len(Nc) == len(Lc) and Nc[3] == '        if (a[i]) goto %s;   /* continue; */' % c0 and Nc[4] == '        while (b) { if (c) goto %s; b--;  %s: ; }' % (c1, c1) and Nc[5] == '        do { if (d) goto %s; %s: ; } while (e);' % (c2, c2), Nc
+    assert Nc[6] == Lc[6] and Nc[7] == '     %s: ; }' % c0 and Nc[8] == '    for (;;) { if (z) goto %s; else break; %s: ; }' % (c3, c3) and IS.plain_continues(Lc[:2] + ['    return;', '}']) == (Lc[:2] + ['    return;', '}'], 0), Nc[6:9]
+    # ---- the hit rate by the side, the options of a setting
+    class S:
+        pruned = {}; F = {'f.c': '\n'.join(L)}; prefix = ''; root = 'r'; ref = 'ref.o'; rootkey = 'k'; extra0 = "'-DN'"; opt = '--param x=%d'; pkind = 'continue'; pbad = {}; seen = []
+        ctx = type('C', (), dict(fname='f.c', a=0, b=len(L) - 1))
+        praw = IS.Session.praw; popt = IS.Session.popt
+        def control(self, Ns): return [N for N in Ns if N != 30]
+        def pcontrol(self, raws): self.seen += raws; return [r for r in raws if r != 2000]
+        def cpp(self, f): return False
+    brs = probe.branches(L, 1); k = {x['cond']: x['k'] for x in brs}; s_ = S(); G = IS.Grid(s_, brs, [20, 30, 80], [20, 30, 80])
+    kp = ((k['a > 1'], 'p'),); assert P_ in G.mods(kp)['f.c'] and G.side[k['a > 1']] == 'body' and G.opts(kp, 25) == '--recoder-predict=continue:7500' and G.opts(kp, 47.52) == '--recoder-predict=continue:5248'
+    assert G.ok(kp, [20, 30, 80]) == [20, 30] and s_.seen == [2000, 7000, 8000]                                         # the control of the statement marker goes by the hit rate of the table entry
+    ke = ((k['a == 2'], 1),); assert G.opts(ke, 25) == "'-DN' --param x=25" and G.opts(ke, 47.52) is None and G.ok(ke, [20, 30, 80]) == [20, 80]
+    km = ((k['a > 1'], 'p'), (k['a == 2'], 0)); t_ = G.mods(km)['f.c']; assert P_ in t_ and '!%s(!(a == 2), 1)' % IS.MARK in t_ and G.opts(km, 80) == "'-DN' --param x=80 --recoder-predict=continue:2000" and G.ok(km, [20, 30, 80]) == [20]
+    assert G.mods(((k['a < 9 && v'], 'p'), (k['a < 9'], 1))) is None and G.mods(((k['a < 9'], 'p'),)) is None           # a condition with one of its operands; an operand has no place
+    s_.pkind = 'label'; G2 = IS.Grid(s_, brs, [20, 80], [20, 80]); ka = ((k['a == 3'], 'p'),); kb = ((k['a > 1'], 'p'),)
+    assert G2.mods(ka) and G2.side[k['a == 3']] == 'after' and G2.opts(ka, 20) == '--recoder-predict=hot_label:8000' and G2.opts(kb, 20) == '--recoder-predict=hot_label:2000'
+    assert G2.opts(((k['a == 3'], 'p'), (k['a > 1'], 'p')), 20) is None and G2.opts(((k['a == 3'], 'p'), (k['a > 1'], 'p')), 50) == '--recoder-predict=hot_label:5000'      # one table entry has one hit rate
+    # ---- the natural probability, exactly
+    assert IS.exact_units(dict(comb=71.0, heur=[('call', 71.0)])) == 7100 and IS.exact_units(dict(comb=2.0, heur=[('opcode values positive', 27.0), ('call', 71.0), ('loop exit', 2.0)], how='first match', ignored=[('opcode values positive', 27.0), ('call', 71.0)])) == 200
+    assert IS.exact_units(dict(comb=47.5, heur=[('opcode values positive', 27.0), ('call', 71.0)])) == 4752 and IS.exact_units(dict(comb=50.0, heur=[])) == 5000 and IS.exact_units(dict(comb=13.7, heur=[('a', 28.0), ('b', 39.0), ('c', 50.0)])) == 1370
+    rows = IS.natural_rows([dict(x, **{}) for x in brs], {2: [dict(comb=28.0, heur=[])], 11: [dict(comb=71.0, heur=[]), dict(comb=13.76, heur=[])]})
+    assert [r['comb'] for r in rows[k['a > 1']]] == [28.0] and [r['comb'] for r in rows[k['a < 9 && v']]] == [71.0, 13.76] and [r['comb'] for r in rows[k['a < 9']]] == [71.0] and [r['comb'] for r in rows[k['v']]] == [13.76]
+    assert IS._n(47.0) == 47 and IS._n(47.52) == 47.52 and IS._num('2') == 2 and IS._num('13.71') == 13.71 and IS._ranges([1, 2, 13.71, 50], [1, 2, 13.71, 50, 99]) == '1..50' and IS._ranges([13.71], [1, 13.71]) == '13.71'
+    # ---- the text: which marker a row was measured with, and where the two differ
+    res = dict(probs=[20, 80], allprobs=[20, 80], dist_now=9, now='d8 bt1', marked=dict(mode='neutral'), branches=[
+        dict(k=0, at='L3', kind='if', cond='a > 1', how='stmt', marker='neutral', const=False, same=[20], match=[80], best=0, best_at=[80], moved=[80], errors=[], cells={'20': {}, '80': {}},
+             expr=dict(marker='changes', const=False, match=[], best=5, best_dbt='d5 bt0', best_at=[20], agrees=False)),
+        dict(k=1, at='L6', kind='if||', cond='a == 2', how='expr', marker='neutral', const=True, same=[20, 80], match=[], best=9, best_at=[20, 80], moved=[], errors=[], cells={'20': {}, '80': {}}, points=2, note='no place for a statement marker (an operand guards no block of its own)'),
+        dict(k=2, at='L7', kind='if', cond='x', how=None, marker='none', const=False, same=[], match=[], best=None, best_at=[], moved=[], errors=[], cells={}, note='no place for a statement marker (a do-while)')],
+        summary=dict(branches=3, trusted=2, statement=1, changes=[], unverified=[], none=[2], match=[dict(k=0, at=[80], how='stmt')], closer=[], with_marker_match=[], label_match=[], disagree=[0], compiles=9))
+    t = '\n'.join(IS.table(res))
+    for x in ('(s = statement marker: no temporaries', ' s MATCH at 80   [the expression marker differs: marker changes the code; best d5 bt0 at 20]', ' e does nothing (the function is the reference at every probability)   [expression marker: no place for a statement marker',
+              'no marker: no place for a statement marker (a do-while)', 'no marker: 1; with the statement marker: 1', 'the two markers differ at: #0 - the statement marker is the one that leaves the function as it is'): assert x in t, (x, t)
+
+def m10_containers_that_stay():
+    """A command that compiles many times keeps one container per worker process and work directory (toolchain/containers
+    run_kept): the first compile starts it (`docker run -d --rm`, named like every container), every compile is a `docker
+    exec` into it - with the user, the working directory and the environment of the run -, a container that ended in the
+    meantime is started once more, and the containers are removed by the names noted in the directory of
+    RECODER_KEEP_CONTAINERS. Without that directory every compile is its own `docker run`, as before. The wine plug-in
+    leaves a wine server running in the container. (A stub stands in for the docker program: nothing is started.)"""
+    from ..toolchain import containers as CT
+    CT.ensure()
+    d_ = _tmp('kc_'); log = d_ + '/log'; stub = d_ + '/docker-stub'; keep = {k: os.environ.get(k) for k in (CT.ENV_PREFIX, CT.ENV_SESSION, CT.ENV_DOCKER, CT.ENV_MARK, CT.KEEP_ENV, 'PATH')}; kept0 = dict(CT._kept)
+    open(stub, 'w').write('#!/bin/sh\nfor a in "$@"; do printf "%s\\037" "$a"; done >> "$STUB_LOG"; printf "\\n" >> "$STUB_LOG"\n'
+                          'case "$1" in exec) if [ -e "$STUB_GONE" ]; then rm -f "$STUB_GONE"; echo "Error response from daemon: Container abc is not running" >&2; exit 126; fi; echo out; exit ${STUB_RC:-0} ;; esac\nexit 0\n'); os.chmod(stub, 0o755)
+    calls = lambda: [l.split('\x1f')[:-1] for l in open(log).read().split('\n') if l] if os.path.exists(log) else []
+    try:
+        kd = d_ + '/kept'; os.makedirs(kd)
+        os.environ.update({CT.ENV_DOCKER: stub, CT.ENV_PREFIX: 'job8_unit_', CT.ENV_SESSION: 's%dt2f' % os.getpid(), CT.ENV_MARK: d_ + '/mark', 'STUB_LOG': log, 'STUB_GONE': d_ + '/gone'})
+        d = toolchain.from_config('t-docker-kc', dict(kind='docker', image='img', cc='xcc', cxx='x++')); T = dict(cus={'a': 'a.c'}, inc='', mount='/m'); uid = '%d:%d' % (os.getuid(), os.getgid())
+        os.environ.pop(CT.KEEP_ENV, None); assert CT.keep_dir() is None
+        r = d.run(T, '/W', 'CMD'); c = calls(); assert len(c) == 1 and c[0][0] == 'run' and c[0][3] == '--rm' and c[0][-3:] == ['sh', '-c', 'CMD'], c          # as before: a container for the compile
+        os.unlink(log); os.environ[CT.KEEP_ENV] = kd; assert CT.keep_dir() == kd
+        r = d.run(T, '/W', 'CMD'); c = calls(); name = c[0][2]
+        assert c[0][:2] == ['run', '--name'] and CT.name_re().match(name) and c[0][3:5] == ['-d', '--rm'] and c[0][5:11] == ['-u', uid, '-v', '/W:/m', '-w', '/m'] and c[0][11:14] == ['img', 'sh', '-c'] and 'recoder-used' in c[0][14] and 'wineserver' not in c[0][14], c[0]
+        assert c[1] == ['exec', '-u', uid, '-w', '/m', name, 'sh', '-c', ': > /tmp/.recoder-used; exec "$@"', 'sh', 'sh', '-c', 'CMD'] and r.returncode == 0 and r.stdout == 'out\n', c[1]
+        assert os.listdir(kd) == ['%d.%s' % (os.getpid(), name)] and open(kd + '/' + os.listdir(kd)[0]).read() == name
+        os.environ['STUB_RC'] = '1'; r = d.run(T, '/W', 'CMD2'); c = calls(); assert len(c) == 3 and c[2][0] == 'exec' and c[2][5] == name and r.returncode == 1          # the same container; a compile error is the compiler's
+        os.environ['STUB_RC'] = '0'; r = d.run(T, '/W2', 'CMD'); c = calls(); assert len(c) == 5 and c[3][0] == 'run' and c[3][2] != name and '/W2:/m' in c[3] and c[4][5] == c[3][2]      # another work directory: its own container
+        open(d_ + '/gone', 'w').close(); r = d.run(T, '/W', 'CMD3'); c = calls()                                         # it ended in the meantime (unused for a while): started once more
+        assert [x[0] for x in c[5:]] == ['exec', 'run', 'exec'] and c[5][5] == name and c[7][5] == c[6][2] != name and r.returncode == 0 and len(os.listdir(kd)) == 3, c[5:]
+        wn = toolchain.from_config('t-wine-kc', dict(kind='wine', image='wimg', exe='c:\\tc\\{tool}.exe', volumes=['/p:/wp'], env=dict(HOME='/wp'))); os.makedirs(d_ + '/ww')
+        r = wn.run(dict(cus={'a': 'a.cpp'}, flags='-O2'), d_ + '/ww', 'g++ -O2 -c a.cpp -o out/a.o'); c = calls(); wname = c[-2][2]
+        assert c[-2][0] == 'run' and c[-2][3:5] == ['-d', '--rm'] and '-e' in c[-2] and 'HOME=/wp' in c[-2] and '/p:/wp' in c[-2] and c[-2][-1].startswith('wineserver -p'), c[-2]
+        assert c[-1][:8] == ['exec', '-u', uid, '-w', '/work', '-e', 'HOME=/wp', wname] and c[-1][-7:] == ['wine', 'c:\\tc\\g++.exe', '-O2', '-c', 'a.cpp', '-o', 'out/a.o'], c[-1]
+        os.unlink(log); names = CT.remove_kept(kd); c = calls()
+        assert len(names) == 4 and name in names and wname in names and c == [['rm', '-f'] + names] and os.listdir(kd) == [], (names, c)
+        open(kd + '/x', 'w').write('somebody-elses-container'); os.unlink(log); assert CT.remove_kept(kd) == [] and calls() == []      # only what this scheme named is removed
+    finally:
+        for k, v in keep.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+        for k in ('STUB_LOG', 'STUB_GONE', 'STUB_RC'): os.environ.pop(k, None)
+        CT._kept.clear(); CT._kept.update(kept0); shutil.rmtree(d_, ignore_errors=True)
+
+class _FakeObj:
+    """What fcmp.Body reads of an object: the bytes of one section, its mapping states and its relocations."""
+    rel = True
+    def __init__(self, data, maps, relocs=None): self.d = bytes(data); self.maps = maps; self.relocs = {0: dict(relocs or {})}
+    def read(self, sec, a, n): return self.d[a:a + n]
+    def mapstates(self, sec, start, size, default): return list(self.maps)
+    def relkeys(self, sec): return sorted(self.relocs[sec])
+
+def n1_a_jump_table_ends_where_its_literal_pool_begins():
+    """A literal pool can follow a tbb / tbh table in the same data stretch (one `$d` for both): the words of the pool are no
+    table entries. The table ends in front of the first byte a pc-relative load reads and in front of the first relocation,
+    and after K + 1 entries where `cmp rN, #K ; bhi ; tbb [pc, rN]` stands in front. A table that fills its stretch is read as before."""
+    import struct
+    from .. import fcmp
+    h = lambda *ws: b''.join(struct.pack('<H', w) for w in ws)
+    # +0 ldr r0,[pc,#12] (-> +0x10)  +2 cmp r4,#5  +4 bhi  +6 tbb [pc,r4]  +0xa six entries  +0x10 two pool words  +0x18 code
+    code = h(0x4803, 0x2c05, 0xd80a, 0xe8df, 0xf004) + bytes([7, 7, 8, 8, 9, 9]) + struct.pack('<II', 0x120, 0x12345678) + h(0x2001, 0x2002, 0x4770)
+    maps = [(0, 't'), (0x0a, 'd'), (0x18, 't')]
+    B = fcmp.Body(_FakeObj(code, maps, {0x10: (fcmp.R_ABS32, 3, None)}), 0, 0, len(code), True, 'f'); it = {x[0]: x for x in B.items}
+    assert [it[o][1:3] for o in range(0x0a, 0x10)] == [(1, 'J')] * 6 and it[0x10][1:3] == (4, 'D') and it[0x14][1:3] == (4, 'D') and it[0x18][2] == 'T' and len(B.items) == 4 + 6 + 2 + 3, B.items
+    assert B._table_bound(B.items, B.items.index(it[0x0a])) == 5 and it[0x0a][3] == 0x0a and 0x10 in B.ref and B.loads[0x10] == [0]
+    B2 = fcmp.Body(_FakeObj(code, maps), 0, 0, len(code), True, 'f')                         # a linked file: no relocation - the load alone says where the pool is
+    assert [x[:3] for x in B2.items] == [x[:3] for x in B.items]
+    c3 = h(0x4803, 0x2c07, 0xd80a, 0xe8df, 0xf004) + code[10:]                                # the bound says eight entries, the pool begins after six: the pool wins
+    B3 = fcmp.Body(_FakeObj(c3, maps), 0, 0, len(c3), True, 'f'); assert [x[:3] for x in B3.items if x[2] in 'JD'] == [x[:3] for x in B.items if x[2] in 'JD']
+    c4 = h(0x4803, 0x2c04, 0xd80a, 0xe8df, 0xf004) + bytes([7, 7, 8, 8, 9, 0]) + code[16:]    # five entries and a byte of padding in front of the pool
+    B4 = fcmp.Body(_FakeObj(c4, maps), 0, 0, len(c4), True, 'f'); i4 = {x[0]: x for x in B4.items}
+    assert [i4[o][2] for o in range(0x0a, 0x0f)] == ['J'] * 5 and i4[0x0f][1:3] == (1, 'D') and B4.items.index(i4[0x0f]) in B4.pad and i4[0x10][1:3] == (4, 'D'), B4.items
+    c5 = h(0x2000, 0x2c05, 0xd80a, 0xe8df, 0xf004) + bytes([7, 7, 8, 8, 9, 9, 10, 10]) + h(0x2001, 0x2002, 0x4770, 0x4770)      # nothing loads from the stretch: every byte of it is an entry, as before
+    B5 = fcmp.Body(_FakeObj(c5, [(0, 't'), (0x0a, 'd'), (0x12, 't')]), 0, 0, len(c5), True, 'f'); assert [x[2] for x in B5.items].count('J') == 8 and not any(x[2] == 'D' for x in B5.items)
+    # tbh: entries of two bytes; cmp.w / bhi.w in front
+    c6 = h(0x4804, 0xf1b4, 0x0f02, 0xf200, 0x8008, 0xe8df, 0xf014) + h(9, 9, 10) + struct.pack('<I', 0xcafe0000) + h(0x2001, 0x2002, 0x4770)
+    B6 = fcmp.Body(_FakeObj(c6, [(0, 't'), (0x0e, 'd'), (0x18, 't')]), 0, 0, len(c6), True, 'f'); i6 = {x[0]: x for x in B6.items}
+    assert [i6[o][1:3] for o in (0x0e, 0x10, 0x12)] == [(2, 'J')] * 3 and i6[0x14][1:3] == (4, 'D') and B6._table_bound(B6.items, B6.items.index(i6[0x0e])) == 2, B6.items
+    assert fcmp.VERSION >= 6 and 'anchor_same' in inspect.getsource(fcmp.Pair.match_target)   # (an anchor outside its section: by the objects it can reach - the project tests hold a real one)
+
+def n2_link_layout_figures_and_what_moves_away():
+    """layout.py: the figures of a linked file (`.text`, filesz / memsz of the LOAD segments, the offset of the later ones, the
+    size), compared with the original and with the build before - away / closer -, the order of the functions, and the gate of
+    the apply path on them (cli._layout_check; rejected before the backup)."""
+    from .. import layout as LY, cli
+    from . import demo
+    mk = lambda text, rx, rwoff, size, sha='s': dict(size=size, sha=sha, elf=True, type='ET_DYN', sections={'.text': [0x56c8, text], '.rodata': [0, 0x25bc]},
+                                                     loads=[dict(name='RX', offset=0, vaddr=0, filesz=rx, memsz=rx), dict(name='RW', offset=rwoff, vaddr=0x24c40, filesz=0x37efe8, memsz=0x37f834)])
+    O = mk(0x148a4, 0x1cbfc, 0x1cc40, 3811573, 'o'); B = mk(0x148a4, 0x1cbfc, 0x1cc40, 3811573, 'b'); A = mk(0x148ac, 0x1cc04, 0x1cc40, 3811573, 'a')
+    assert list(LY.measures(O)) == ['.text', 'RX filesz', 'RX memsz', 'RW offset', 'RW filesz', 'RW memsz', 'size']
+    c = LY.compare(O, B, A); assert c['away'] == ['.text', 'RX filesz', 'RX memsz'] and c['closer'] == [] and c['changed'] == c['away'] and not c['equal'] and not c['sections']
+    assert LY.away_text(c) == '.text 0x148a4 -> 0x148ac (original 0x148a4), RX filesz 0x1cbfc -> 0x1cc04 (original 0x1cbfc), RX memsz 0x1cbfc -> 0x1cc04 (original 0x1cbfc)'
+    assert LY.cell(c['rows'][0]) == '.text 0x148ac (original 0x148a4, +8; before 0x148a4: AWAY)' and LY.cell(c['rows'][-1]) == 'size 3811573 ='
+    c2 = LY.compare(O, A, B); assert c2['closer'] == c['away'] and not c2['away'] and c2['equal'] and LY.compare(O, None, A)['away'] == [] and 'before 0x148ac: closer' in LY.cell(c2['rows'][0]) and LY.cell(c2['rows'][0], False) == '.text 0x148a4 ='
+    far = mk(0x14890, 0x1cbe8, 0x1cc40, 3811573); assert LY.compare(O, far, mk(0x148b8, 0x1cc10, 0x1cc40, 3811573))['away'] == [] and LY.compare(O, far, mk(0x148bc, 0x1cc14, 0x1cc40, 3811573))['away'] == ['.text', 'RX filesz', 'RX memsz']      # as far on the other side is not away, further is
+    A2 = mk(0x148a4, 0x1cbfc, 0x1dc40, 3815669); A2['sections']['.rodata'][1] = 0x25c0; c3 = LY.compare(O, B, A2)
+    assert c3['away'] == ['RW offset', 'size'] and c3['sections'] == [dict(name='.rodata', orig=0x25bc, before=0x25bc, after=0x25c0)]
+    assert LY._lis([0, 1, 5, 2, 3, 4]) == {0, 1, 3, 4, 5} and LY._lis([]) == set() and len(LY._lis([3, 2, 1])) == 1
+    if demo.have_fixtures():
+        L = LY.read(demo.fix('util.o')); m = LY.measures(L); assert L['elf'] and L['type'] == 'ET_REL' and not L['loads'] and m['.text'] > 0 and m['size'] == os.path.getsize(demo.fix('util.o')) and len(L['sha']) == 64
+        od = LY.order(demo.fix('util.o'), demo.fix('util.o')); assert od['same'] and od['funcs'] > 0 and LY.unwind(demo.fix('util.o'), demo.fix('util.o')) is None
+    # the gate of the apply path: printed, named, and in front of the backup
+    said = []; keep = cli._ORIG_LAYOUT.get('t?'); cli._ORIG_LAYOUT['t?'] = O
+    try:
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): r = cli._layout_check('t?', dict(layout=B, num={'a': 2}), dict(layout=A, num={'a': 2}))
+        t_ = buf.getvalue()
+        assert r['known'] and r['away'] == ['.text', 'RX filesz', 'RX memsz'] and r['sha'] == ['b', 'a', 'o'] and '! LINK REGRESSION: the edit moves .text, RX filesz, RX memsz away from the original' in t_ and 'sha256 b -> a (original o)' in t_, t_
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): r = cli._layout_check('t?', dict(layout=B), dict(layout=B))
+        assert r['away'] == [] and r['equal'] and 'LINK REGRESSION' not in buf.getvalue() and '.text 0x148a4 =' in buf.getvalue()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): r = cli._layout_check('t?', dict(layout_error='x'), dict(layout=B))
+        assert not r['known'] and r['away'] == []
+    finally:
+        if keep is None: cli._ORIG_LAYOUT.pop('t?', None)
+    for fn in ('p_apply', 'p_apply_patch'):
+        src = inspect.getsource(getattr(cli, fn)); assert '_layout_check(' in src and "'layout-regressed'" in src and 0 < src.find("'layout-regressed'") < src.find('search.backup('), fn
+    assert "'manual-rejected:layout'" in inspect.getsource(cli.p_apply_patch) and 'layout_away' in inspect.getsource(cli.p_apply_patch)
+    for k in ('layout-regressed', 'layout{known, rows'): assert k in contracts.CONTRACTS['apply-patch'][2], k
+
+def n3_variants_link_check_and_num_labels():
+    """`recoder variants`: a variant that looks like progress is built whole and its linked file compared (link_check): one that
+    moves `.text` away from the original is mixed and says LINK AWAY in front of its cells; the num of the table is that of the
+    compiled CUs and says so; the mode of the link check is not lost to the symbol pairing of the same name inside run()."""
+    from .. import variants as V, layout as LY
+    Vd = V.verdict
+    assert Vd(False, False, 0, False, -5, link_away=True) == 'mixed' and Vd(False, False, 0, True, -5, link_away=True) == 'mixed' and Vd(False, False, 0, False, -5, sign_away=True, link_away=True) == 'suspect'
+    assert Vd(False, False, 0, False, 3, link_away=True) == 'worse' and Vd(True, False, 0, False, 0, link_away=True) == 'no-change' and Vd(False, False, 0, False, -5) == 'better'
+    mk = lambda text, size=100: dict(size=size, sha='s%x' % text, elf=True, sections={'.text': [0, text]}, loads=[dict(name='RX', offset=0, vaddr=0, filesz=text + 0x100, memsz=text + 0x100)])
+    O = mk(0x40); vargs = (False, False, 0, False, -5, False, False, False, False, False)
+    rows = [dict(name='a', judge='better', _mods={'f': '1'}, _vargs=vargs), dict(name='b', judge='better', _mods={'f': '2'}, _vargs=vargs), dict(name='c', judge='same', _mods={'f': '3'}, _vargs=vargs),
+            dict(name='d', judge='match', _mods={'f': '4'}, _vargs=(False, False, 1, True, -9, False, False, False, False, False)), dict(name='e', judge='error', why='x')]
+    base = dict(num=1); asked = []; said = []; keep = (V.search.link_states, LY.read)
+    def fake(t, jobs, J=1, tick=None):
+        asked.append([m.get('f') for m in jobs]); out = []
+        for k, m in enumerate(jobs):
+            if tick: tick(k)
+            out.append(dict(size=100, identical=m.get('f') == '4', layout=mk({None: 0x38, '1': 0x3c, '2': 0x30, '4': 0x40}[m.get('f')]), num={'x': 1, 'y': 2}, numgap=3 + (m.get('f') == '2')))
+        return out
+    tn = next(iter(core.TARGETS))                                                       # (any target: its original is not read - the layouts are the ones above)
+    try:
+        V.search.link_states = fake; LY.read = lambda p, digest=True: O; notes = []
+        V.link_check(tn, rows, base, 'auto', 2, notes, said.append)
+        assert asked == [[None, '1', '2', '4']] and not notes and base['num_all'] == 3 and base['link']['rows'][0]['after'] == 0x38 and not base['link']['equal']      # the candidates only (not `same`, not the error), next to the current sources
+        a, b, c, d = rows[:4]
+        assert a['judge'] == 'better' and a['link']['closer'] == ['.text', 'RX filesz', 'RX memsz'] and 'link_away' not in a
+        assert b['judge'] == 'mixed' and b['judge_unlinked'] == 'better' and b['link_away'] == ['.text', 'RX filesz', 'RX memsz'] and b['link']['dnum'] == 1 and 'link' not in c
+        assert d['judge'] == 'match' and d['link']['identical'] and d['link']['equal']
+        assert any('link check: 3 variant(s) judged match / better and the current sources' in s for s in said) and any('build(s)' in s and 'left' in s for s in said), said
+        assert V._link_tail(b)[0].startswith('   LINK AWAY: .text 0x38 -> 0x30 (original 0x40)') and 'num(all CUs) 3→4' in V._link_tail(b)[1] and V._link_tail(d) == ('', '   link: IDENTICAL to the original') and V._link_tail(c) == ('', '')
+        assert V._link_tail(a)[1].startswith('   link: .text 0x3c (original 0x40, -4; before 0x38: closer)')
+        asked.clear(); r2 = [dict(name='z', judge='worse', _mods={'f': '2'}, _vargs=(False, False, 0, False, 3, False, False, False, False, False))]; V.link_check(tn,r2, dict(), 'auto', 1, []); assert asked == [] and 'link' not in r2[0]      # nothing qualifies: nothing is built
+        V.link_check(tn,r2, dict(), 'all', 1, []); assert asked == [[None, '2']] and r2[0]['judge'] == 'worse' and r2[0]['link_away']
+        asked.clear(); V.link_check(tn,[dict(rows[0], judge='better')], dict(), 'none', 1, []); assert asked == []
+        V.search.link_states = lambda *a_, **k: [dict(error='no product: ld failed')] * 2; notes = []; r3 = [dict(name='q', judge='better', _mods={'f': '1'}, _vargs=vargs)]
+        V.link_check(tn,r3, dict(), 'auto', 1, notes); assert r3[0]['judge'] == 'better' and 'link' not in r3[0] and 'do not build to a linked ELF file' in notes[0], notes
+    finally: V.search.link_states, LY.read = keep
+    src = inspect.getsource(V.run); assert 'link_mode = link' in src and 'link_check(t, live, baserow, link_mode,' in src and src.count('link = search.relink(') == 1      # (the parameter is read before the pairing takes the name)
+    assert "'--link'" in inspect.getsource(cli.build_parser) and '--link' in cli.VARIANT_FLAGS and 'LINK AWAY' in V.__doc__ and 'num(all CUs)' in V.__doc__
+    for k in ('link{rows', 'link_away[]', 'judge_unlinked', 'num_all'): assert k in contracts.CONTRACTS['variants'][2], k
+
+def n4_isolate_says_what_it_is_at():
+    """`recoder isolate`: the plan of a grid before it starts (branches, compiles of the first pass, the most the later passes
+    can take, the time at the pace of a compile), a line when a long stretch begins, done / total with elapsed, left and the
+    count of the whole run every PROGRESS_EVERY seconds, and a heartbeat when nothing was said for HEARTBEAT seconds."""
+    import time
+    from .. import isolate as IS
+    L = IS.plan_lines('f', 646, 3, 9, 29, False, 3.3, 2)
+    assert len(L) == 2 and 'grid plan: 646 branch(es); pass 1: 1938 compile(s) (3 probabilities each), about 53:18' in L[0] and 'up to 16796 more' in L[0] and 'at most about 7:41:53' in L[0] and '-j 2' in L[0] and '--branch LIST' in L[1], L
+    L = IS.plan_lines('f', 4, 3, 9, 9, True, 2.0, 4); assert len(L) == 1 and '4 branch(es) x 9 probabilities = 36 compile(s), about 0:18 at 2.0 s a compile with -j 4' in L[0], L
+    assert 'about' not in IS.plan_lines('f', 4, 3, 9, 29, False, None, 4)[0] and '232 compile(s)' in IS.plan_lines('f', 4, 3, 9, 29, True, None, 4, both=True)[0]
+    S = IS.Session.__new__(IS.Session); said = []; now = time.time()
+    S.progress = said.append; S.res = dict(name='f', jobs=0); S.J = 2; S.t0 = now - 100; S.ndone = 7; S.nhit = 0; S.csec = 2.0; S.phase = 'placing the markers of 646 branch(es)'; S.cur = None; S.last_said = S.last_result = now - 70; S._beat = S._beat_stop = None
+    b = S.beat_line(now); assert 'still running - placing the markers of 646 branch(es); 7 compile(s) done in all, 1:40 elapsed, the last result 1:10 ago' in b and 'a compile takes about 2.0 s here, -j 2' in b, b
+    S.cur = dict(label='grid, pass 1 of 3 (1, 50, 99 %)', n=10, N=40, t0=now - 20); b = S.beat_line(now); assert 'grid, pass 1 of 3 (1, 50, 99 %): 10/40 compile(s), about 1:00 left' in b, b
+    S.cur = dict(label='control', n=0, N=40, t0=now - 20); assert 'control: 0/40 compile(s), about 0:40 left' in S.beat_line(now)                      # nothing came back yet: at the pace so far
+    S.cur = None; keep = IS.PROGRESS_EVERY
+    def pool(jobs, tick=None):                                                               # (the compiles: each takes 'a second' of a clock that is moved by hand)
+        out = []
+        for i, j in enumerate(jobs):
+            r = ('k%d' % i, dict(sec=6.0, cached=(i == 1))); out.append(r); S._clock[0] += 6
+            if tick: tick(i, r)
+        return out
+    S._pool = pool; S._clock = [now]; real = time.time; S.csec = 4.0
+    try:
+        IS.PROGRESS_EVERY = 10; time.time = lambda: S._clock[0]
+        R = S.run([dict(i=k) for k in range(6)], label='grid, pass 1 of 3', groups=[0, 0, 0, 1, 1, 1])
+    finally: time.time = real; IS.PROGRESS_EVERY = keep
+    assert len(R) == 6 and S.ndone == 13 and S.nhit == 1 and S.cur is None and S.res['jobs'] == 6 and 4.0 < S.csec < 6.0
+    assert said[0].startswith('  [isolate f] grid, pass 1 of 3: 6 compile(s) to do for 2 branch(es), about 0:12 at 4.0 s a compile with -j 2') and 'so far 7 compile(s), 1:40 elapsed' in said[0], said[0]
+    assert len(said) == 4 and '2/6 compile(s), branch 0/2 (1 from the cache), 0:12 elapsed, about 0:24 left; run: 9 compile(s), 1:52' in said[1] and '6/6 compile(s), branch 2/2 (1 from the cache), 0:36 elapsed; run: 13 compile(s), 2:16' in said[3], said[1:]
+    said.clear(); S._clock = [now]; R = S.run([dict(i=0)]); assert said == [] and S.ndone == 14                                                       # a single compile without a label: counted, not announced
+    src = inspect.getsource(IS.run); assert 'plan_lines(' in src and "S.at('the reference compile" in src and "S.at('the grid of" in src
+    assert IS.HEARTBEAT >= 3 * IS.PROGRESS_EVERY and '_beat_stop.set()' in inspect.getsource(IS.Session.close) and 'progress=say' in inspect.getsource(cli.p_isolate)
+    S2 = IS.Session.__new__(IS.Session); out2 = []; S2.progress = out2.append; S2.res = dict(name='g', jobs=0); S2.J = 1; S2.t0 = time.time() - 5; S2.ndone = 0; S2.nhit = 0; S2.csec = None; S2.phase = 'x'; S2.cur = None; S2._beat = S2._beat_stop = None
+    S2.last_said = S2.last_result = time.time() - 2 * IS.HEARTBEAT; keepb = IS.HEARTBEAT
+    try:
+        IS.HEARTBEAT = 0.2; S2.last_said = time.time() - 1; S2.at('the profile dump'); deadline = time.time() + 5
+        while not out2 and time.time() < deadline: time.sleep(0.05)
+    finally:
+        IS.HEARTBEAT = keepb
+        if S2._beat_stop is not None: S2._beat_stop.set()
+    assert out2 and 'still running - the profile dump' in out2[0], out2                                                                                # the heartbeat thread speaks by itself
+
+def n5_status_names_the_linked_file_and_the_num():
+    """`recoder status -v`: a line per unit for the linked file - SHA-256 next to the original's, the layout figures, the order
+    of the functions, the unwind tables, the num as apply-patch counts it -, and a warning when a figure is further from the
+    original than in the previous record; the num of the apply path says what it sums."""
+    from .. import status as ST, layout as LY
+    import io, contextlib
+    rows = [dict(name='.text', orig=0x40, before=None, after=0x48, away=False, closer=False), dict(name='size', orig=100, before=None, after=100, away=False, closer=False)]
+    lk = dict(sha='a' * 64, orig_sha='b' * 64, size=100, identical=False, rows=rows, sections=[dict(name='.ARM.extab', orig=0x10, before=None, after=0x18)], m={'.text': 0x48, 'size': 100}, o={'.text': 0x40, 'size': 100},
+              order=dict(funcs=12, moved=2, first=[dict(func='f', by=-1), dict(func='g', by=3)], only_orig=0, only_rebuilt=1),
+              unwind=dict(funcs=10, same=9, differ=[dict(func='h', why='opcodes')], unverified=0, only_orig=0, only_rebuilt=0, extab=[0x10, 0x18], exidx=[0x20, 0x20]))
+    T = ST.link_lines([('u', 'U.lib', False, dict(link=lk, num={'a': 0, 'b': 2, 'c': 1}), None, ''), ('v', 'V.lib', True, dict(link=dict(lk, identical=True, rows=[dict(rows[1])])), None, ''), ('w', 'W', False, dict(), None, '')])
+    assert len(T) == 5 and 'U.lib' in T[0] and 'sha256 aaaaaaaaaaaaaaaa (original bbbbbbbbbbbbbbbb)   .text 0x48 (original 0x40, +8)  size 100 =' in T[0], T[0]
+    assert 'other loaded sections: .ARM.extab 0x18 (original 0x10)' in T[1] and 'order: 12 functions both have, 2 out of place (f -1, g +3); only in the original 0, only in the rebuild 1   num 3 over 3 CU(s) (b 2, c 1)' in T[2], T[1:3]
+    assert 'unwind: .ARM.exidx 0x20 = .ARM.extab 0x18 (original 0x10): 10 function entries, 1 differ: h (opcodes)' in T[3] and '= the original (IDENTICAL)' in T[4], T[3:]
+    base = dict(built=1, sha_ok=0, total=dict(match=3, align=0, diff=1, missing=0), cu={}, link=dict(m={'.text': 0x40, 'size': 100}, o={'.text': 0x40, 'size': 104}))
+    cur = dict(base, link=dict(m={'.text': 0x44, 'size': 102}, o={'.text': 0x40, 'size': 104}))
+    assert ST.worse(base, cur) == ['link layout: .text 0x40 → 0x44, further from the original (0x40)'] and ST.worse(cur, base) == ['link layout: size 102 → 100, further from the original (104)']
+    assert not ST.worse(dict(base, link=None), cur) and not ST.worse(base, dict(cur, sha_ok=1))            # no figures in the previous record: nothing to compare; a file that is the original is not away
+    assert "tot.pop('link', None)" in inspect.getsource(ST.last) and 'rec_total' in inspect.getsource(ST.run_all)                                       # (the figures ride with the totals in the record and are taken out again: `total` stays the grade counts)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): cli._num_note(next(iter(core.TARGETS)), dict(num={'a': 2, 'b': 0, 'c': 1}), dict(num={'a': 2, 'b': 0, 'c': 3}))
+    t_ = buf.getvalue(); assert 'summed over all 3 CU(s) of the target: a 2, c 1 -> 3' in t_ and '`status -v` prints this sum' in t_ and 'renum' in t_, t_
+    for k in ('link{sha', 'num{CU'): assert k in contracts.CONTRACTS['status'][2], k
+    src = inspect.getsource(cli.p_status); assert 'status.link_lines(rows)' in src and 'link=c.get(' in src and "cur['link'] = link_info(orig, prod" in inspect.getsource(ST.run_all)
+
+def n6_block_order_simulator():
+    """bbro.py (`recoder bbro`): the heap gives equal keys back in the order of GCC's fibheap, the functions of a dump are named
+    for both header forms (GCC 4.6; 4.7 and later), a dump of GCC 4.7+ without blocks and edges (the plain -fdump-rtl-bbro) is
+    refused with the option to use, and the command line reads block frequencies and edge probabilities."""
+    from .. import bbro as BB
+    h = BB.H(); nodes = {k: h.insert(key, k) for k, key in (('a', -5), ('b', -9), ('c', -5), ('d', -1), ('e', -9))}
+    assert h.n == 5 and h.extract().data == 'b' and h.extract().data == 'e'                    # the smallest key first; equal keys in the order the lists hold them
+    nodes['d'] = h.replace(nodes['d'], -7); assert h.extract().data == 'd'; h.delete(nodes['a']); assert h.extract().data == 'c' and h.n == 0 and h.extract() is None
+    d_ = _tmp('bbro_'); p5 = d_ + '/x.c.254r.bbro'; p46 = d_ + '/y.c.206r.bbro'; p0 = d_ + '/z.c.254r.bbro'
+    try:
+        open(p5, 'w').write('\n;; Function f (f, funcdef_no=3, decl_uid=1234, cgraph_uid=3)\n\nSTC - round 1\nTrace 1 (round 1):  2 [10000]\nFinal order:\n2 \nReordered sequence:\n 2 bb 2  [10000]\n\n(note 1 0 2 NOTE_INSN_DELETED)\n')
+        open(p46, 'w').write('\n;; Function int g(int) (_Z1gi)\n\n(note 1 0 2 NOTE_INSN_DELETED)\n\n;; Function h (h)\n\n')
+        open(p0, 'w').write('\n(note 1 0 2 NOTE_INSN_DELETED)\n')
+        assert BB.functions(p46) == ['_Z1gi', 'h'] and BB.functions(p5) == ['f'] and BB.is5(p5) and BB.is5(p5, 'f') and not BB.is5(p46) and not BB.is5(p5, 'g')
+        try: BB.graph(p5, 'f'); assert False
+        except BB.DumpError as e: assert 'no block listing' in str(e) and BB.DUMP5 in str(e) and BB.DUMP5 == '-fdump-rtl-bbro-details-blocks', str(e)      # the log is there, the blocks are not: the plain dump of GCC 4.7+
+        try: BB.graph(p46, 'nope'); assert False
+        except BB.DumpError as e: assert 'no function nope in the dump (its functions: _Z1gi, h)' in str(e), str(e)
+        out = []; r = BB.run(p46, ['_Z1gi'], out=out.append); assert not r['ok'] and 'cannot be read' in out[0] and r['funcs'][0]['error'], out      # a function without a trace log: said, not raised
+        out = []; r = BB.run(p5, out=out.append); assert not r['ok'] and BB.DUMP5 in out[0] and out[1].startswith('1 function(s): the compiler\'s order reproduced for 0, not 0, unreadable / not comparable 1'), out
+        try: BB.run(p0, out=out.append); assert False
+        except BB.DumpError as e: assert 'no function of a bbro dump' in str(e)
+    finally: shutil.rmtree(d_, ignore_errors=True)
+    assert BB.moved([1, 2, 3, 4], [1, 3, 2, 4]) == (2, 1) and BB.moved([1, 2], [1, 2]) == (0, -1) and BB.moved([1, 2], [1, 2, 3]) == (1, 2)
+    ps = cli.build_parser(); a = ps.parse_args(['bbro', 'd.bbro', 'f', '--freq', '540=11,541=3', '--freq', 'bb7=0']); assert a.funcs == ['f'] and a.freq == ['540=11,541=3', 'bb7=0'] and a.against is None
+    a = ps.parse_args(['bbro', 'd.bbro', 'f', '--freq', '126=x2.4', '--prob', '112-113=60', '--no-flow', '--blocks']); assert a.prob == ['112-113=60'] and a.no_flow and a.blocks
+    assert 'bbro' in cli.NOCFG and 'bbro' in contracts.CONTRACTS and BB.EXACT is True and 'against(base, variant, symbol)' in BB.__doc__ and BB.DUMP5 in BB.__doc__ and BB.DUMP5 in contracts.CONTRACTS['bbro'][0]
+
+_BBRO5 = r''';; Function f (f, funcdef_no=0, decl_uid=4100, cgraph_uid=0, symbol_order=0)%(mark)s
+
+STC - round 1
+Getting bb 2
+Basic block 2 was visited in trace 0
+  Possible start of this round: 4 (key: -5000)
+Basic block 3 was visited in trace 0
+Block 5 can't be copied because its size = 6.
+Basic block 5 was visited in trace 0
+Getting bb 4
+Basic block 4 was visited in trace 1
+STC - round 2
+STC - round 3
+STC - round 4
+Trace 1 (round 1):  2 [10000] 3 [5000] 5 [10000]
+Trace 2 (round 1):  4 [5000]
+Connection: 4 5 exit
+Redirecting fallthru edge 4->5 to 6
+Duplicated bb 5 (created bb 6)
+Final order:
+2 3 5 4 6
+Reordered sequence:
+ 2 bb 2  [10000]
+ 3 bb 3  [5000]
+ 4 bb 5  [5000]
+ 5 bb 4  [5000]
+ 6 duplicate of 5  [5000]
+
+7 basic blocks, 7 edges.
+basic block 0, loop depth 0, count 0, freq 10000, maybe hot
+ prev block (nil), next block 2, flags: (RTL)
+ pred:
+ succ:       2 [100.0%]  (FALLTHRU)
+
+basic block 2, loop depth 0, count 0, freq 10000, maybe hot
+ prev block 0, next block 3, flags: (REACHABLE, RTL, MODIFIED)
+ pred:       ENTRY [100.0%]  (FALLTHRU)
+(note 5 1 6 2 [bb 2] NOTE_INSN_BASIC_BLOCK)
+(insn 6 5 7 2 (set (reg:CC 100 cc)
+        (compare:CC (reg:SI 0 r0 [ a ])
+            (const_int 0 [0]))) t.c:3 186 {*arm_cmpsi_insn}
+     (nil))
+(jump_insn 7 6 8 2 (set (pc)
+        (if_then_else (ne (reg:CC 100 cc)
+                (const_int 0 [0]))
+            (label_ref 20)
+            (pc))) t.c:3 194 {arm_cond_branch}
+     (expr_list:REG_DEAD (reg:CC 100 cc)
+        (int_list:REG_BR_PROB 5000 (nil)))
+ -> 20)
+ succ:       3 [50.0%]  (FALLTHRU,CAN_FALLTHRU)
+             5 [50.0%]  (CAN_FALLTHRU)
+
+basic block 3, loop depth 0, count 0, freq 5000, maybe hot
+ prev block 2, next block 4, flags: (REACHABLE, RTL, MODIFIED)
+ pred:       2 [50.0%]  (FALLTHRU,CAN_FALLTHRU)
+(note 8 7 9 3 [bb 3] NOTE_INSN_BASIC_BLOCK)
+(insn 9 8 10 3 (set (reg:SI 4 r4 [orig:110 r ] [110])
+        (const_int 1 [0x1])) t.c:4 613 {*thumb2_movsi_vfp}
+     (nil))
+(jump_insn 10 9 11 3 (set (pc)
+        (label_ref 30)) t.c:4 201 {*arm_jump}
+     (nil)
+ -> 30)
+ succ:       4 [100.0%]  (CAN_FALLTHRU)
+
+basic block 4, loop depth 0, count 0, freq 5000, maybe hot
+ prev block 3, next block 5, flags: (REACHABLE, RTL, MODIFIED)
+ pred:       3 [100.0%]  (CAN_FALLTHRU)
+(code_label 30 22 31 4 2 "" [1 uses])
+(note 31 30 32 4 [bb 4] NOTE_INSN_BASIC_BLOCK)
+(insn 32 31 33 4 (set (reg/i:SI 0 r0)
+        (reg:SI 4 r4 [orig:110 r ] [110])) t.c:7 613 {*thumb2_movsi_vfp}
+     (nil))
+(insn 33 32 34 4 (use (reg/i:SI 0 r0)) t.c:7 -1
+     (nil))
+(jump_insn 34 33 35 4 (parallel [
+            (return)
+            (set/f (reg/f:SI 13 sp)
+                (plus:SI (reg/f:SI 13 sp)
+                    (const_int 8 [0x8])))
+        ]) t.c:7 293 {*pop_multiple_with_writeback_and_return}
+     (nil)
+ -> return)
+ succ:       EXIT [100.0%]
+
+basic block 5, loop depth 0, count 0, freq 5000, maybe hot
+ prev block 4, next block 6, flags: (REACHABLE, RTL, MODIFIED)
+ pred:       2 [50.0%]  (CAN_FALLTHRU)
+(code_label 20 11 21 5 3 "" [1 uses])
+(note 21 20 22 5 [bb 5] NOTE_INSN_BASIC_BLOCK)
+(insn 22 21 40 5 (set (reg:SI 4 r4 [orig:110 r ] [110])
+        (const_int 2 [0x2])) t.c:6 613 {*thumb2_movsi_vfp}
+     (nil))
+ succ:       6 [100.0%]  (FALLTHRU,CAN_FALLTHRU)
+
+basic block 6, loop depth 0, count 0, freq 5000, maybe hot
+ prev block 5, next block 1, flags: (REACHABLE, RTL, MODIFIED)
+ pred:       5 [100.0%]  (FALLTHRU,CAN_FALLTHRU)
+(note 41 40 42 6 [bb 6] NOTE_INSN_BASIC_BLOCK)
+(insn 42 41 43 6 (set (reg/i:SI 0 r0)
+        (reg:SI 4 r4 [orig:110 r ] [110])) t.c:7 613 {*thumb2_movsi_vfp}
+     (nil))
+(insn 43 42 44 6 (use (reg/i:SI 0 r0)) t.c:7 -1
+     (nil))
+(jump_insn 44 43 45 6 (parallel [
+            (return)
+            (set/f (reg/f:SI 13 sp)
+                (plus:SI (reg/f:SI 13 sp)
+                    (const_int 8 [0x8])))
+        ]) t.c:7 293 {*pop_multiple_with_writeback_and_return}
+     (nil)
+ -> return)
+ succ:       EXIT [100.0%]
+
+basic block 1, loop depth 0, count 0, freq 10000, maybe hot
+ prev block 6, next block (nil), flags: (REACHABLE, RTL)
+ pred:       4 [100.0%]
+             6 [100.0%]
+ succ:
+
+Reordered sequence:
+ 2 bb 2  [10000]
+ 3 bb 3  [5000]
+ 4 bb 4  [5000]
+ 5 bb 5  [5000]
+ 6 bb 6  [5000]
+
+(note 1 0 5 NOTE_INSN_DELETED)
+'''
+
+def n7_block_order_of_gcc5():
+    """bbro.py on a dump of GCC 4.7+ (written by hand in the form `-fdump-rtl-bbro-details-blocks` of GCC 5 gives: an if / else that
+    meets again, `if (a) r = 1; else r = 2; return r;` with even odds): the blocks, edges, exact probabilities and sizes are read,
+    the pass (sim5) gives the order and the log of the dump - the tie between the two arms goes to the one that stood behind the
+    branch, the block both arms reach (two insns, 6 bytes: more than a 2-byte jump, so it stays in the trace; not more than 16,
+    so the end of the other trace gets a copy of it) -; with a lower frequency for the other arm the order turns round (the
+    successor with the clearly lower frequency is the better one), with another probability the frequencies follow (flow), and
+    a function that is `unlikely executed` keeps the original order (the pass for size)."""
+    from .. import bbro as BB
+    d_ = _tmp('bbro5_'); p = d_ + '/t.c.254r.bbro'; q = d_ + '/u.c.254r.bbro'
+    try:
+        open(p, 'w').write('\n' + _BBRO5.replace('%(mark)s', '')); open(q, 'w').write('\n' + _BBRO5.replace('%(mark)s', ' (unlikely executed)'))
+        g = BB.graph(p, 'f', learned=False)
+        assert g.gcc == 5 and g.thumb and g.ujl == 2 and g.final == [2, 3, 5, 4, 5] and g.freq == {2: 10000, 3: 5000, 4: 5000, 5: 10000} and g.entry == 2 and g.entryfreq == 10000, (g.final, g.freq)
+        S = {b: [(e[0], e[1], sorted(e[2])) for e in es] for b, es in g.succ.items()}
+        assert S[2] == [(3, 5000, ['can_fallthru', 'fallthru']), (4, 5000, ['can_fallthru'])] and S[3] == [(5, 10000, ['can_fallthru'])] and S[4] == [(5, 10000, ['can_fallthru', 'fallthru'])] and S[5] == [(-1, 10000, [])], S
+        assert [e[3] for e in g.pred[5]] == [3, 4] and g.exact == {2} and g.size == {5: 6} and g.est == {2: 4, 3: 6, 4: 4, 5: 6} and g.adj == {(2, 3), (4, 5)} and g.dupins == {6: 5} and not g.calls and g.condjump == {2}, (g.est, g.adj)
+        assert BB.order(g) == g.final and BB.logdiff(g) is None                                    # the order and, line by line, the log of the dump
+        r = BB.replay(p, 'f'); assert r['same'] and r['blocks'] == 5
+        w = BB.what_if(p, 'f', {4: 4000}); assert w['order'] == [2, 4, 5, 3, 5] and w['places'] == 2 and w['at'] == 1 and w['freq'] == {4: [5000, 4000]} and w['learned'], w        # the arm with the lower frequency first
+        assert BB.what_if(p, 'f', {4: ('x', 0.8), 9: 1})['order'] == w['order'] and BB.what_if(p, 'f', {4: ('x', 0.8), 9: 1})['unknown'] == [9]
+        assert BB.what_if(p, 'f', {4: 4600})['order'] == g.final                                   # within a tenth: still a tie, the arm behind the branch
+        fr, P = BB.flow(g, {(2, 4): 9000}); assert P == {(2, 3): 1000, (2, 4): 9000} and fr == {3: 1000, 4: 9000}, (fr, P)
+        w = BB.what_if(p, 'f', prob={(2, 4): 9000, (7, 8): 1}); assert w['prob'] == {'2-3': [5000, 1000], '2-4': [5000, 9000]} and w['flow'] == {3: [5000, 1000], 4: [5000, 9000]} and w['bad_edges'] == ['7-8'] and w['order'] == [2, 4, 5, 3, 5], w
+        assert BB.what_if(p, 'f', prob={(2, 4): 9000}, flowed=False)['flow'] == {}
+        B = BB.blocks(p, 'f'); assert [(x['bb'], x['freq'], x['size'], x['est'], x['lines'], x['copy']) for x in B] == [(2, 10000, 4, True, [3, 3], False), (3, 5000, 6, True, [4, 4], False), (5, 10000, 6, False, [7, 7], False), (4, 5000, 4, True, [6, 6], False), (5, 10000, 6, False, [7, 7], True)], B
+        out = []; res = BB.run(p, ['f'], out=out.append); assert res['ok'] and "the simulated order is the compiler's" in out[0], out
+        out = []; res = BB.run(p, ['f'], freq={4: 4000}, prob={(2, 4): 9000}, out=out.append); assert 'bb 4 5000 -> 4000' in out[0] and 'edge 2-4 50.00% -> 90.00%' in out[0] and 'first at 1: dump 2 3 5 4 5 | with the frequencies 2 4 5 3 5' in out[0], out
+        out = []; res = BB.run(p, ['f'], listing=True, out=out.append); assert len(out) == 7 and '#N: the number the block carries in the block listing' in out[1] and 'bb 5 ' in out[4] and '#4 ' in out[4] and 'size  6' in out[4] and '-> exit (100.0%, no fall-through)' in out[4] and out[6].endswith('[copy]') and [x['no'] for x in res['funcs'][0]['rows']] == [2, 3, 4, 5, 6], out
+        a = BB.against(p, p, 'f'); assert a['comparable'] and a['same_cfg'] and a['right'] and a['changed'] == {} and a['probs'] == 0 and a['other_flags'] == 0 and a['other_code'] == 0 and 'renumbered' not in a, a
+        gs = BB.graph(q, 'f', learned=False); assert gs.unlikely and not g.unlikely and BB.order(gs) == [2, 3, 4, 5], BB.order(gs)        # for size: the original order, no copy
+    finally: shutil.rmtree(d_, ignore_errors=True)
+
+def n8_link_layout_taken_apart():
+    """layout.py: the figures taken apart per function (code, unwind entry, line program) and per section (detail, decompose),
+    and the rule a change is held to (judge): a function that reaches the original while others - which the change does not
+    alter - still differ the other way moves the sums away from the original and is no regression (`explained`); an own part
+    that ends further is one whatever the sums do; padding that ends further while the function the change alters is not the
+    original's yet is one (4 bytes closer in the function, 8 further in `.text`), and is none when that function ends as in the
+    original. Shown by the apply path (the lines `link parts`) and used by the link check of `recoder variants`."""
+    from .. import layout as LY, variants as V
+    from . import demo
+    import io, copy, struct, contextlib
+    def mk(sha, funcs, text, extab=0, rodata=0x100, dline=0):
+        a = 0x1000; secs = {}; sections = {}
+        for n, sz in (('.text', text), ('.rodata', rodata), ('.ARM.extab', extab), ('.ARM.exidx', 8 * len(funcs))):
+            secs[n] = [a, a, sz, 1]; sections[n] = [a, sz]; a += sz
+        rw = 0x10000 + a; secs['.data'] = [rw, a, 0x40, 1]; sections['.data'] = [rw, 0x40]; secs['.bss'] = [rw + 0x40, a + 0x40, 0x100, 3]; sections['.bss'] = [rw + 0x40, 0x100]
+        if dline: secs['.debug_line'] = [0, a + 0x40, dline, 0]
+        return dict(size=a + 0x40 + dline + 0x200, sha=sha, elf=True, type='ET_EXEC', sections=sections, loads=[dict(name='RX', offset=0, vaddr=0, filesz=a, memsz=a), dict(name='RW', offset=a, vaddr=rw, filesz=0x40, memsz=0x140)],
+                    detail=dict(v=LY.DETAIL, secs=secs, funcs={n: ['.text'] + list(r) + [8, 0, 0, 0] for n, r in funcs.items()}, unwind=True, line=bool(dline)))
+    # one function reaches the original, two others still differ: the sums end further, nothing the change alters does
+    O = mk('o', dict(f=[100, 120], g=[200, 60], h=[300, 32]), 608, 212); B = mk('b', dict(f=[100, 124], g=[200, 32], h=[300, 40]), 608, 196); A = mk('a', dict(f=[100, 120], g=[200, 32], h=[300, 40]), 608, 192)
+    c = LY.compare(O, B, A)
+    assert c['away'] == ['RX filesz', 'RX memsz', 'RW offset', 'size'] and c['held'] == [] and c['explained'] == ['.ARM.extab', 'RX filesz', 'RX memsz', 'RW offset', 'size'], (c['away'], c['held'], c['explained'])
+    T = [p for p in c['parts']['parts'] if p['touched']]; assert len(T) == 1 and (T[0]['func'], T[0]['kind'], T[0]['o'], T[0]['b'], T[0]['a'], T[0]['own'], T[0]['away'], T[0]['closer']) == ('f', 'extab', 120, 124, 120, True, False, True), T
+    s = next(x for x in c['parts']['secs'] if x['name'] == '.ARM.extab'); assert (s['u'], s['nb'], s['na'], s['raw'], s['away']) == (-20, 4, 0, True, False) and [(p['func'], p['b'] - p['o']) for p in s['still']] == [('g', -28), ('h', 8)], s
+    r = {x['name']: x for x in c['rows']}; assert r['RX filesz']['explained'] and r['RX filesz']['u'] == -20 and r['RX filesz']['net'] == [4, 0] and r['RX filesz']['feed'] == ['.ARM.extab'] and 'held' not in r['RX filesz']
+    bd = LY.breakdown(c)
+    assert bd[0] == 'link parts: ok - nothing the edit alters (1 part(s)) is held against it; .ARM.extab, RX filesz, RX memsz, RW offset, size end further from the original by parts it does not alter', bd[0]
+    assert bd[1] == '  f: unwind entry 124 -> 120 (original 120) =' and bd[2] == '  .ARM.extab 0xc4 -> 0xc0 (original 0xd4, -16 -> -20): further only by parts the edit does not alter (g unwind entry -28, h unwind entry +8)', bd[1:3]
+    assert bd[3] == '  RX filesz 0x143c -> 0x1438 (original 0x144c, -16 -> -20): further only by parts the edit does not alter (.ARM.extab -20)' and len(bd) == 7, bd[3:]
+    assert LY.held_text(c) == '' and 'RX filesz 0x1438 (original 0x144c, -20; before 0x143c: further, by parts the change does not alter)' in LY.text(c)
+    c = LY.compare(O, A, B)                                                              # the other way round: the sums end closer, the function further
+    assert c['away'] == [] and c['held'] == ['f unwind entry'] and c['explained'] == [] and LY.held_text(c) == 'f unwind entry 120 -> 124 (original 120), .ARM.extab 0xc0 -> 0xc4 (original 0xd4)', (c['held'], LY.held_text(c))
+    assert LY.breakdown(c)[:3] == ['link parts: REGRESSION - the edit is held to f unwind entry', '  f: unwind entry 120 -> 124 (original 120) AWAY', '  .ARM.extab 0xc0 -> 0xc4 (original 0xd4, -20 -> -16): AWAY - f unwind entry'], LY.breakdown(c)[:3]
+    # kept without the functions of the original (the cache of the link checks), and through JSON: the same; of another original: no parts, the figures alone
+    Bs = LY.slim(copy.deepcopy(B), O); As = LY.slim(copy.deepcopy(A), O); assert list(Bs['detail']['funcs']) == ['f', 'g', 'h'] and list(As['detail']['funcs']) == ['g', 'h'] and As['detail']['slim'] == 'o' and As['detail']['gone'] == []
+    c = LY.compare(O, json.loads(json.dumps(Bs)), json.loads(json.dumps(As))); assert c['held'] == [] and c['explained'][0] == '.ARM.extab' and LY.breakdown(c)[1] == bd[1]
+    c = LY.compare(dict(O, sha='x'), Bs, As); assert c['parts'] is None and c['held'] == c['away'] == ['RX filesz', 'RX memsz', 'RW offset', 'size'] and LY.breakdown(c) == [] and LY.held_text(c) == LY.away_text(c)
+    O2 = mk('o', dict(f=[100, 120], g=[200, 60], h=[300, 32], k=[40, 0]), 648, 212); Bk = LY.slim(copy.deepcopy(B), O2); assert Bk['detail']['gone'] == ['k'] and 'k' not in LY._frows(Bk['detail'], O2) and len(LY._frows(Bk['detail'], O2)) == 3
+    # 4 bytes closer in the function, 8 further in the section (the padding in front of an aligned function behind it): held to the padding
+    O = mk('o', dict(s=[88, 0], r=[40, 0], q=[64, 0]), 204); B = mk('b', dict(s=[80, 0], r=[44, 0], q=[64, 0]), 204); A = mk('a', dict(s=[84, 0], r=[44, 0], q=[64, 0]), 212)
+    c = LY.compare(O, B, A)
+    assert c['away'] == ['.text', 'RX filesz', 'RX memsz', 'RW offset', 'size'] and c['held'] == ['.text padding', 'RX filesz', 'RX memsz', 'RW offset', 'size'] and c['explained'] == [] and not c['parts']['excused'], (c['away'], c['held'])
+    assert LY.held_text(c).startswith('.text padding 16 -> 20 (original 12), .text 0xcc -> 0xd4 (original 0xcc), RX filesz 0x11e4 -> 0x11ec (original 0x11e4)'), LY.held_text(c)
+    bd = LY.breakdown(c, 'variant')
+    assert bd[0] == 'link parts: REGRESSION - the variant is held to .text padding, RX filesz, RX memsz, RW offset, size' and bd[1] == '  s: code 80 -> 84 (original 88) closer', bd[:2]
+    assert bd[2] == "  .text 0xcc -> 0xd4 (original 0xcc, +0 -> +8), padding 16 -> 20 (original 12) further: AWAY - padding ends further, and s code is not the original's yet" and bd[3].endswith('(original 0x11e4, +0 -> +8): AWAY - by .text'), bd[2:4]
+    assert 'before 0xcc: AWAY)' in LY.cell(c['rows'][0]) and c['rows'][0]['held']
+    A2 = mk('a2', dict(s=[88, 0], r=[44, 0], q=[64, 0]), 216); c = LY.compare(O, B, A2)       # the function ends as in the original: the padding follows the function the change does not alter
+    assert c['away'][0] == '.text' and c['held'] == [] and c['explained'][0] == '.text' and c['parts']['excused'] and next(x for x in c['parts']['secs'] if x['name'] == '.text')['excused']
+    bd = LY.breakdown(c)
+    assert bd[2] == '  .text 0xcc -> 0xd8 (original 0xcc, +0 -> +12), padding 16 -> 20 (original 12) further: further by parts the edit does not alter (r code +4); what ends further follows them - every own part the edit alters ends as in the original', bd[2]
+    assert bd[3].startswith('  RX filesz 0x11e4 -> 0x11f0 (original 0x11e4, +0 -> +12): further by parts the edit does not alter (.text +4); what follows of what it alters (padding, alignment) follows them') and bd[4] == '  RX memsz 0x11e4 -> 0x11f0 (original 0x11e4, +0 -> +12): as RX filesz', bd[3:5]
+    A3 = mk('a3', dict(s=[76, 0], r=[44, 0], q=[64, 0]), 200); c = LY.compare(O, B, A3)       # the function further: held to it, whatever the section does
+    assert c['held'][0] == 's code' and '  s: code 80 -> 76 (original 88) AWAY' in LY.breakdown(c)
+    A4 = mk('a4', dict(s=[84, 0], r=[44, 0], q=[64, 0]), 208); c = LY.compare(O, B, A4)       # 4 closer, the padding as it was: the section 4 further only by r
+    assert c['away'][0] == '.text' and c['held'] == [] and c['explained'][0] == '.text'
+    B5 = mk('b5', dict(s=[88, 0], r=[40, 0], q=[64, 0]), 204); A5 = mk('a5', dict(s=[88, 0], r=[40, 0], q=[64, 0]), 204, rodata=0x104); c = LY.compare(O, B5, A5)      # a section no function is counted in: held to itself
+    assert c['held'] == ['.rodata', 'RX filesz', 'RX memsz', 'RW offset', 'size'] and LY.breakdown(c)[1] == '  .rodata 0x100 -> 0x104 (original 0x100, +0 -> +4): AWAY', LY.breakdown(c)
+    c = LY.compare(O, B5, B5); assert c['held'] == [] and LY.breakdown(c) == ['link parts: the edit alters no size (code, unwind entries, line programs, sections)']
+    # a function the original does not have (its name may stand for another one there) is not judged by itself: it counts with what follows - held only where the section ends further
+    B6 = mk('b6', dict(s=[80, 0], r=[40, 0]), 132); A6 = mk('a6', dict(s=[80, 0], r=[40, 0], x=[16, 0]), 148); c = LY.compare(O, B6, A6)
+    assert c['held'] == [] and c['away'] == [] and '  x: code 0 -> 16 (original has none) further, unwind index 0 -> 8 (original has none) further' in LY.breakdown(c), (c['held'], LY.breakdown(c))
+    A7 = mk('a7', dict(s=[88, 0], r=[40, 0], q=[64, 0], x=[16, 0]), 220); c = LY.compare(O, B5, A7); assert c['held'][:2] == ['x code', 'x unwind index'] and c['away'][0] == '.text', c['held']
+    assert LY.compare(O, None, B)['held'] == [] and LY.compare(O, None, B)['parts'] is None
+    # the line program of a function: its rows, its bytes, the bytes of the way in (they depend on the neighbour) - a program written by hand
+    hdr = bytes([2, 1, 0xfb, 14, 13]) + bytes([0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]) + b'\0' + b'a.c\0\0\0\0' + b'\0'
+    prog = b'\x00\x05\x02' + struct.pack('<I', 0x1000) + bytes([20, 47, 2, 6, 18, 33, 2, 7, 0, 1, 1])
+    unit = struct.pack('<H', 2) + struct.pack('<I', len(hdr)) + hdr + prog; dl = struct.pack('<I', len(unit)) + unit
+    at = lambda a: 'f' if 0x1000 <= a < 0x1010 else ('g' if 0x1010 <= a < 0x1020 else None)
+    assert LY._line_parts(dl, at) == {'f': [2, 1, 8], 'g': [2, 1, 8]} and LY._line_parts(dl + dl, at) == {'f': [4, 2, 16], 'g': [4, 2, 16]} and LY._line_parts(dl[:-3], at) == {}, LY._line_parts(dl, at)
+    assert sum(sum(x[1:]) for x in LY._line_parts(dl, at).values()) == len(prog)                                    # (every byte of the program is somebody's - the end of the sequence the last function's way out; the header nobody's)
+    O = mk('o', dict(f=[16, 0], g=[16, 0]), 32, dline=len(dl)); O['detail']['funcs']['f'][4:] = [2, 1, 8]; O['detail']['funcs']['g'][4:] = [2, 1, 8]
+    B = copy.deepcopy(O); B['sha'] = 'b'; B['detail']['funcs']['g'][4:] = [3, 4, 8]; B['detail']['secs']['.debug_line'][2] += 3; B['size'] += 3
+    A = copy.deepcopy(B); A['sha'] = 'a'; A['detail']['funcs']['g'][4:] = [4, 7, 8]; A['detail']['secs']['.debug_line'][2] += 3; A['size'] += 3
+    c = LY.compare(O, B, A); assert c['held'] == ['g line program', 'size'] and '  g: line program 4 -> 7 (original 1, rows 3 -> 4 of 2) AWAY' in LY.breakdown(c), (c['held'], LY.breakdown(c))
+    c = LY.compare(O, A, B); assert c['held'] == [] and c['closer'] == ['size'] and '  g: line program 7 -> 4 (original 1, rows 4 -> 3 of 2) closer' in LY.breakdown(c)
+    # the unwind tables: what each entry of the index takes in .ARM.extab
+    class Img:
+        def sec(self, n): return {'.ARM.exidx': (0x2000, ix), '.ARM.extab': (0x3000, bytes(0x18))}.get(n)
+    rel = lambda to, at_: (to - at_) & 0x7fffffff
+    ix = b''.join(struct.pack('<II', rel(fn_, 0x2000 + 8 * k), w if w is not None else rel(xt, 0x2004 + 8 * k)) for k, (fn_, w, xt) in enumerate(((0x1000, None, 0x3000), (0x1010, 0x80b0b0b0, 0), (0x1020, 1, 0), (0x1031, None, 0x3010))))
+    assert LY._unwind_sizes(Img()) == {0x1000: [16, 8], 0x1010: [0, 8], 0x1020: [0, 8], 0x1030: [8, 8]}, LY._unwind_sizes(Img())
+    if demo.have_fixtures(): assert LY.detail(demo.fix('util.o')) == {} and LY.detail('/nonexistent') == {}                 # (a relocatable file: no parts - the figures alone)
+    assert LY._short('_ZN4CWsc9interpretEv') == 'CWsc::interpret' and LY._short('_ZL3fooi.isra#2') == 'foo#2' and LY._CLONE.sub(r'.\1', 'f.isra.3.constprop.12') == 'f.isra.constprop'
+    # the apply path prints the parts and is held to them; the link check of `recoder variants` likewise
+    O = mk('o', dict(f=[100, 120], g=[200, 60], h=[300, 32], s=[88, 0]), 700, 212); B = mk('b', dict(f=[100, 124], g=[200, 32], h=[300, 40], s=[80, 0]), 700, 196); A = mk('a', dict(f=[100, 120], g=[200, 32], h=[300, 40], s=[80, 0]), 700, 192)
+    Fs = mk('f', dict(f=[100, 124], g=[200, 32], h=[300, 40], s=[84, 0]), 708, 196)                                    # s 4 closer, `.text` 8 further
+    keep = cli._ORIG_LAYOUT.get('t?'); cli._ORIG_LAYOUT['t?'] = O
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): r = cli._layout_check('t?', dict(layout=B), dict(layout=A))
+        assert r['away'] == ['RX filesz', 'RX memsz', 'RW offset', 'size'] and r['held'] == [] and r['explained'][0] == '.ARM.extab' and r['text'] == '' and r['breakdown'][0].startswith('link parts: ok') and 'LINK REGRESSION' not in buf.getvalue() and '\n  link parts: ok - nothing the edit alters' in buf.getvalue() and '\n    f: unwind entry 124 -> 120 (original 120) =' in buf.getvalue(), buf.getvalue()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): r = cli._layout_check('t?', dict(layout=B), dict(layout=Fs))
+        assert r['held'] == ['.text padding'] and r['away'] == ['.text'] and '! LINK REGRESSION: the edit moves .text padding away from the original - .text padding 20 -> 24 (original 12), .text 0x2bc -> 0x2c4 (original 0x2bc)' in buf.getvalue(), buf.getvalue()      # (the segment ends closer - the unwind table is short -, the section it alters further)
+    finally:
+        if keep is None: cli._ORIG_LAYOUT.pop('t?', None)
+        else: cli._ORIG_LAYOUT['t?'] = keep
+    for fn in ('p_apply', 'p_apply_patch'): assert "['held']" in inspect.getsource(getattr(cli, fn)) and "['away']" not in inspect.getsource(getattr(cli, fn)), fn
+    assert 'layout.detail(lib)' in inspect.getsource(search.fullbuild) and 'layout.slim(' in inspect.getsource(search.fullbuild) and LY.VERSION >= 2
+    vargs = (False, False, 0, False, -5, False, False, False, False, False); rows = [dict(name='a', judge='match', _mods={'f': 'a'}, _vargs=(False, False, 1, True, -9, False, False, False, False, False)), dict(name='F', judge='better', _mods={'f': 'F'}, _vargs=vargs)]
+    keep = (V.search.link_states, LY.read); tn = next(iter(core.TARGETS)); base = {}
+    try:
+        V.search.link_states = lambda t, jobs, J=1, tick=None: [dict(size=1, identical=False, layout={None: B, 'a': A, 'F': Fs}[m.get('f')], num={}, numgap=0) for m in jobs]; LY.read = lambda p, digest=True: O
+        V.link_check(tn, rows, base, 'auto', 1, [])
+    finally: V.search.link_states, LY.read = keep
+    a, f = rows
+    assert a['judge'] == 'match' and 'link_away' not in a and a['link']['held'] == [] and a['link']['away'] == ['RX filesz', 'RX memsz', 'RW offset', 'size'] and a['link']['explained'][0] == '.ARM.extab' and a['link']['breakdown'][0].startswith('link parts: ok - nothing the variant alters'), a['link']
+    assert V._link_tail(a) == ('', '   link: ' + '  '.join(LY.cell(x) for x in a['link']['rows'] if x['name'] in a['link']['changed'])) and 'further, by parts the change does not alter' in V._link_tail(a)[1] and 'AWAY' not in V._link_tail(a)[1]
+    assert f['judge'] == 'mixed' and f['judge_unlinked'] == 'better' and f['link_away'][0] == '.text padding' and V._link_tail(f)[0].startswith('   LINK AWAY: .text padding 20 -> 24 (original 12), .text 0x2bc -> 0x2c4 (original 0x2bc)'), (f['judge'], V._link_tail(f))
+    for k in ('held[]', 'explained[]', 'breakdown[]'): assert k in contracts.CONTRACTS['apply-patch'][2] and k in contracts.CONTRACTS['variants'][2], k
+
+def n9_where_things_stand():
+    """What no function holds and no size shows: the order of the entries of .debug_info (the abstract instances of inlined
+    functions - dies.py) and the order the functions are emitted in. status has a column and a line for it and warns when it
+    grows; apply / apply-patch hold an edit to it (dies-regressed); variants judges by it - `dies-only` instead of `no-change`,
+    `better` / `worse` instead of `same` when only the order, num or the entries move - and does not fold variants whose
+    entries stand in another order."""
+    from .. import dies as D, status as ST, variants as V, search, layout as LY
+    import io, contextlib
+    # the measure: the fewest entries that have to move, and those one side only has
+    o = ['memset', 'sprintf', 'pwm', 'memcpy', 'setvar', 'key_up', 'atoi', 'strncat', 'main']; r = ['memset', 'sprintf', 'pwm', 'setvar', 'key_up', 'atoi', 'memcpy', 'strncat', 'extra', 'main']
+    d = D.seq_diff(o, r, {'memcpy': 'abstract', 'extra': 'abstract'})                          # one entry that stands three places further back (not: three that each stand one further to the front), and one the rebuild alone has
+    assert d['n'] == 9 and d['moved'] == [dict(die='memcpy', by=3, kind='abstract')] and d['only_rebuilt'] == ['extra'] and not d['only_orig'] and d['dist'] == 2 and d['kinds'] == {'extra': 'abstract'}, d
+    assert D.seq_diff(o, o)['dist'] == 0 and D.seq_diff(o, list(reversed(o)))['dist'] == len(o) - 1 and D.seq_diff(['a', 'b'], ['b'])['only_orig'] == ['a']
+    sb = dict(v=1, cus=2, dist=0, abs=0, state={'m.c': [0, 'aa', 0], 'n.c': [0, 'bb', 0]}, first=[], differ={}); sa = dict(v=1, cus=2, dist=3, abs=2, state={'m.c': [3, 'cc', 2], 'n.c': [0, 'bb', 0]}, first=[['m.c', 'memcpy', -12, 'abstract'], ['m.c', 'key_up', 4, 'abstract'], ['m.c', 'x', 'rebuild only', 'subprogram']], differ={'m.c': [2, 0, 1]})
+    same_n = dict(sa, state={'m.c': [3, 'dd', 2], 'n.c': [0, 'bb', 0]}); fn_only = dict(sb, dist=1, state={'m.c': [1, 'ee', 0], 'n.c': [0, 'bb', 0]}, first=[['m.c', 'probe', 'rebuild only', 'subprogram']])
+    assert D.delta(sb, sa) == dict(away=['m.c'], closer=[], changed=['m.c'], before=0, after=3, abs=[0, 2]) and D.delta(sa, same_n) == dict(away=[], closer=[], changed=['m.c'], before=3, after=3, abs=[2, 2]) and D.delta({}, sa) is None
+    assert D.delta(sb, fn_only) == dict(away=[], closer=[], changed=['m.c'], before=0, after=1, abs=[0, 0]) and D.delta(fn_only, sb)['closer'] == ['m.c']      # a function with code the rebuild alone has: counted, not what an edit is held to
+    assert D.delta(dict(state={'m.c': [0, 'aa']}), dict(state={'m.c': [2, 'bb']}))['away'] == ['m.c']                                                # (a state kept before the abstract instances were counted apart: every entry)
+    assert D.text(sa) == '3 entries of .debug_info not at the place of the original in 1 of 2 unit(s): m.c: memcpy -12 (abstract instance), m.c: key_up +4 (abstract instance), m.c: x rebuild only' and D.text(None) == '' and 'order of the original (2 unit(s) compared)' in D.text(sb), D.text(sa)
+    assert D.away_text(sb, sa) == 'm.c 0 -> 2 abstract instance(s) of .debug_info out of place (memcpy -12 (abstract instance), key_up +4 (abstract instance))', D.away_text(sb, sa)
+    # status: the column, the line of -v (with the CU of a function out of place), the warning
+    base = dict(built=1, sha_ok=0, total=dict(match=10, align=0, diff=0, missing=0, dies=0), cu={}); cur = dict(base, total=dict(base['total'], dies=3))
+    tb = ST.table([('u', 'u.lib', False, cur, base, '')]).split('\n'); assert tb[0].split()[10:13] == ['calls', 'blk/d/x', 'dies'] and tb[1].split()[10:13] == ['-', '-', '3'] and 'dies+3' in tb[1] and tb[-1].startswith('(dies: entries directly below the compilation units'), tb
+    assert ST.table([('u', 'u.lib', False, dict(base, total=dict(match=1, align=0, diff=0, missing=0)), None, '')]).split('\n')[1].split()[10:13] == ['-', '-', '-']        # (no debug information: no figure)
+    w = ST.worse(base, cur); assert len(w) == 1 and w[0].startswith('entries of .debug_info out of place') and w[0].endswith('0 → 3') and not ST.worse(cur, base) and not ST.worse(dict(base, total=dict(match=10, align=0, diff=0, missing=0)), cur), w      # (a record of before the figure was kept: nothing to compare)
+    rows = [dict(name='size', orig=100, before=None, after=100, away=False, closer=False)]
+    lk = dict(sha='a' * 64, orig_sha='b' * 64, size=100, identical=False, rows=rows, sections=[], m={'size': 100}, o={'size': 100}, order=dict(funcs=9, moved=2, first=[dict(func='conv#2', by=-1, cu='video'), dict(func='pick', by=-1, cu='codec')], only_orig=0, only_rebuilt=0), unwind=None, dies=sa)
+    T = ST.link_lines([('u', 'U.lib', False, dict(link=lk), None, '')]); assert 'order: 9 functions both have, 2 out of place (video: conv#2 -1, codec: pick -1)' in T[1] and T[2].strip().startswith('dies: 3 entries of .debug_info not at the place of the original in 1 of 2 unit(s): m.c: memcpy -12 (abstract instance)'), T
+    src = inspect.getsource(ST.link_info); assert 'dies.state(orig, prod)' in src and 'layout.owners(prod, objs)' in src and "cur['total']['dies']" in inspect.getsource(ST.run_all)
+    for k in ('dies{cus, dist', 'cu (the object that defines it)', 'stale ('): assert k in contracts.CONTRACTS['status'][2], k
+    # status --no-build: a copy that is not of the current sources is said, warned about and not recorded
+    d_ = _tmp('stale_'); os.makedirs(d_ + '/src/sub'); os.makedirs(d_ + '/copy/sub'); os.makedirs(d_ + '/src/_build')
+    for root in ('src', 'copy'):
+        open('%s/%s/a.c' % (d_, root), 'w').write('int a;\n'); open('%s/%s/sub/b.h' % (d_, root), 'w').write('int b;\n')
+    open(d_ + '/src/_build/x.o', 'w').write('o'); t = dict(name='zz', dir='zz'); keep = ST.SKIP
+    try:
+        ST.SKIP = ['_build*']
+        assert ST.stale(t, d_ + '/copy', d_ + '/src') is None and ST.stale(t, d_ + '/nope', d_ + '/src') == 'no build copy'
+        open(d_ + '/src/sub/b.h', 'w').write('int b; /* edited */\n'); assert ST.stale(t, d_ + '/copy', d_ + '/src') == 'sub/b.h differs from the copy'
+        open(d_ + '/src/c.c', 'w').write('int c;\n'); assert ST.stale(t, d_ + '/copy', d_ + '/src') == 'c.c is not in the copy'
+    finally: ST.SKIP = keep; shutil.rmtree(d_, ignore_errors=True)
+    src = inspect.getsource(ST.run_all); assert 'stale(t)' in src and "cur['stale']" in src and "if record and not cur.get('stale')" in src and 'STALE COPY' in src and "stale=c.get('stale')" in inspect.getsource(cli.p_status)
+    assert 'status.stale(t)' in inspect.getsource(__import__('recoder.lint', fromlist=['x'])._stale)
+    # the apply path: a unit whose entries end further from the order of the original is a regression (the gate), said with the entries
+    tn = next(iter(core.TARGETS)); buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): pl = cli._place_check(tn, dict(dies=sb, order=dict(funcs=9, moved=0, first=[])), dict(dies=sa, order=dict(funcs=9, moved=1, first=[dict(func='g', by=2)])))
+    t_ = buf.getvalue(); assert pl['known'] and pl['held'] == ['m.c'] and pl['dies'] == [0, 3] and pl['abs'] == [0, 2] and pl['order'] == [0, 1] and pl['text'].startswith('m.c 0 -> 2 abstract instance(s) of .debug_info out of place'), pl
+    assert 'function order of the linked file' in t_ and ': 0 -> 1 (g +2)' in t_ and '0 -> 3 out of place (abstract instances among themselves: 0 -> 2): m.c: memcpy -12 (abstract instance)' in t_ and '! DEBUG-INFO REGRESSION' in t_, t_
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): p2 = cli._place_check(tn, dict(dies=sa), dict(dies=sb)); p3 = cli._place_check(tn, dict(dies=sa), dict(dies=same_n)); p4 = cli._place_check(tn, dict(), dict(dies=sa)); p5 = cli._place_check(tn, dict(dies=sb), dict(dies=fn_only))
+    assert p2['held'] == [] and p2['closer'] == ['m.c'] and p3['held'] == [] and p3['changed'] == ['m.c'] and p4['known'] is False and 'REGRESSION' not in buf.getvalue() and 'the same number in another order in m.c' in buf.getvalue(), buf.getvalue()
+    assert p5['held'] == [] and p5['dies'] == [0, 1] and p5['abs'] == [0, 0] and '0 -> 1 out of place (abstract instances among themselves: 0 -> 0): m.c: probe rebuild only' in buf.getvalue(), buf.getvalue()      # a new function is said and is no regression of the debug information
+    for fn in ('p_apply', 'p_apply_patch'):
+        src = inspect.getsource(getattr(cli, fn)); assert '_place_check(' in src and "'dies-regressed'" in src and 0 < src.find("'dies-regressed'") < src.find('search.backup('), fn      # (checked before anything is written)
+    src = inspect.getsource(cli.p_apply_patch); assert "'manual-rejected:dies'" in src and 'dies_away' in src and ':dies-forced' in src and "res['order'] = link_order(t, lib); res['dies'] = link_dies(t, lib)" in inspect.getsource(search.fullbuild)
+    for k in ('dies-regressed', 'place{known, order[before, after]', 'held[] (units whose abstract instances end further', 'abs[before, after]', 'dies_away[]'): assert k in contracts.CONTRACTS['apply-patch'][2], k
+    assert 'order' in search.LINK_KEYS and 'dies' in search.LINK_KEYS and LY.VERSION >= 4 and core.CODE_VERSION >= 6 and 'place_state(t, o, cu)' in inspect.getsource(search.evaluate)
+    # variants: the verdicts
+    v = V.verdict
+    assert v(True, False, 0, False, 0, dies_moved=True) == 'dies-only' and v(True, False, 0, False, 0) == 'no-change' and v(True, False, 0, False, 0, scopes_moved=True, dies_moved=True) == 'scopes-only' and V.RANK['dies-only'] == V.RANK['scopes-only']
+    assert v(False, False, 0, False, 0) == 'same' and v(False, False, 0, False, 0, place_closer=True) == 'better' and v(False, False, 0, False, 0, place_away=True) == 'worse' and v(False, False, 0, False, 0, num_away=True) == 'worse'      # the watched functions as far as before: the order decides
+    assert v(False, False, 0, False, 0, place_closer=True, place_away=True) == 'mixed' and v(False, False, 0, False, 0, place_closer=True, link_away=True) == 'mixed' and v(False, False, 0, False, -3, place_away=True) == 'mixed' and v(False, False, 1, True, -3, place_away=True) == 'mixed'
+    assert v(False, False, 0, False, -3, place_closer=True) == 'better' and v(False, False, 0, False, 4, place_closer=True) == 'worse' and v(False, False, -1, False, 0, place_closer=True) == 'worse'
+    # ... what a compiled CU carries, summed, and what a line says of it
+    mk = lambda og, dd, dig, first=(), ab=None: dict(ordgap=og, dies=None if dd is None else dict(dist=dd, abs=dd if ab is None else ab, state={'m.c': [dd, dig, dd if ab is None else ab]}, first=[list(f) for f in first]))
+    B = {'m': mk([5, ['_Z2k1v +1', '_Z2k2v +2']], 0, 'aa')}; R = {'m': mk([0, []], 2, 'bb', [('m.c', 'memcpy', -12, 'abstract'), ('m.c', 'strncat', 3, 'abstract')])}
+    pb = V._place(B, ['m']); pr = V._place(R, ['m']); assert pb == dict(ord=5, ord_first=['_Z2k1v +1', '_Z2k2v +2'], dies=0, dies_first=[], dies_abs=0) and pr['ord'] == 0 and pr['dies'] == 2 and pr['dies_abs'] == 2 and pr['dies_first'] == ['memcpy -12 (abstract instance)', 'strncat +3 (abstract instance)'], (pb, pr)
+    assert V._place({'m': mk([0, []], 5, 'cc', [('m.c', '@k1', -5, 'concrete')], ab=0)}, ['m'])['dies_abs'] == 0                                  # (entries that follow the functions: counted in dies, not in what the verdict reads)
+    assert V._place({'m': mk(None, None, '')}, ['m']) == dict(ord=None, ord_first=[], dies=None, dies_first=[], dies_abs=None) and V._dies_dig(B['m']) != V._dies_dig(R['m']) and V._dies_dig({}) is None
+    row = dict(pr, dord=-5, ddies=2, dieschg=['m']); short = lambda s_: s_.replace('_Z2', '').replace('v', '')
+    assert V._place_tail(row, pb, short) == '   order 5→0   dies 0→2 (memcpy -12 (abstract instance), strncat +3 (abstract instance))', V._place_tail(row, pb, short)
+    assert V._place_tail(dict(pr, dord=0, ddies=0, dieschg=['m']), dict(pb, dies=2), short) == '   dies 2, in another order than the baseline (memcpy -12 (abstract instance), strncat +3 (abstract instance))' and V._place_tail(dict(pb, dord=0, ddies=0, dieschg=[]), pb, short) == ''
+    res = dict(target=tn, cus=['m'], watched=[], notes=[], counts={'dies-only': 1, 'better': 1, 'same': 1}, jobs=4, kept=None,
+               base=dict(cu={'m': [3, 4]}, funcs={}, line=0, rowdist=0, num=0, **pb),
+               variants=[dict(name='d1', judge='dies-only', cu={'m': [3, 4]}, dcu=0, funcs={}, other=[], moved=0, drows=0, dline=0, num=0, dnum=0, order=[], rowchg=[], scopechg=[], lostmatch=[], **dict(pr, ord=5, dord=0, ddies=2, dieschg=['m'])),
+                         dict(name='o1', judge='better', cu={'m': [3, 4]}, dcu=0, funcs={}, other=[], moved=3, drows=0, dline=0, num=0, dnum=0, order=[dict(func='_Z2k1v', cu='m', by=-1)], rowchg=[], scopechg=[], lostmatch=[], **dict(pb, ord=0, ord_first=[], dord=-5, ddies=0, dieschg=[])),
+                         dict(name='s1', judge='same', cu={'m': [3, 4]}, dcu=0, funcs={}, other=[], moved=0, drows=0, dline=0, num=0, dnum=0, order=[], rowchg=[], scopechg=[], lostmatch=[], **dict(pb, dord=0, ddies=0, dieschg=[]))])
+    L = V.table(res); assert 'order 5 (k1 +1, k2 +2 ...)' in L[1] and 'dies-only' in L[2] and 'the entries of .debug_info stand in another order' in L[2] and 'dies 0→2 (memcpy -12 (abstract instance)' in L[2], L[1:3]
+    assert 'better' in L[3] and 'order 5→0' in L[3] and '(order: k1 -1)' in L[3] and 'same' in L[4] and 'order' not in L[4] and 'dies' not in L[4], L[3:5]
+    src = inspect.getsource(V.run); assert "_dies_dig(R[cu])" in src and "r['_vkw'] = dict(dies_moved=" in src and "r['dabs'] < 0" in src and "r['dabs'] > 0" in src and 'verdict(*r[\'_vargs\'], **r[\'_vkw\'])' in src           # (the digest that folds equal variants carries the order of the entries; the verdict the three figures)
+    # ... and the link check: the order of the functions / of the entries of the linked file, further from the original = LINK AWAY; a dies-only variant that comes closer is built
+    Lb = dict(sections={'.text': [0x1000, 0x40]}, loads=[], size=100, elf=True, sha='b' * 64); vargs = (False, False, 0, False, -5, False, False, False, False, False)
+    rows = [dict(name='a', judge='better', _mods={'f': 'a'}, _vargs=vargs, _vkw={}), dict(name='c', judge='dies-only', ddies=-2, dabs=-2, _mods={'f': 'c'}, _vargs=(True, False, 0, False, 0, False, False, False, False, False), _vkw=dict(dies_moved=True, place_closer=True)),
+            dict(name='n', judge='dies-only', ddies=1, _mods={'f': 'n'}, _vargs=vargs), dict(name='s', judge='same', _mods={'f': 's'}, _vargs=vargs)]
+    keep = (V.search.link_states, LY.read); asked = []; base = {}
+    def fake(t, jobs, J=1, tick=None):
+        asked.append([m.get('f') for m in jobs])
+        return [dict(size=100, identical=False, layout=Lb, num={}, numgap=0, order=dict(funcs=9, moved={None: 1, 'a': 3, 'c': 1}[m.get('f')], first=[dict(func='g', by=2)]), dies={None: sa, 'a': sa, 'c': sb}[m.get('f')]) for m in jobs]
+    try:
+        V.search.link_states = fake; LY.read = lambda p, digest=True: dict(Lb, sha='o' * 64)
+        V.link_check(tn, rows, base, 'auto', 1, [])
+    finally: V.search.link_states, LY.read = keep
+    a_, c_, n_, s_ = rows
+    assert asked == [[None, 'a', 'c']] and 'link' not in n_ and 'link' not in s_ and base['link']['place'] == {'order': [None, 1, ['g +2']], 'dies': [None, 3, ['m.c: memcpy -12 (abstract instance)', 'm.c: key_up +4 (abstract instance)', 'm.c: x rebuild only'], None, 2]}, (asked, base['link'].get('place'))
+    assert a_['link']['place']['order'][:2] == [1, 3] and a_['judge'] == 'mixed' and a_['judge_unlinked'] == 'better' and a_['link_away'] == ['the order of the functions of the linked file'] and V._link_tail(a_)[0] == '   LINK AWAY: order 1→3 (g +2 ...)', (a_['judge'], a_.get('link_away'), V._link_tail(a_))
+    assert c_['link']['place']['dies'][:2] == [3, 0] and c_['link']['place']['dies'][3:] == [2, 0] and V._place_away(dict(dies=[0, 1, [], 0, 0], order=[2, 2, []])) == [] and V._place_away(dict(dies=[1, 1, [], 0, 1])) == ['dies'] and c_['judge'] == 'dies-only' and 'link_away' not in c_ and V._link_tail(c_) == ('', '   link = (the figures of the baseline)  dies 3→0'), V._link_tail(c_)
+    assert V._place_text(base['link']['place'], base=True).startswith('  order 1 (g +2)  dies 3 (m.c: memcpy -12 (abstract instance), ') and V._link_tail(a_)[1] == ''
+    for k in ('dies-only (code, rows and scope trees of the baseline', 'ord, dord, ord_first[], dies, ddies', 'place{order: [before, after, names]'): assert k in contracts.CONTRACTS['variants'][2], k
+    assert 'dies-only' in V.__doc__ and '`order N`' in V.__doc__
+
+def n10_names_of_clones_and_an_object_of_ones_own():
+    """`recoder why` / `recoder cmp`: a clone the compiler split off answers to the name the source has for it with its suffix
+    (`f.part.14` / `f.part` for `_Z1fjPPcPv.part.14`) - plain `f` stands for the function and its clones alike -, and `why <unit>
+    <file.o> [function...]` compares that object with the original of the unit (it used to show the build copy and then say the
+    object is no function). The new commands are registered: dies, early."""
+    syms = ['_Z4statjPPcPv', '_Z4statjPPcPv.part.14', '_ZN6Parser4peekEv.constprop.3', 'fold.isra.5', 'fold', '_ZL4procPv.part.2.cold.7']
+    N = lambda *n: cli._cmp_names('zz', syms, list(n))
+    assert N('stat.part.14') == ['_Z4statjPPcPv.part.14'] and N('stat.part') == ['_Z4statjPPcPv.part.14'] and N('stat') == ['_Z4statjPPcPv', '_Z4statjPPcPv.part.14'] and N('_Z4statjPPcPv.part') == ['_Z4statjPPcPv.part']
+    assert N('Parser::peek.constprop.3') == ['_ZN6Parser4peekEv.constprop.3'] and N('peek.constprop') == ['_ZN6Parser4peekEv.constprop.3'] and N('peek') == ['_ZN6Parser4peekEv.constprop.3'] and N('fold.isra') == ['fold.isra'] and N('fold') == ['fold']
+    assert N('proc.part.2.cold.7') == ['_ZL4procPv.part.2.cold.7'] and N('proc.part.cold') == ['_ZL4procPv.part.2.cold.7'] and N('stat.part.9') == ['stat.part.9'] and N('nope.part') == ['nope.part']      # (another clone number, a name nobody has: left as asked - `no such function`)
+    assert cli._src_forms('_Z4statjPPcPv.part.14') == {'stat', 'stat.part.14', 'stat.part', '_Z4statjPPcPv.part.14', '_Z4statjPPcPv.part'} and cli._src_forms('main') == {'main'}
+    src = inspect.getsource(cli.p_why); assert '_why_file(a, status.EB' in src and 'given[0]' in src and "funcs[1:]" in src and 'no such function in %s' in inspect.getsource(cli._why_file)
+    ps = cli.build_parser(); a = ps.parse_args(['why', 'unit', 'x/y.o', 'f']); assert a.target == 'unit' and a.funcs == ['x/y.o', 'f']
+    a = ps.parse_args(['dies', 'unit', 'x.elf', '--cu', 'm', '--cu', 'n', '--around', '1']); assert a.orig == 'unit' and a.rebuilt == 'x.elf' and a.cu == ['m', 'n'] and a.around == 1 and ps.parse_args(['dies', 'unit']).rebuilt is None
+    a = ps.parse_args(['early', 'v.dump', '--einline', 'e.dump', '--addr', 'f', '--drop', 'g:h', '--range', '3,9', '--tree']); assert a.dump == 'v.dump' and a.einline == 'e.dump' and a.addr == ['f'] and a.drop == ['g:h'] and a.range == '3,9' and a.tree
+    for c in ('dies', 'early'): assert c in cli.NOCFG and c in contracts.CONTRACTS, c
+    for bad in (['early', 'v', '--range', 'x'], ['early', 'v', '--drop', 'nocolon']):
+        try: cli.p_early(ps.parse_args(bad)); assert False, bad
+        except SystemExit as e: assert str(e.code).startswith('early: --'), e.code
+
+TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g13_probe_sweep_with_50, g14_probe_first_match, g15_probe_control, g10_line_numbers, g11_case_guard_entries, g12_case_groups_that_run_on, p1_prov_marks_and_mentions, p2_prov_counts_functions, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h14_error_reasons, h15_port_arg_count, h16_port_structure, h8_port_helpers, h9_states_of_current_sources, h20_skipped_pairs, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, h17_line_layout, h19_line_directives, h18_line_judge, h23_rows_of_functions_an_edit_does_not_touch, h24_line_directive_still_in_force_at_a_pin, h26_line_directive_judged_by_the_line_table, h27_directive_paths_stay_the_destination_s, h28_a_definition_the_carried_call_needs, k1_locks, k2_lock_waits_are_told, k3_log_options_need_a_name, k4_wait_finds_commands_by_their_own_arguments, k5_wait_limit, h5_patch_names, h21_edited_copy_names, h22_evidence_comments, l1_guard_relations, l2_value_source_rules, l3_bit_tests_locals_and_computed,
+         i3_cxx_names, i10_brackets_in_comments, i4_plugin_interface, i11_container_names, i12_variants_spec_and_edits, i13_variants_rows_keep_and_names, i14_cmp_names, i15_type_sweep, i16_signs_verdicts_and_a_pool_that_survives, h25_pins_locals_and_heads, g16_probe_quick_and_progress, g17_probe_bisect, j1_scope_trees, j2_call_sites_by_offset, j3_variants_tell_function_order_and_lost_matches, j4_jump_tables_parse_and_text, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts,
+         m1_tables_one_side_has, m2_wait_sessions, m3_type_sweep_combinations_and_callees, m4_stack_frames, m5_lint_inlined_destructor, m6_bool_results_of_callees, m7_isolate_pruning_and_marked_probability, g18_branches_not_in_comments_and_over_lines, m8_isolate_grid_passes_verdicts_pairs, m9_statement_marker_and_predictor_copy, m10_containers_that_stay,
+         n1_a_jump_table_ends_where_its_literal_pool_begins, n2_link_layout_figures_and_what_moves_away, n3_variants_link_check_and_num_labels, n4_isolate_says_what_it_is_at, n5_status_names_the_linked_file_and_the_num, n6_block_order_simulator, n7_block_order_of_gcc5, n8_link_layout_taken_apart, n9_where_things_stand, n10_names_of_clones_and_an_object_of_ones_own]
 
 def run(verbose=False, out=print):
     ok = bad = 0

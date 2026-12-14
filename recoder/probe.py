@@ -36,7 +36,7 @@ number in the dumps, in __LINE__ and in the line table of the original. Where th
 .src with '@N' pins) it is given behind it as `(src N)`. core.line_map makes the map with the line generator of the target itself;
 the prediction of a branch is read from the dump through it (locate / predicted).
 Diagnostic markers are written to copies in the work directory only. The source tree is read only, and guards.check rejects the markers in the apply path."""
-import os, re, sys, json, glob, time, shutil, subprocess
+import os, re, sys, json, glob, time, bisect, shutil, subprocess
 from . import core, search, config
 from . import patterns as PT
 from .core import db, now, _strip
@@ -67,38 +67,72 @@ def _const_cond(c):
 
 def branches(L, ob=0, limit=None):
     """Function lines L (@N lines included) -> [dict(k, i=index into L, a, b=column range of the condition, kind, cond, sub)].
-    Only if/while/for conditions that close on the same line (multi-line conditions, the ternary operator and switch are not covered).
-    i is a position in the text, not a line number anybody else uses: locate gives the branches their line numbers."""
+    The if / while / for conditions of the code - what stands in a comment (`//`, `/* */` on one line or over several), in a string,
+    on a preprocessor line or between `#if 0` and its `#else` / `#endif` is no branch - and their top-level && / || operands. A
+    condition (or an operand) that ends on a later line carries i2, the index of that line: b is then a column of line i2; pin and
+    preprocessor lines in between stay where they are. The ternary operator and switch are not covered.
+    i is a position in the text, not a line number anybody else uses: locate gives the branches their line numbers.
+    (The numbers k count these entries in the order of the text. Until version 2 of the list a condition inside a `/* */` comment
+    was counted and a condition over several lines was not: numbers written down before that may name another branch now.)"""
+    from . import srctext
+    M = srctext.code_mask(L); MS = srctext.code_mask(L, strings=True)
+    for i in range(min(ob, len(M))): M[i] = ' ' * len(M[i])
+    T = '\n'.join(M); st = [0]
+    for m_ in M: st.append(st[-1] + len(m_) + 1)
+    def pos(o):
+        i = bisect.bisect_right(st, o) - 1
+        return i, o - st[i]
+    def text(a, b):
+        (i, ca), (i2, cb) = pos(a), pos(b)
+        if i == i2: return L[i][ca:cb]
+        return ' '.join(x for x in (MS[q][(ca if q == i else 0):(cb if q == i2 else len(MS[q]))].strip() for q in range(i, i2 + 1)) if x)      # (over several lines: without the comments and the pins in between)
+    def entry(a, b, kind, sub):
+        (i, ca), (i2, cb) = pos(a), pos(b)
+        e = dict(i=i, a=ca, b=cb, kind=kind, cond=text(a, b).strip() if sub is None else text(a, b), sub=sub)
+        if i2 != i: e['i2'] = i2
+        return e
     out = []
-    for i in range(ob, len(L)):
-        l = L[i]
-        if l.startswith('@') or l.lstrip().startswith('#'): continue
-        s = _strip(l); s = s + ' ' * (len(l) - len(s))
-        for m in re.finditer(r'\b(if|while|for)\s*\(', s):
-            o = m.end() - 1; j = PT.balanced(s, o)
-            if j < 0: continue
-            a, b = o + 1, j; kind = m.group(1)
-            if kind == 'for':
-                parts = []; d = 0; st = a
-                for x in range(a, b):
-                    if s[x] in '([': d += 1
-                    elif s[x] in ')]': d -= 1
-                    elif s[x] == ';' and d == 0: parts.append((st, x)); st = x + 1
-                parts.append((st, b))
-                if len(parts) != 3: continue
-                a, b = parts[1]
-                while a < b and s[a].isspace(): a += 1
-                while b > a and s[b - 1].isspace(): b -= 1
-            cond = l[a:b]
-            if _const_cond(s[a:b]) or MARK in cond: continue
-            if re.match(r'^\s*(?:const\s+)?(?:unsigned\s+|struct\s+)?\w+[\s\*]+\w+\s*=[^=]', cond): continue          # declaration inside the condition
-            out.append(dict(i=i, a=a, b=b, kind=kind, cond=cond.strip(), sub=None))
-            for x, y, op in _top_split(s[a:b]):
-                while x < y and s[a + x].isspace(): x += 1
-                while y > x and s[a + y - 1].isspace(): y -= 1
-                if y > x: out.append(dict(i=i, a=a + x, b=a + y, kind=kind + op, cond=l[a + x:a + y], sub=op))
+    for m in re.finditer(r'\b(if|while|for)\s*\(', T):
+        o = m.end() - 1; j = PT.balanced(T, o)
+        if j < 0: continue
+        a, b = o + 1, j; kind = m.group(1)
+        if '{' in T[a:b] or '}' in T[a:b]: continue                 # (brackets that do not belong together: a macro opens or closes one)
+        if kind == 'for':
+            parts = []; d = 0; s0 = a
+            for x in range(a, b):
+                if T[x] in '([': d += 1
+                elif T[x] in ')]': d -= 1
+                elif T[x] == ';' and d == 0: parts.append((s0, x)); s0 = x + 1
+            parts.append((s0, b))
+            if len(parts) != 3: continue
+            a, b = parts[1]
+        elif ';' in T[a:b]: continue
+        while a < b and T[a].isspace(): a += 1
+        while b > a and T[b - 1].isspace(): b -= 1
+        cond = text(a, b)
+        if _const_cond(T[a:b]) or MARK in cond: continue
+        if re.match(r'^\s*(?:const\s+)?(?:unsigned\s+|struct\s+)?\w+[\s\*]+\w+\s*=[^=]', cond): continue          # declaration inside the condition
+        out.append(entry(a, b, kind, None))
+        for x, y, op in _top_split(T[a:b]):
+            while x < y and T[a + x].isspace(): x += 1
+            while y > x and T[a + y - 1].isspace(): y -= 1
+            if y > x: out.append(entry(a + x, a + y, kind + op, op))
     for k, br in enumerate(out): br['k'] = k
     return out[:limit] if limit else out
+
+def _end(br): return (br.get('i2', br['i']), br['b'])
+
+def wrap(L, sets, text):
+    """Put text around branches: sets = [(branch, direction)], text(direction) -> (what goes in front, what goes behind) -> a copy
+    of L, or None when two of the ranges overlap (a whole condition and one of its operands). A range may end on a later line."""
+    N = list(L); ins = []
+    for n, (br, d) in enumerate(sets):
+        for br2, _ in sets[:n]:
+            if not ((br2['i'], br2['a']) >= _end(br) or _end(br2) <= (br['i'], br['a'])): return None
+        o, c = text(d); ins.append((br['i'], br['a'], 0, o)); ins.append(_end(br) + (1, c))
+    for i, col, close, t in sorted(ins, key=lambda x: (-x[0], -x[1], x[2])):
+        N[i] = N[i][:col] + t + N[i][col:]
+    return N
 
 def locate(ctx, brs, lm=None):
     """Give the branches their line numbers (lm = core.line_map of the file of ctx) -> brs. Per branch:
@@ -112,22 +146,13 @@ def locate(ctx, brs, lm=None):
     return brs
 
 def inject(L, sets):
-    """Apply sets = [(branch, direction 0|1)] to a copy of L (right to left within a line; of overlapping ranges the inner first). None when they cannot be combined."""
-    N = list(L); byline = {}
-    for br, d in sets: byline.setdefault(br['i'], []).append((br, d))
-    for i, items in byline.items():
-        items.sort(key=lambda x: (-x[0]['a'], x[0]['b']))
-        for n, (br, d) in enumerate(items):
-            for br2, _ in items[:n]:
-                if not (br2['a'] >= br['b'] or br2['b'] <= br['a']): return None        # overlap (whole condition + one of its operands)
-            l = N[i]
-            N[i] = l[:br['a']] + '%s(!!(' % MARK + l[br['a']:br['b']] + '), %d)' % d + l[br['b']:]
-    return N
+    """Apply sets = [(branch, direction 0|1)] to a copy of L. None when they cannot be combined (a whole condition and one of its operands)."""
+    return wrap(L, sets, lambda d: ('%s(!!(' % MARK, '), %d)' % d))
 
 # ---------------------------------------------------------------- natural-form candidates (source forms without diagnostic markers)
 def nat_dup_nested(ctx, br):
     """Nested duplicate guard: `if (C) {...}` -> `if (C) { if (C) {...} }`, `if (C) S;` -> `if (C) if (C) S;` (pure expressions only - behaviour unchanged)."""
-    if br['kind'] != 'if' or br['sub'] or not PT.pure_expr(br['cond']): return
+    if br['kind'] != 'if' or br['sub'] or 'i2' in br or not PT.pure_expr(br['cond']): return
     L = ctx.L; i = br['i']; l = L[i]; rest = l[br['b'] + 1:]
     if rest.strip() == '{':
         j = PT._close_of(L, i)
@@ -144,7 +169,7 @@ def nat_dup_nested(ctx, br):
 
 def nat_dead_neg(ctx, br):
     """Dead negated guard: the statement S right after an early exit `if (C) return/goto/break/continue ...;` becomes `if (!C) S` (pure expression, S a one-line statement)."""
-    if br['kind'] != 'if' or br['sub'] or not PT.pure_expr(br['cond']): return
+    if br['kind'] != 'if' or br['sub'] or 'i2' in br or not PT.pure_expr(br['cond']): return
     L = ctx.L; i = br['i']; l = L[i]; rest = l[br['b'] + 1:].strip()
     if not re.match(r'^\{?\s*(return\b[^;]*|goto\s+\w+|break|continue)\s*;\s*\}?\s*$', rest): return
     for j in range(i + 1, len(L) - 1):
@@ -212,7 +237,7 @@ def pair_plan(brs, tab, probs, m0, lead=()):
     Left out: a setting one half of which does not compile alone, and a pair whose ranges overlap (a whole condition and one of its operands)."""
     base = (m0[0], m0[1]); by = {b['k']: b for b in brs}
     live = {b['k']: any(tab.get((b['k'], d, N)) is not None and tab[(b['k'], d, N)][:2] != base for d in (1, 0) for N in probs) for b in brs}
-    apart = lambda b1, b2: not (b1['i'] == b2['i'] and not (b2['a'] >= b1['b'] or b2['b'] <= b1['a']))
+    apart = lambda b1, b2: (b2['i'], b2['a']) >= _end(b1) or _end(b2) <= (b1['i'], b1['a'])
     out = {}
     def add(key, tier, b1, d1, b2, d2, N):
         if b1['k'] > b2['k']: b1, d1, b2, d2 = b2, d2, b1, d1
@@ -317,7 +342,22 @@ def _sig(r, fn):
     if 'error' in r: return None
     return (tuple(r.get('fdiff', {}).get(fn) or ()), r.get('match'), tuple(r.get('funcs', {}).get(fn) or ()))
 
-def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=print, save=True, refine=True, combos=None, quick=False, bisect=False):
+def statement_check(t, fn, k, J=12, cu=None):
+    """One branch measured again by `recoder isolate`: the function alone, the statement marker (no temporaries; a copy of the
+    compiler proper gives the way into the guarded block its probability). -> dict(how, marker, match, best_dbt, best_at, text)
+    | None when that cannot be done here (no compiler proper at hand, the function is not isolable, the branch has no place
+    for the marker)."""
+    try:
+        from . import isolate
+        if cu is not None and not core.tc(t).predict_mode(core.TARGETS[t], cu)[0]: return None      # (no compiler proper at hand: nothing to add to what the sweep said)
+        r = isolate.run(t, fn, J=J, grid=True, only=[k], marker='stmt', out=lambda s: None)
+        e = next((x for x in r.get('branches') or () if x['k'] == k), None)
+        if e is None or e.get('how') != 'stmt': return None
+        lines = [l for l in isolate.table(r) if l.lstrip().startswith('#%d ' % k)]
+        return dict(how='stmt', marker=e['marker'], match=e['match'], best_dbt=e.get('best_dbt'), best_at=e['best_at'], now=r.get('now'), text=(' '.join(lines[0].split()) if lines else e['marker']) + '   (now %s)' % r.get('now'))
+    except BaseException: return None
+
+def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=print, save=True, refine=True, combos=None, quick=False, bisect=False, verify=False):
     """-> dict(target, func, cu, base (diff/CU), branches[...], best, combo, natural[...], verdict). The diagnosis happens in copies only.
     quick: a screen first - every branch in both directions at the strongest hit rate only; the branches whose two extremes leave the
     function as the comparer saw it (_sig) are taken as inert and get no sweep and no place in the two-branch stage (res['inert']).
@@ -327,7 +367,10 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
     rates that give the same function is not compiled and stands in the table with that result (cells with assumed = True,
     printed with a `~`; res['sweep'] = dict(mode='bisect', compiled, grid, rounds)). For a function most of whose branches move -
     where the screen of quick leaves nearly everything to sweep - this saves a quarter to a half of the compiles; a change that
-    comes and goes again between two swept hit rates is missed (a few cells in a hundred on such a function)."""
+    comes and goes again between two swept hit rates is missed (a few cells in a hundred on such a function).
+    Each branch carries `reference`: does the baseline (its verdict and diff count) come back at some setting that counts with the
+    marker in place - where it does not, the marker may change the code by itself (res['marker_changes'], a `!` line). verify: the
+    best branch is measured again by `recoder isolate` with the statement marker (statement_check: res['best']['statement'])."""
     con = db(); con.executescript(SCHEMA)
     fn = search.resolve(t, fn)
     row = con.execute('select cu, state from functions where target=? and func=?', (t, fn)).fetchone()
@@ -453,6 +496,9 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
         ps = [p for p, c in cells.items() if bb and _ckey(c) == bb and not c.get('unstable')]
         e = dict(k=k, line=br['line'], file=br['file'], src_line=br['src'], at=br['at'], kind=br['kind'], cond=br['cond'][:80], cells={str(p): cells[p] for p in sorted(cells)}, err=nerr, pred=pred.get(br['i']),
                  best=dict(ok=not bb[0], diff=bb[1], cu=-bb[2], dir=bk[0], N=bk[1], p=sorted(ps)) if bb else None)
+        # does the baseline come back with the marker in place? Where it does at no setting that counts, the marker itself changes the code
+        # (it is an expression: temporaries, another way to put && / || together) and what the row shows is marker and probability together
+        e['reference'] = any(tab.get((k, d, N)) is not None and tab[(k, d, N)][:2] == m0[:2] for d in (1, 0) for N in probs if N not in bad)
         res['branches'].append(e)
         if bb and (best_all is None or bb < best_all): best_all = bb; best_key = (k, bk[0], bk[1])
     rank = sorted([e for e in res['branches'] if e['best']], key=lambda e: (not e['best']['ok'], e['best']['diff'], -e['best']['cu']))
@@ -488,14 +534,22 @@ def run(t, fn, J=12, probs=None, depth=2, natural=True, only=None, top=8, out=pr
     for e in rank[:top]:
         b_ = e['best']; mark = 'match' if b_['ok'] else ('better' if b_['diff'] < m0[1] else ('same' if b_['diff'] == m0[1] else 'worse'))
         row_ = ' '.join(('(%s:%s)' if c.get('unstable') else '%s:%s') % (p, ('M' if c['ok'] else str(c['diff'])) + ('~' if c.get('assumed') else '')) for p, c in sorted(e['cells'].items(), key=lambda x: int(x[0])))
-        out('   #%-2d %-*s %-6s %-44s → %s diff %d (p=%s)   [p:diff %s]' % (e['k'], wat, e['at'], e['kind'], e['cond'][:44], mark, b_['diff'], _prange(b_['p']), row_))
+        out('   #%-2d %-*s %-6s %-44s → %s diff %d (p=%s)   [p:diff %s]%s' % (e['k'], wat, e['at'], e['kind'], e['cond'][:44], mark, b_['diff'], _prange(b_['p']), row_, '' if e.get('reference', True) else '   ! marker: the baseline comes back at no setting'))
         if e.get('pred') and (b_['diff'] < m0[1] or b_['ok']):
             for q in e['pred']: out('        prediction for the current source (bb %d%s): true %g%%  <- %s' % (q['bb'], ', line +-1 approximation' if q.get('approx') else '', q['comb'], pred_text(q)))
     if len(rank) > top: out('   ... %d more (--top)' % (len(rank) - top))
     res['best'] = None
     if best_key:
         e = next(x for x in res['branches'] if x['k'] == best_key[0])
-        res['best'] = dict(k=e['k'], line=e['line'], file=e['file'], src_line=e['src_line'], at=e['at'], cond=e['cond'], kind=e['kind'], pred=e.get('pred'), **e['best'])
+        res['best'] = dict(k=e['k'], line=e['line'], file=e['file'], src_line=e['src_line'], at=e['at'], cond=e['cond'], kind=e['kind'], pred=e.get('pred'), reference=e.get('reference', True), **e['best'])
+    nomark = [e['k'] for e in res['branches'] if not e.get('reference', True)]; res['marker_changes'] = nomark
+    if nomark:
+        out('  ! marker: with the marker on %s the function is the baseline at no setting of the sweep - the marker itself may change the code there (an expression: temporaries, operands of && / || put together another way; or the probability the compiler gives the branch lies between two settings): what these rows show can be marker and probability together.' % (
+            ', '.join('#%d' % k for k in nomark[:16]) + (' ...' if len(nomark) > 16 else '')))
+        out('    `recoder isolate %s %s --grid` measures a branch with a statement marker that leaves the function as it is (where the compiler proper is at hand: caps.expect_patch), and says for every row whether it can be read as a probability' % (t, res['name']))
+    if verify and res['best'] and (res['best']['ok'] or res['best']['diff'] < m0[1]):
+        res['best']['statement'] = st_ = statement_check(t, fn, res['best']['k'], J, cu)
+        if st_: out('  the best branch #%d again, by itself and with the statement marker (no temporaries - `recoder isolate`): %s' % (res['best']['k'], st_['text']))
     # ---- 2) two branches together: direction and probability per branch (one hit rate N per compile: each is true N % or 100 - N %)
     res['combo'] = None; res['pairs'] = None
     if depth >= 2 and res['best'] and not res['best']['ok'] and len(brs) > 1:

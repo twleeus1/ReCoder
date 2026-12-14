@@ -143,8 +143,217 @@ def p_show(a):
     return dict(target=a.target, func=fn, variant=a.variant, changed=[f for f in F if F[f] != F0[f]])
 
 def p_verify(a):
+    from . import search, layout
+    kl = getattr(a, 'keep_linked', None)
+    if kl:
+        from . import variants as V
+        r = search.verify_copy(a.target, keep=V.linked_path(a.target, os.path.abspath(kl), V.BASE_DIR))
+    else: r = search.verify_copy(a.target)
+    p = dict(r)
+    if 'layout' in p: p['layout'] = dict(layout.measures(p['layout']), sha=p['layout'].get('sha'))     # (printed: the figures; the result keeps the sections too)
+    print(json.dumps(p, ensure_ascii=False))
+    if 'layout' in r:
+        try: print(_layout_line(a.target, None, r))
+        except Exception as e: print('link layout: not read (%r)' % (e,))
+    if kl: print('linked file kept: %s   (recoder exec %s --rebuilt %s <function...>)' % (r['kept'], _exec_unit(a.target) or '<build unit>', r['kept']) if r.get('kept') else 'linked file not kept: %s' % (r.get('keep_error') or r.get('error') or 'no product')[-200:])
+    return dict(r)
+
+def _exec_unit(t):
+    """The build unit `recoder exec` knows the original of target t by (its drivers, hooks and prototypes), or None."""
+    try:
+        from . import status, execcmp
+        return execcmp.unit_of(status, core.orig(t))
+    except Exception: return None
+
+def _exec_linked(t, path, funcs, worlds=None, J=None):
+    """The behaviour comparison of `recoder exec` on a linked file of target t that a full build in a copy left (fullbuild keep):
+    the functions (symbols or source names) run in the emulator, the original against the file, as `recoder exec <original>
+    --rebuilt <path> <function...>` does - with the drivers registered for the unit of the original.
+    -> dict(file, worlds, funcs = [dict(name, verdict (DIFFERS | no difference | not compared | not run), worlds, same, differ,
+    cut, weak)], differ / not_compared / not_run = numbers of functions, text = the lines of the run, error (it could not run))."""
+    from . import execcmp
+    L = []
+    try:
+        a = build_parser().parse_args(['exec', core.orig(t)] + list(funcs) + ['--rebuilt', path] + (['-n', str(worlds)] if worlds else []) + (['-j', str(J)] if J else []))
+        r = execcmp.main(a, out=L.append)
+    except SystemExit as e: return dict(file=path, funcs=[], differ=0, not_compared=0, not_run=len(funcs), text=L, error=str(e.code) if e.code not in (None, 0) else 'exec ended')
+    except Exception as e: return dict(file=path, funcs=[], differ=0, not_compared=0, not_run=len(funcs), text=L, error=repr(e)[:200])
+    V_ = lambda x: 'not run' if x.get('error') else ('DIFFERS' if x.get('differ') else ('no difference' if x.get('same') else 'not compared'))
+    rows = [dict(name=x.get('name') or x.get('func') or '?', sym=x.get('func'), verdict=V_(x), worlds=x.get('worlds') or 0, same=x.get('same') or 0, differ=x.get('differ') or 0, cut=x.get('cut') or 0, weak=bool(x.get('weak'))) for x in r['funcs']]
+    rows += [dict(name=n, sym=n, verdict='not run', worlds=0, same=0, differ=0, cut=0, weak=False) for n in r.get('missing') or ()]
+    return dict(file=path, worlds=max([x['worlds'] for x in rows] + [0]), funcs=rows, differ=r['differ'], not_compared=r['not_compared'], not_run=r['not_run'], text=L, error=None)
+
+def _exec_new(base, x):
+    """The functions that differ in the run x and do not in the run base (the same functions on the linked file of the current
+    sources) -> names; None when base did not run (nothing to hold x against)."""
+    if base is None or base.get('error') or x.get('error'): return None
+    bd = {f['sym'] for f in base['funcs'] if f['verdict'] == 'DIFFERS'}
+    return [f['name'] for f in x['funcs'] if f['verdict'] == 'DIFFERS' and f['sym'] not in bd]
+
+def _edit_exec(t, F0, mods, func, b, v, worlds=None, J=None):
+    """`recoder apply-patch --exec`: the behaviour comparison on the linked file of the edit (v['kept'] of its full build in a
+    copy) - the function named on the command line, else the functions the edit writes - and, when one of them differs, the
+    same run on the linked file of the current sources (b['kept']) to tell what the edit brings from what was there before.
+    -> dict(funcs = the names run, worlds, edit = the run on the edit (_exec_linked without its text), base = the run on the
+    current sources | None (no function differs in the edit: not needed), new = the functions that differ in the edit only,
+    text = the lines of the functions that differ, error)."""
+    from . import guards
+    if func: names = [resolve(t, func)]
+    else: ed, _scope = guards.edited_funcs(F0, dict(F0, **mods), linkage=True); names = sorted(ed)
+    out = dict(funcs=names, worlds=0, edit=None, base=None, new=[], text=[], error=None)
+    if not names: out['error'] = 'the edit writes no function body - name the function to run on the command line (recoder apply-patch <target> <patch> <function> --exec)'; return out
+    if not v.get('kept'): out['error'] = 'the linked file of the edit was not kept (%s)' % (v.get('keep_error') or 'no product'); return out
+    slim = lambda x: {k: q for k, q in x.items() if k != 'text'}
+    x = _exec_linked(t, v['kept'], names, worlds, J); out.update(edit=slim(x), worlds=x.get('worlds') or 0, error=x.get('error'))
+    if x.get('error'): return out
+    if x['differ']:
+        out['text'] = [l[:300] for l in x['text'] if l.strip()][:14]
+        base = _exec_linked(t, b['kept'], names, worlds, J) if b.get('kept') else None
+        nw = _exec_new(base, x); out['base'] = slim(base) if base is not None else None
+        out['new'] = [f['name'] for f in x['funcs'] if f['verdict'] == 'DIFFERS'] if nw is None else nw      # (the current sources could not be run: every difference counts)
+    return out
+
+def _edit_exec_say(EX):
+    """Print what _edit_exec found -> what keeps a real apply back ('' when nothing does): functions that differ in the linked
+    file of the edit and not in that of the current sources, or runs that were asked for and could not be made."""
+    from . import variants as V
+    if EX.get('error'):
+        print('exec: not run - %s' % EX['error']); return 'the behaviour comparison --exec asks for could not be run (%s)' % ' '.join(str(EX['error']).split())[:160]
+    x = EX['edit']; nd = [f for f in x['funcs'] if f['verdict'] == 'DIFFERS']
+    print('%s   [the linked file of the edit against the original; functions: %s]' % (V._fmt_exec(dict(x, new=EX['new'] if nd else None)), ', '.join(EX['funcs'])[:200]))
+    for l in EX.get('text') or (): print('    ' + l)
+    if nd and not EX['new']: print('  (the same function(s) differ with the current sources too: not brought by the edit)')
+    if EX['new']: return 'the edit brings a difference in behaviour: %s differ%s from the original in the linked file of the edit and not in that of the current sources' % (', '.join(EX['new'][:6]), 's' if len(EX['new']) == 1 else '')
+    return ''
+
+_ORIG_LAYOUT = {}
+def _orig_layout(t):
+    from . import layout
+    if t not in _ORIG_LAYOUT: _ORIG_LAYOUT[t] = layout.full(core.orig(t))       # (with its parts: per function, per section)
+    return _ORIG_LAYOUT[t]
+
+def _layout_line(t, b, v, label=None):
+    """One line for the linked file of a full build v (against the build before, b, when there is one): the figures of
+    layout.compare (`=` behind a figure: the original's) and its SHA-256 next to the original's."""
+    from . import layout
+    O = _orig_layout(t); c = layout.compare(O, b.get('layout') if b else None, v['layout'])
+    sha = lambda L: (L.get('sha') or '?')[:16]
+    return 'link layout%s: %s   sha256 %s%s (original %s%s)' % (' ' + (label or 'of the edit') if b else '', layout.text(c), ('%s -> ' % sha(b['layout'])) if b and b.get('layout') else '', sha(v['layout']), sha(O),
+                                                                 ' - IDENTICAL' if v['layout'].get('sha') == O.get('sha') else '')
+
+def _layout_check(t, b, v, what='edit'):
+    """Apply path: what the edit does to the linked file - the size of `.text`, the sizes of the LOAD segments and where the later
+    ones begin, the size of the file - against the original and against the build before (layout.compare; both are full builds in
+    a copy). Printed in one line, and below it what the figures are made of (layout.breakdown): the parts the edit alters - per
+    function its code, its unwind entry, its line program; per section what the functions leave of it - and what it is held to.
+    The edit is held to the parts it alters, not to the sums: a function that reaches the original can move a sum away from
+    the original because other functions, which the edit does not touch, still differ the other way - that is named
+    (`further only by parts the edit does not alter`) and is no regression. A part the edit moves away from the original is:
+    LINK REGRESSION. The function comparer does not see it (a function 4 bytes closer to the original's size can push `.text`
+    8 bytes away from it when the padding in front of an aligned function behind it grows), and it is what keeps the linked
+    file from being the original.
+    -> dict(known, rows, away[figures that end further from the original], held[what the edit is held to - the gate],
+    explained[sections / figures further only by parts the edit does not alter], breakdown[lines], closer[names], equal,
+    text (what it is held to), sha[before, after, original], num{CU: [before, after]})."""
+    from . import layout
+    if 'layout' not in b or 'layout' not in v or not v['layout'].get('elf') or not b['layout'].get('elf'):
+        print('link layout: not compared (%s)' % (b.get('layout_error') or v.get('layout_error') or 'the product is no ELF file')); return dict(known=False, rows=[], away=[], held=[], explained=[], breakdown=[], closer=[], equal=None, text='')
+    O = _orig_layout(t); c = layout.compare(O, b['layout'], v['layout']); bd = layout.breakdown(c, what)
+    print(_layout_line(t, b, v, 'of the %s' % what))
+    for l in bd: print('  ' + l)
+    if c['held']: print('  ! LINK REGRESSION: the %s moves %s away from the original - %s' % (what, ', '.join(c['held']), layout.held_text(c)))
+    nb, nv = b.get('num') or {}, v.get('num') or {}
+    num = {cu: [nb.get(cu), nv.get(cu)] for cu in nv if nb.get(cu) or nv.get(cu)}
+    return dict(known=True, rows=c['rows'], away=c['away'], held=c['held'], explained=c['explained'], breakdown=bd, closer=c['closer'], equal=c['equal'], text=layout.held_text(c), sections=c['sections'][:12],
+                sha=[b['layout'].get('sha'), v['layout'].get('sha'), O.get('sha')], num=num)
+
+def _place_check(t, b, v, what='edit'):
+    """Apply path: where things stand in the linked file, beyond its sizes - against the original and against the build before
+    (both full builds in a copy; search.fullbuild: res['order'], res['dies']).
+    order: the functions that stand at another place among the others than in the original (layout.order) - said when it changes.
+    dies: the entries directly below the compilation units of .debug_info that stand at another place (dies.py) - types,
+    variables, functions, and the abstract instance of every function that was inlined somewhere. The compiler writes an
+    abstract instance when it first inlines the function, so their order is the order the early passes took the functions in:
+    an edit that gives a function one call more, or makes one a leaf, can change that order while every function, every line
+    row and every size stays as it is - and the linked file is no longer the original. The edit is held to it: a unit whose
+    abstract instances - compared among themselves - end further from the original's order than before is a DEBUG-INFO
+    REGRESSION (the gate, as for the link layout). The other entries are counted and said (`A -> B out of place`), not held
+    against the edit: where a function with code stands, and whether it is there, is what the function comparer, the order of
+    the functions and the link layout judge.
+    -> dict(known (the debug information of both builds was read), order = [before, after] | None, dies = [before, after] | None
+    (every entry out of place), abs = [before, after] (the abstract instances among themselves),
+    held = [units whose abstract instances end further from the original: what the edit is held to], closer = [...], changed = [units with another order],
+    first = [[unit, entry, by, kind]] of the edit, text (what it is held to))."""
+    from . import dies
+    out = dict(known=False, order=None, dies=None, abs=None, held=[], closer=[], changed=[], first=[], text='')
+    ob, ov = b.get('order'), v.get('order')
+    if ob is not None and ov is not None:
+        out['order'] = [ob['moved'], ov['moved']]
+        if ob['moved'] != ov['moved'] or ob.get('first') != ov.get('first'):
+            print('function order of the linked file (functions at another place among the others than in the original): %d -> %d%s' % (
+                ob['moved'], ov['moved'], ' (%s%s)' % (', '.join('%s %+d' % (m['func'][:40], m['by']) for m in ov['first'][:4]), ' ...' if ov['moved'] > 4 else '') if ov['moved'] else ''))
+    db_, dv = b.get('dies'), v.get('dies'); dl = dies.delta(db_, dv)
+    if dl is None: return out
+    out.update(known=True, dies=[dl['before'], dl['after']], abs=dl['abs'], held=dl['away'], closer=dl['closer'], changed=dl['changed'], first=dv.get('first') or [], text=dies.away_text(db_, dv, dl))
+    print('debug info of the %s (.debug_info, entries below each compilation unit against the original): %d -> %d out of place%s%s%s' % (
+        what, dl['before'], dl['after'], ' (abstract instances among themselves: %d -> %d)' % tuple(dl['abs']) if (dl['abs'][0] != dl['before'] or dl['abs'][1] != dl['after']) else '',
+        ': ' + dies.first_text(dv.get('first') or (), 5) + (' ...' if dl['after'] > 5 else '') if dl['after'] else '',
+        ' - the same number in another order in %s' % ', '.join(dl['changed'][:4]) if (dl['changed'] and dl['before'] == dl['after'] and not dl['away']) else ''))
+    if dl['away'] and not v.get('identical'):
+        print('  ! DEBUG-INFO REGRESSION: the %s moves the abstract instances of .debug_info away from the order of the original - %s. No function and no size shows it (an abstract instance is written when the compiler first inlines the function: the order the early passes take the functions in changed, or a function is inlined that was not); the linked file differs by it' % (what, out['text']))
+    return out
+
+def _num_note(t, b, v):
+    """Apply path: what the `num` of the line above is made of - the sum over every CU of the target of the numbered symbols whose
+    gap differs from the original's (or, for a target scored by function order, of the functions out of place), per CU where it
+    is not 0. `recoder status -v` prints the same sum for the unit; `recoder variants` the part of the CUs it compiles; the
+    column `renum` of status is another thing (functions whose code matches under another clone number)."""
+    nb, nv = b.get('num') or {}, v.get('num') or {}
+    if not nv: return
+    kind = 'functions out of place in the order of the object' if core.feat(t, 'numgap') == 'order' else 'numbered symbols whose gap differs'
+    parts = ['%s %s' % (cu, nv[cu] if nb.get(cu) == nv[cu] else '%s -> %s' % (nb.get(cu), nv[cu])) for cu in nv if nb.get(cu) or nv[cu]]
+    print('  (num = %s, against the original, summed over all %d CU(s) of the target%s; `status -v` prints this sum, `variants` that of the CUs it compiles; `renum` of status counts clone numbers)' % (
+        kind, len(nv), ': ' + ', '.join(parts[:10]) + (' ...' if len(parts) > 10 else '') if parts else ''))
+
+def _line_funcs(t, b, v, show=8):
+    """Apply path: which functions the `line` of the line above counts otherwise than before - `line` is the number of functions
+    whose code matches the original and whose line table differs from it row by row, so `line 4 -> 5` alone does not say whose
+    rows moved. b / v = the full builds before and after (search.fullbuild(lint=True): rows[CU] with linebad, linedist, funcs).
+    Printed when the set changes, or when a function stays in it with other rows:
+      + a function that is counted now: its line table differed before too and its code matches only now (`code matches now`),
+        or its code matched and its rows were the original's (`rows changed`), or it is new
+      - a function that is counted no more: its rows are the original's now (`rows fixed`), or its code does not match any more
+        (`code differs now` - the count fell, the rows did not get better), or it is gone
+      ~ a function counted before and after whose number of differing rows changed
+    -> dict(known, before, after, new[{cu, func, rows, why}], gone[{cu, func, rows, why}], changed[{cu, func, before, after}])."""
     from . import search
-    r = search.verify_copy(a.target); print(json.dumps(r, ensure_ascii=False)); return dict(r)
+    rb, rv = b.get('rows') or {}, v.get('rows') or {}
+    out = dict(known=False, before=b.get('line'), after=v.get('line'), new=[], gone=[], changed=[])
+    if not any('linebad' in y for y in rv.values()) or not any('linebad' in x for x in rb.values()): return out
+    out['known'] = True
+    for cu, y in rv.items():
+        x = rb.get(cu)
+        if not x or 'linebad' not in x or 'linebad' not in y: continue
+        fx, fy = x.get('funcs') or {}, y.get('funcs') or {}; link = search.relink(fx, fy); back = {q: p for p, q in link.items()}
+        lb, lv = set(x['linebad']), set(y['linebad']); dx, dy = x.get('linedist') or {}, y.get('linedist') or {}
+        ok = lambda F, f: f in F and core.is_ok(F[f][2])
+        for f in y['linebad']:
+            p = back.get(f, f)
+            if p in lb:
+                if dx.get(p) != dy.get(f): out['changed'].append(dict(cu=cu, func=f, before=dx.get(p), after=dy.get(f)))
+                continue
+            out['new'].append(dict(cu=cu, func=f, rows=dy.get(f), why='new function' if p not in fx else ('rows changed' if ok(fx, p) else 'code matches now')))
+        for p in x['linebad']:
+            f = link.get(p, p)
+            if f in lv: continue
+            out['gone'].append(dict(cu=cu, func=p, rows=dx.get(p), why='gone' if f not in fy else ('rows fixed' if ok(fy, f) else 'code differs now')))
+    if out['new'] or out['gone'] or out['changed']:
+        nm = lambda d: '%s (%s%s)' % (core.base_name(d['func'])[:40], d['cu'], '' if d.get('rows') is None else ', %d row(s) differ' % d['rows'])
+        parts = ['+ %s: %s' % (nm(d), d['why']) for d in out['new'][:show]] + ['- %s: %s' % (nm(d), d['why']) for d in out['gone'][:show]] + \
+                ['~ %s (%s): %s -> %s row(s) differ' % (core.base_name(d['func'])[:40], d['cu'], d['before'], d['after']) for d in out['changed'][:show]]
+        more = len(out['new']) + len(out['gone']) + len(out['changed']) - len(parts)
+        print('  line %s -> %s (functions whose code matches and whose line table differs from the original): %s%s' % (b.get('line'), v.get('line'), '; '.join(parts), ' ... (+%d)' % more if more > 0 else ''))
+    return out
 
 def _one_at_a_time(f):
     """A command that writes the sources of a.target (apply, apply-patch): several started at once on one target run one after the other,
@@ -170,9 +379,21 @@ def p_apply(a):
     S_ = lambda x: {k: x.get(k) for k in ('match', 'line', 'numgap', 'size', 'identical')}
     print('now match %d line %d num %d size %d -> variant match %d line %d num %d size %d%s' % (
         b['match'], b['line'], b['numgap'], b['size'], v['match'], v['line'], v['numgap'], v['size'], ' IDENTICAL' if v['identical'] else ''))
-    RL = dict(rows_lost=_rows_warn(b, v), rows_changed=_rows_changed(t, F0, mods, b, v), scopes=_scopes_changed(t, b, v), line_drift=_drift_warn(t, F0, mods, v))
+    _num_note(t, b, v)
+    RL = dict(line_funcs=_line_funcs(t, b, v), rows_lost=_rows_warn(b, v), rows_changed=_rows_changed(t, F0, mods, b, v), scopes=_scopes_changed(t, b, v), line_drift=_drift_warn(t, F0, mods, v), layout=_layout_check(t, b, v, 'variant'))
+    RL['place'] = _place_check(t, b, v, 'variant')
     lw, lb, lj = search.lint_gate(b, v)
     if not _lint_ok(t, fn, a.variant, b, v, lw, lb, lj, a.force): return dict(applied=False, reason='lint-rejected', before=S_(b), after=S_(v), **RL)
+    if RL['layout']['held'] and not v['identical']:
+        if not a.force:
+            print('not applied: the link layout moves away from the original (%s). --force when the original backs the change' % RL['layout']['text'])
+            return dict(applied=False, reason='layout-regressed', before=S_(b), after=S_(v), **RL)
+        print('  --force: applied although the link layout moves away from the original')
+    if RL['place']['held'] and not v['identical']:
+        if not a.force:
+            print('not applied: the abstract instances of .debug_info move away from the order of the original (%s). --force when the original backs the change' % RL['place']['text'])
+            return dict(applied=False, reason='dies-regressed', before=S_(b), after=S_(v), **RL)
+        print('  --force: applied although the abstract instances of .debug_info move away from the order of the original')
     osz = os.path.getsize(core.orig(t))
     better = v['identical'] or v['match'] > b['match'] or (v['match'] == b['match'] and (
         (v['line'] <= b['line'] and v['numgap'] <= b['numgap'] and (v['line'], v['numgap']) != (b['line'], b['numgap'])) or
@@ -552,15 +773,40 @@ def p_apply_patch(a):
     F0 = search.read_src(t)
     if not guards.check(F0, mods):
         _log_diag(t, resolve(t, a.func) if a.func else '(manual)', 'manual:' + (a.note or os.path.basename(a.patch))); return dict(applied=False, reason='diag-marker', files=sorted(mods))
-    b = search.verify_copy(t, lint=True); v = search.verify_copy(t, mods, lint=True)
+    kl = getattr(a, 'keep_linked', None); ex = getattr(a, 'exec_', None); tmpk = None
+    if kl or ex is not None:                                           # the linked files of the two builds are wanted: kept where asked, else for the runs of --exec only
+        import tempfile; from . import variants as V_
+        if kl: kl = os.path.abspath(kl)
+        else: os.makedirs(search.SP, exist_ok=True); tmpk = kl = tempfile.mkdtemp(prefix='applypatch_linked_', dir=search.SP)
+        pb, pv = V_.linked_path(t, kl, V_.BASE_DIR), '%s/%s' % (kl, os.path.basename(core.product(t)))
+        b = search.verify_copy(t, lint=True, keep=pb); v = search.verify_copy(t, mods, lint=True, keep=pv)
+    else: b = search.verify_copy(t, lint=True); v = search.verify_copy(t, mods, lint=True)
+    EX = None
+    try:
+        if ex is not None and 'error' not in v and 'error' not in b: EX = _edit_exec(t, F0, mods, a.func, b, v, ex or None, getattr(a, 'j', None))      # (run now, said below: the files go with their directory)
+    finally:
+        if tmpk: shutil.rmtree(tmpk, ignore_errors=True)
     if 'error' in v or 'error' in b:
         print('build error', v.get('error') or b.get('error')); return dict(applied=False, reason='build-error', files=sorted(mods), error=(v.get('error') or b.get('error'))[-400:], broken='edit' if 'error' not in b else 'current sources')
     S_ = lambda x: {k: x.get(k) for k in ('match', 'line', 'numgap', 'size', 'identical')}; G = {}
     RL = {}
+    if kl and not tmpk: RL['linked'] = dict(edit=v.get('kept'), base=b.get('kept'), error=v.get('keep_error') or b.get('keep_error'))
+    if EX is not None: RL['exec'] = EX
     R_ = lambda ok, why, aft=None, **kw: dict(dict(applied=ok, reason=why, files=sorted(mods), before=S_(b), after=S_(aft or v), **RL, **kw), **({'gates': G} if strict else {}))
     print('now match %d line %d num %d size %d -> edit match %d line %d num %d size %d%s' % (
         b['match'], b['line'], b['numgap'], b['size'], v['match'], v['line'], v['numgap'], v['size'], ' IDENTICAL' if v['identical'] else ''))
+    _num_note(t, b, v)
+    RL['line_funcs'] = _line_funcs(t, b, v)
     RL['rows_lost'] = _rows_warn(b, v); RL['rows_changed'] = _rows_changed(t, F0, mods, b, v); RL['scopes'] = _scopes_changed(t, b, v); RL['line_drift'] = _drift_warn(t, F0, mods, v)
+    RL['layout'] = LY = _layout_check(t, b, v)
+    away = bool(LY['held']) and not v['identical']                 # (what the edit is held to - layout.judge; a build that is the original cannot be away from it)
+    RL['place'] = PL = _place_check(t, b, v)
+    daway = bool(PL['held']) and not v['identical']                # (the abstract instances of .debug_info of a unit end further from the order of the original - dies.py)
+    if RL.get('linked'):
+        lk = RL['linked']
+        if lk['edit']: print('linked file of the edit kept: %s%s   (recoder exec %s --rebuilt %s <function...>)' % (lk['edit'], ' - of the current sources: %s' % lk['base'] if lk['base'] else '', _exec_unit(t) or '<build unit>', lk['edit']))
+        else: print('linked file of the edit not kept: %s' % (lk['error'] or 'no product'))
+    exbad = _edit_exec_say(EX) if EX is not None else None         # (--exec: what keeps the apply back - functions that differ in the edit only, or the runs that could not be made)
     fn = resolve(t, a.func) if a.func else '(manual)'
     lw, lb, lj = search.lint_gate(b, v)
     def log(res):
@@ -569,19 +815,38 @@ def p_apply_patch(a):
     if strict:
         g = guards.strict(t, F0, dict(F0, **mods), b, v)
         G.update(match_decreased=v['match'] < b['match'], lint_state=g['state'], lint_worse=[[core.base_name(f_), [list(k) for k in ks]] for f_, ks in (lw or [])],
-                 illusory=g['illusory'], call_added=g['call_added'], new_match=g['new_match'], edited=g['edited'], scope_change=g['scope_change'])
+                 illusory=g['illusory'], call_added=g['call_added'], new_match=g['new_match'], edited=g['edited'], scope_change=g['scope_change'], layout_away=list(LY['held']) if away else [], dies_away=list(PL['held']) if daway else [])
     if v['match'] < b['match'] and not a.force: print('not applied (the match count drops)'); log('manual-rejected'); return R_(False, 'match-decreased')
     if a.dry_run:
+        if away: print('link layout: %s move%s away from the original (a real apply would be rejected without --force)' % (', '.join(LY['held']), 's' if len(LY['held']) == 1 else ''))
+        elif LY.get('explained'): print('link layout: %s end%s further from the original only by parts the edit does not alter (a real apply would not be rejected for it)' % (', '.join(LY['explained']), 's' if len(LY['explained']) == 1 else ''))
+        if daway: print('debug info: the abstract instances of .debug_info of %s move away from the order of the original (a real apply would be rejected without --force)' % ', '.join(PL['held']))
         if lw:
             from . import audit
             print('semantic check: %d function(s) do not match and move away from the original semantically (a real apply would be rejected)' % len(lw))
             for f_, ks in lw[:8]: print('  %-44s %s' % (core.base_name(f_)[:44], audit.fmt_keys(ks)))
         elif lw is not None: print('semantic check: no function moved away from the original')
         if strict: print('strict checks: semantic state %s, illusory %s, calls added to unverified functions: %s' % ('available' if G['lint_state'] else 'UNAVAILABLE (would be rejected)', 'YES (would be rejected)' if G['illusory'] else 'no', ', '.join(G['call_added']) + ' (would be rejected)' if G['call_added'] else '-'))
-        print('dry-run: not applied'); return dict(R_(False, 'dry-run'), lint_worse=len(lw) if lw else 0)
+        if exbad: print('exec: %s (a real apply would be rejected without --force)' % exbad)
+        print('dry-run: not applied'); return dict(R_(False, 'dry-run'), lint_worse=len(lw) if lw else 0, layout_away=list(LY['held']) if away else [], dies_away=list(PL['held']) if daway else [], exec_bad=exbad or '')
     if strict and not G['lint_state']:
         print('not applied (--strict): the semantic state is unavailable (%s), so the edit cannot be checked' % lj[:120]); log('manual-rejected:no-lint'); return R_(False, 'lint-unavailable')
     if not _lint_ok(t, fn, 'manual:' + (a.note or os.path.basename(a.patch)), b, v, lw, lb, lj, a.force): return R_(False, 'lint-rejected')
+    if away:
+        if not a.force:
+            print('not applied: the link layout moves away from the original (%s) - the functions may look closer, the linked file is further from the original in what the edit alters (the lines `link parts` above). Use --force when the original backs the change' % LY['text'])
+            log('manual-rejected:layout'); return R_(False, 'layout-regressed')
+        print('  --force: applied although the link layout moves away from the original (recorded in attempts as layout-forced)')
+    if daway:
+        if not a.force:
+            print('not applied: the abstract instances of .debug_info move away from the order of the original (%s) - the functions, the line rows and the sizes may be as before or better, the linked file is further from the original in the order of its debug-information entries (the line `debug info` above; `recoder dies` shows the units side by side). Use --force when the original backs the change' % PL['text'])
+            log('manual-rejected:dies'); return R_(False, 'dies-regressed')
+        print('  --force: applied although the abstract instances of .debug_info move away from the order of the original (recorded in attempts as dies-forced)')
+    if exbad:                                                      # (--exec was asked for: a difference the edit brings, or runs that could not be made, keep it back)
+        if not a.force:
+            print('not applied: %s. Use --force when the original backs the change' % exbad)
+            log('manual-rejected:exec'); return R_(False, 'exec-differs' if (EX.get('new') and not EX.get('error')) else 'exec-unavailable')
+        print('  --force: applied although %s (recorded in attempts as exec-forced)' % exbad)
     if strict and G['illusory']:
         print('not applied (--strict): illusory gain - the match count rises (%d -> %d) but no edited function newly matches (newly matching: %s; edited: %s)' % (
             b['match'], v['match'], ', '.join(G['new_match']) or '-', ', '.join(G['edited']) or '-')); log('manual-rejected:illusory'); return R_(False, 'illusory')
@@ -595,7 +860,10 @@ def p_apply_patch(a):
         _revert(t, bak, mods)
         print('reverted', r.get('error', r.get('match'))); log('manual-reverted')
         return R_(False, 'reverted', backup=bak, rebuilt=dict(error=r['error'][-400:]) if 'error' in r else S_(r))
-    log('manual' + (':lint-forced' if lw else '')); print('applied: total match %d->%d, line %d->%d, num %d->%d, size %d' % (b['match'], r['match'], b['line'], r['line'], b['numgap'], r['numgap'], r['size']))
+    log('manual' + (':lint-forced' if lw else '') + (':layout-forced' if away else '') + (':dies-forced' if daway else '') + (':exec-forced' if exbad else '')); print('applied: total match %d->%d, line %d->%d, num %d->%d, size %d' % (b['match'], r['match'], b['line'], r['line'], b['numgap'], r['numgap'], r['size']))
+    if 'layout' in r and 'layout' in b:
+        try: print(_layout_line(t, b, r, 'after the apply'))
+        except Exception: pass
     return R_(True, 'applied', r, backup=bak)
 
 def p_rescore(a):
@@ -623,7 +891,8 @@ def p_status(a):
     rows, warns = status.run_all(a.targets or None, J=a.j, do_build=not a.no_build, record=not a.no_record)
     if not a.no_record:                               # refresh the provenance labels (prov) with the grades just computed
         try:
-            from . import prov; prov.update([r[0] for r in rows], {r[0]: r[3]['funcs'] for r in rows if r[3].get('funcs')})
+            fresh = [r for r in rows if not r[3].get('stale')]     # (a copy that is not of the current sources says nothing about them: its grades are not taken)
+            from . import prov; prov.update([r[0] for r in fresh], {r[0]: r[3]['funcs'] for r in fresh if r[3].get('funcs')})
         except Exception as e: print('provenance update failed: %r' % (e,))
     print(status.table(rows, a.v))
     if a.v:
@@ -631,9 +900,16 @@ def p_status(a):
             for cu, fn, g, why in cur.get('bad', []): print('  %-20s %-14s %-48s %-7s %s' % (label, cu, fn[:48], g, why if g == 'align' else why[:220]))      # (the cause of an align grade is shown whole: where the shift is taken up, what it comes from)
         sl = status.scope_lines(rows)
         if sl: print('debug scopes that differ from the original (inlined call sites, lexical blocks, declaration lines, extents):'); print('\n'.join(sl))
+        ll = status.link_lines(rows)
+        if ll:
+            print('linked files against the original - sha256; layout: size of .text, filesz / memsz of the LOAD segments and the file offset of the later ones, size of the file (`=` behind a figure: the original\'s); '
+                  'order: functions that stand at another place among the others (with the CU that defines each); num: numbered symbols / function order per CU as `apply-patch` counts them (the column renum above is another thing: clone numbers); '
+                  'dies: entries directly below the compilation units of .debug_info that stand at another place - the abstract instances of inlined functions come in the order the compiler first inlines them (`recoder dies <unit>` shows them side by side); unwind: .ARM.exidx / .ARM.extab entry by entry:')
+            print('\n'.join(ll))
     ok = sum(1 for r in rows if r[3]['sha_ok'])
     print('SHA identical %d / %d' % (ok, len(rows)))
     res = dict(rows=[dict(key=k, label=l, done=d, built=c['built'], sha_ok=c['sha_ok'], total=c['total'], unver=c.get('unver'), prev=(p_ or {}).get('total') if p_ else None, note=n_,
+                          link=c.get('link'), num=c.get('num'), stale=c.get('stale'),
                           scopes=[dict(cu=cu, func=fn, grade=g, brief=b_, detail=det[:8]) for cu, fn, g, b_, det in (c.get('scopes') or {}).get('bad', ())]) for k, l, d, c, p_, n_ in rows],
                sha_ok=ok, n=len(rows), warns=[list(w) for w in warns], unver=sum(r[3].get('unver') or 0 for r in rows), no_build=bool(a.no_build))
     if warns:
@@ -655,11 +931,26 @@ def _cmp_row(x, cu=None, full=False):
         sc = x['scopes']; d['scopes'] = dict(calls=sc['calls'], blocks=sc['blocks'], decls=sc['decls'], extents=sc['extents'], kinds=sc['kinds'], detail=scopes.lines(sc) if full else scopes.lines(sc)[:24])
         if sc.get('bysite'): d['scopes']['bysite'] = {k: sc['bysite'][k] for k in ('sites', 'paired', 'line', 'moved', 'only')}      # (the same bytes: the call sites paired by where their code begins)
     if full and x.get('sites'): d['sites'] = x['sites']        # (--sites: the whole table of the entries - scopes.sites)
+    if x.get('frame'): d['frame'] = x['frame']                 # (--frames: the stack frame against the original's - frames.compare)
+    if x.get('cases'):                                         # (--cases: the jump tables - switches.compare_tables)
+        from . import switches
+        d['cases'] = x['cases']; d['cases_flags'] = switches.flags(x['cases'])
     return d
+
+def _cases_total(found):
+    """--cases: the jump tables over the objects compared -> dict(tables, functions, and per flag the functions that have it)."""
+    from . import switches
+    out = dict(tables=sum(len(T) for T in found.values()), functions=len(found))
+    for k in switches.FLAGS: out[k.replace(' ', '_')] = sorted(f for f, T in found.items() if any(k in d['flags'] for d in T))
+    return out
 
 def _cmp_shown(a, x):
     """Is a function of a comparison among the rows of the result (-q leaves out the ones that match and whose debug scopes agree)?"""
-    return not a.q or x['grade'] != 'match' or x.get('renum') or bool(x.get('scopes'))
+    if not a.q or x['grade'] != 'match' or x.get('renum') or bool(x.get('scopes')): return True
+    if x.get('cases'):
+        from . import switches
+        return bool(switches.flags(x['cases'], False))
+    return False
 
 def _cmp_tables(a, names):
     """--sites: which functions get the whole table of their entries - the ones that differ, or every one asked for by name."""
@@ -693,15 +984,28 @@ def _unit_cus(u):
     except OSError: pass
     return out
 
+_CLONE_SFX = re.compile(r'(?:\.(?:constprop|part|isra|cold|lto_priv)(?:\.\d+)?)+$')
+
+def _src_forms(s):
+    """The names a function symbol can be asked for by, as the source has them: `f` for `_Z1fi`, `Class::method` or `method`
+    for a member - and for a clone of the compiler (`_Z1fi.part.14`, `f.constprop.3`, `f.isra.5.cold.7`) also the name with its
+    clone suffix, with and without the numbers: `f.part.14`, `f.part` (the clone itself; plain `f` stands for the function
+    and its clones alike)."""
+    from . import srctext
+    m = _CLONE_SFX.search(s); sfx = m.group(0) if m else ''; b = s[:m.start()] if m else s
+    forms = {core.base_name(b), '::'.join(srctext.cxx_parts(b) or ()), (srctext.cxx_parts(b) or [''])[-1]} - {''}
+    if sfx: forms |= {f + x for f in list(forms) + [b] for x in (sfx, re.sub(r'\.\d+', '', sfx))}
+    return forms
+
 def _cmp_names(t, syms, names):
     """The names asked for -> the function symbols they stand for among syms: the symbol itself (clone numbers aside), or its name in
-    the source - `f` for `_Z1fi`, `Class::method` or `method` for a member - when the symbol itself is not there."""
-    from . import fcmp, srctext
+    the source - `f` for `_Z1fi`, `Class::method` or `method` for a member; a clone by the source name with its suffix
+    (`f.part.14` / `f.part` for `_Z1fi.part.14`) - when the symbol itself is not there."""
+    from . import fcmp
     out = []
     for n in names:
         if any(s == n or fcmp.nclone(s) == n for s in syms): out.append(n); continue
-        short = lambda s: {core.base_name(s), '::'.join(srctext.cxx_parts(s) or ()), (srctext.cxx_parts(s) or [''])[-1]} - {''}
-        out += [s for s in syms if n in short(s)] or [n]
+        out += [s for s in syms if n in _src_forms(s)] or [n]
     return out
 
 def p_cmp(a):
@@ -709,8 +1013,14 @@ def p_cmp(a):
     its status build copy (rebuilt only when the copy is stale): `recoder cmp <unit> [--cu <CU>] [function...]`. The unit is given by
     its name, its label or the file name of its original; a CU name that one unit alone has stands for that unit and CU. A function
     is given by its symbol or by its name in the source."""
-    from . import fcmp, scopes
-    cfg = config.get(required=False); calls = a.d or a.calls or a.sites
+    from . import fcmp, scopes, switches, frames
+    cfg = config.get(required=False); calls = a.d or a.calls or a.sites; found = {}
+    def cases(orig, o, r, t, named):
+        """--cases: the jump tables of the functions compared (the rows of every table when functions were named)."""
+        if not a.cases: return False
+        try: found.update(switches.attach(orig, o, r, t=t if (cfg is not None and t in core.TARGETS) else None, cache=cfg is not None))
+        except Exception as ex: print('cases: the jump tables of %s could not be compared (%s)' % (os.path.basename(o), repr(ex)[:160]), file=sys.stderr)
+        return 'all' if named else True
     if cfg is not None and (a.obj is None or not os.path.isfile(a.obj)):
         from . import status, lint
         unit, cus = _cmp_unit(a.orig, a.cu) if not os.path.isfile(a.orig) else (None, None)
@@ -731,7 +1041,9 @@ def p_cmp(a):
                 r = fcmp.compare_obj(orig, o, names or None, diff=a.d); cu = os.path.basename(o)[:-2]
                 if names and not r['funcs']: continue
                 if status.BYNAME[unit].get('scopes', True) and scopes.attach(orig, o, r, tables=_cmp_tables(a, names)) is not None: sct = scopes.add(sct, r['scopes']['total']); scn += r['scopes']['paired']
-                print('== %s' % cu); print(fcmp.fmt(r, v=a.v, only_bad=a.q, calls=calls, sites=a.sites))
+                cs = cases(orig, o, r, unit, bool(names))
+                if a.frames: frames.attach(orig, o, r)
+                print('== %s' % cu); print(fcmp.fmt(r, v=a.v, only_bad=a.q, calls=calls, sites=a.sites, cases=cs, frames=a.frames))
                 for k in cnt: cnt[k] += r['count'][k]
                 unver += r['unver']; seen |= {fcmp.nclone(x['name']) for x in r['funcs']}
                 rows += [_cmp_row(x, cu, full=a.sites) for x in r['funcs'] if _cmp_shown(a, x)]
@@ -742,7 +1054,10 @@ def p_cmp(a):
                 if have: cnt['missing'] += 1; rows.append(dict(name=n, grade='missing', osize=max((O.syms[i][3] for i in (O.funcs.get(n) or O.nfuncs.get(fcmp.nclone(n)))), default=None), rsize=None, why='not in the rebuild', cu=None))
                 else: rows.append(dict(name=n, grade=None, osize=None, rsize=None, why='no such function in the original or the rebuild', cu=None))
             if sct is not None and len(objs) > 1: print('== %s: %s' % (unit, scopes.summary(sct, scn)))
-            return dict(count=cnt, unver=unver, _orig=orig, _obj=None, unit=unit, objects=[os.path.basename(o) for o in objs], funcs=rows, scopes=dict(total=sct, paired=scn) if sct is not None else None)
+            if a.cases: print(switches.summary(found))
+            out = dict(count=cnt, unver=unver, _orig=orig, _obj=None, unit=unit, objects=[os.path.basename(o) for o in objs], funcs=rows, scopes=dict(total=sct, paired=scn) if sct is not None else None)
+            if a.cases: out['cases'] = _cases_total(found)
+            return out
     if a.obj is None: raise SystemExit('usage: recoder cmp <original ELF|target> <file.o> [function...]   or   recoder cmp <build unit> [--cu <CU>] [function...]')
     if a.cu: raise SystemExit('cmp: --cu belongs to the unit form (recoder cmp <build unit> --cu <CU> [function...]); with a .o the object is the CU')
     if not os.path.isfile(a.obj): raise SystemExit('cmp: no file %s - the second argument is the rebuilt .o (recoder cmp <target | original ELF> <file.o> [function...]); the .o files of a build unit are compared with recoder cmp <unit> [--cu <CU>] [function...]' % a.obj)
@@ -750,8 +1065,172 @@ def p_cmp(a):
     names = _cmp_names(None, sorted({n for n, _ in fcmp.load(a.obj).func_syms()} | set(fcmp.load(orig).funcs)), a.funcs) if a.funcs else None      # (a name of the source stands for its symbol here too)
     r = fcmp.compare_obj(orig, a.obj, names, diff=a.d)
     scopes.attach(orig, a.obj, r, cache=cfg is not None, tables=_cmp_tables(a, a.funcs))
-    print(fcmp.fmt(r, v=a.v, only_bad=a.q, calls=calls, sites=a.sites))
-    return dict(count=r['count'], unver=r['unver'], _orig=orig, _obj=a.obj, funcs=[_cmp_row(x, full=a.sites) for x in r['funcs'] if _cmp_shown(a, x)], scopes=r.get('scopes'))
+    cs = cases(orig, a.obj, r, a.orig, bool(a.funcs))
+    if a.frames: frames.attach(orig, a.obj, r)
+    print(fcmp.fmt(r, v=a.v, only_bad=a.q, calls=calls, sites=a.sites, cases=cs, frames=a.frames))
+    if a.cases: print(switches.summary(found))
+    out = dict(count=r['count'], unver=r['unver'], _orig=orig, _obj=a.obj, funcs=[_cmp_row(x, full=a.sites) for x in r['funcs'] if _cmp_shown(a, x)], scopes=r.get('scopes'))
+    if a.cases: out['cases'] = _cases_total(found)
+    return out
+
+def _why_lines(elf, ds=(), main=(), cached=None, tidy=False):
+    """Line rows of a file for `recoder why` -> a function (name, address, size) -> why.Lines | None; None when the file has none.
+    For a relocatable object the rows are those of its temporary link (tools.linetable), found by the name of the function.
+    tidy: a temporary link this call made next to the object is removed again (an object given by its path: not a build copy)."""
+    from . import why
+    from .tools import linetable as lt
+    cfg = config.get(required=False)
+    if cfg is not None: lt.LD, lt.READELF, lt.NM = cfg.ld, cfg.readelf, cfg.nm      # (the tools of the configuration, also when the files are given by path and no target is loaded: else the temporary link looks for a linker of the default name and says it is not there)
+    made = elf[:-2] + ('.ltd.elf' if ds else '.lt.elf') if (tidy and elf.endswith('.o')) else None
+    had = made is None or os.path.exists(made)
+    try:
+        R, F = cached if cached is not None else (sorted(lt.rows(elf, ds), key=lambda r: r[0]), lt.funcs(elf, ds) if elf.endswith('.o') else None)
+    except Exception: return None
+    finally:
+        if not had and os.path.exists(made): os.unlink(made)
+    if not R: return None
+    K = [r[0] for r in R]
+    def get(name, addr, size):
+        if F is not None:
+            if name not in F: return None
+            addr = F[name][0] & ~1
+        return why.Lines(R, K, addr, size, main)
+    return get
+
+def p_why(a):
+    """What kind of difference keeps a function from matching (why.py): the functions of a build unit that differ (all of them, or
+    the named ones), or `<original ELF> <file.o> [function...]`. Read only: the .o files of the status build copy are compared."""
+    from . import fcmp, why
+    if not why.HAVE: raise SystemExit('why: capstone is not installed (pip install capstone)')
+    cfg = config.get(required=False); H = why.load_hints(); rows = []; S = None; unit = None; orig = None; allrows = []
+    funcs = list(a.funcs)
+    if cfg is not None and not os.path.isfile(a.target):
+        from . import status, lint
+        unit, cus = _cmp_unit(a.target, a.cu)
+        if unit is None: raise SystemExit('why: %s is no build unit (recoder why <unit> [function...] | recoder why <original ELF> <file.o> [function...])' % a.target)
+        given = [f for f in funcs if os.path.isfile(f) and (f.endswith('.o') or os.sep in f)]          # `why <unit> <file.o> [function...]`: an object of one's own (a variant kept with --keep) against the original of the unit
+        if given:
+            if len(given) > 1 or funcs[0] != given[0]: raise SystemExit('why: one object file, behind the unit: recoder why %s <file.o> [function...]' % a.target)
+            return _why_file(a, status.EB + '/' + status.BYNAME[unit]['prod'][0][0], given[0], funcs[1:], H, unit)
+        orig, objs, t = lint.target_objs(unit, build=True if a.build else None)
+        if not objs: print('%s: no .o files in the build copy (build failed, or the unit has no objs)' % unit); return dict(unit=unit, funcs=[], _exit=1)
+        if cus:
+            have = [os.path.basename(o)[:-2] for o in objs]; bad = [c for c in cus if (c[:-2] if c.endswith('.o') else c) not in have]
+            if bad: raise SystemExit('why: no CU %s in the build copy of %s (CUs: %s)' % (', '.join(bad), unit, ' '.join(have)))
+        O = fcmp.load(orig); tg = unit if unit in core.TARGETS else None
+        names = _cmp_names(unit, sorted({n for o in objs for n, _ in fcmp.load(o).func_syms()} | set(O.funcs)), funcs) if funcs else []
+        ol = None; ds = (); main = ()
+        if tg is not None and core.feat(tg, 'lines'):
+            ds = tuple(core.TARGETS[tg].get('line_defsym', ())); main = core._line_main(tg)
+            try: ol = _why_lines(orig, ds, main, cached=(core._orig_lines(tg)[0], None))
+            except Exception: ol = None
+        elif tg is None and not a.no_lines: ol = _why_lines(orig)
+        osz = {}; rsz = {}
+        for o in objs:
+            cu = os.path.basename(o)[:-2]; R = fcmp.load(o)
+            for n, si in R.func_syms(): rsz[n] = R.syms[si][3]
+            r0 = fcmp.compare_obj(orig, o)                         # (every function of the unit: the size balance needs them all)
+            for x in r0['funcs']:
+                if x.get('osize') is not None and x.get('oname') and not x.get('foreign'): osz[x['oname']] = x['osize']
+                if x['grade'] in ('diff', 'align') and not x.get('foreign'): allrows.append(dict(name=x['name'], osize=x['osize'], rsize=x['rsize'], cu=cu))
+            if cus and cu not in {c[:-2] if c.endswith('.o') else c for c in cus}: continue
+            if names and not any(n in names or fcmp.nclone(n) in names for n, _ in R.func_syms()): continue
+            rl = _why_lines(o, ds, main) if (ol is not None and not a.no_lines) else None
+            for row in why.explain(orig, o, names or None, lines=ol, rlines=rl):
+                row['cu'] = cu; rows.append(row)
+        prod = status.root_of(t) + '/' + t['prod'][0][1] if t.get('prod') else None
+        S = why.sizes(allrows, orig, prod, osz, rsz)
+        for n in names:
+            if not any(r['name'] == n or fcmp.nclone(r['name']) == n for r in rows): rows.append(dict(name=n, kind=None, note='no such function in the objects of %s' % unit))
+    else:
+        if not funcs and not os.path.isfile(a.target): raise SystemExit('why: no file %s' % a.target)
+        if not funcs or not os.path.isfile(funcs[0]): raise SystemExit('usage: recoder why <build unit> [function...]   or   recoder why <build unit | original ELF> <file.o> [function...]')
+        return _why_file(a, a.target, funcs[0], funcs[1:], H, None)
+    return _why_say(a, rows, funcs, H, S, unit, orig)
+
+def _why_file(a, orig, obj, funcs, H, unit):
+    """`recoder why <original ELF | build unit> <file.o> [function...]`: one object against the original (of the unit) - the
+    object is the one named, not the build copy of the unit."""
+    from . import fcmp, why
+    tg = unit if (unit is not None and unit in core.TARGETS) else None; ds = (); main = (); ol = None
+    names = _cmp_names(unit, sorted({n for n, _ in fcmp.load(obj).func_syms()} | set(fcmp.load(orig).funcs)), funcs) if funcs else None
+    if not a.no_lines:
+        if tg is not None and core.feat(tg, 'lines'):
+            ds = tuple(core.TARGETS[tg].get('line_defsym', ())); main = core._line_main(tg)
+            try: ol = _why_lines(orig, ds, main, cached=(core._orig_lines(tg)[0], None))
+            except Exception: ol = None
+        elif tg is None: ol = _why_lines(orig)
+    rl = None if (a.no_lines or ol is None) else (_why_lines(obj, ds, main) if tg is not None else _why_lines(obj, tidy=True))
+    rows = why.explain(orig, obj, names, lines=ol, rlines=rl)
+    cu = os.path.basename(obj)[:-2] if obj.endswith('.o') else os.path.basename(obj)
+    for r in rows: r['cu'] = cu
+    for n in names or ():
+        if not any(r['name'] == n or fcmp.nclone(r['name']) == n for r in rows): rows.append(dict(name=n, kind=None, note='no such function in %s' % os.path.basename(obj)))
+    if unit is not None: print('(%s against the original of %s: %s)' % (obj, unit, os.path.basename(orig)))
+    return _why_say(a, rows, funcs, H, None, unit, orig)
+
+def _why_say(a, rows, funcs, H, S, unit, orig):
+    """The rows of `recoder why` as text, and the result of the command."""
+    from . import why
+    one = bool(funcs) and not a.all
+    shown = [r for r in rows if r.get('kind') != 'match' or one]
+    if one or a.v:
+        for r in shown:
+            for l in why.fmt(r, H, v=a.v, nhints=a.hints, S=S): print(l)
+            print()
+    if not one:
+        for l in why.table(shown, H, hints=not a.no_hints): print(l)
+        by = {}
+        for r in shown: by.setdefault(r.get('kind') or 'unclassified', []).append(r['name'])
+        print('%s: %d function(s) differ - %s' % (unit or os.path.basename(orig), len(shown), ', '.join('%s %d' % (k, len(by[k])) for k in list(why.KINDS) + ['unclassified'] if k in by)))
+        if S is not None:
+            print('sizes: the functions of the rebuild are %+d B in sum against the original; larger: %s; smaller: %s' % (S['net'], ', '.join('%s %+d' % (n, v) for n, v in S['larger'][:8]) or '-', ', '.join('%s %+d' % (n, v) for n, v in S['smaller'][:8]) or '-'))
+            if S.get('room'): print('link:  ' + why.room_text(S))
+    kinds = {}
+    for r in shown: kinds.setdefault(r.get('kind') or 'unclassified', []).append(r['name'])
+    return dict(unit=unit, _orig=orig, funcs=shown, kinds=kinds, sizes=S, hints={k: [dict(ref=h['ref'], text=h['text'], when=h['when']) for h in v['hints']] for k, v in H.items()},
+                _exit=1 if (one and any(r.get('kind') is None for r in shown)) else 0)
+
+def p_isolate(a):
+    """One function compiled and compared by itself (isolate.py): is it the function of the full build when the other bodies are
+    taken out, can a probability be given to marked branches only, and - with --grid - at which probability of which branch it
+    matches. Several functions / --all: one line each (how many are isolable). Nothing is written to the sources."""
+    from . import isolate as IS
+    t = a.target
+    if t not in core.TARGETS: raise SystemExit('no target %s (targets: %s)' % (t, ' '.join(core.TARGETS)))
+    probs = None
+    if a.probs: probs = [int(x) for x in a.probs.split(',') if x]
+    elif a.step: probs = list(range(max(1, a.step if a.step > 1 else 1), 100, a.step))
+    funcs = list(a.funcs)
+    if a.all:
+        from . import fcmp, lint, status
+        if t not in status.BYNAME: raise SystemExit('isolate --all: %s is no build unit (the functions that differ are read from the status build copy) - name the functions' % t)
+        orig, objs, u = lint.target_objs(t, build=None)
+        for o in objs:
+            if a.cu and os.path.basename(o)[:-2] not in a.cu: continue
+            for x in fcmp.compare_obj(orig, o)['funcs']:
+                if x['grade'] == 'diff' and not x.get('foreign') and x['name'] not in funcs: funcs.append(x['name'])
+    if not funcs: raise SystemExit('isolate: name a function (recoder isolate <target> <function> [--grid]), or --all for every function that differs')
+    say = (lambda l: print(l, file=sys.stderr, flush=True)) if not a.no_progress else None
+    if len(funcs) == 1 and not a.all:
+        res = IS.run(t, funcs[0], J=a.j, grid=a.grid, probs=probs, only=[int(x) for x in a.branch.split(',')] if a.branch else None, pairs=a.pairs or False, level=a.level, keep=a.keep, max_pairs=a.max_pairs,
+                     full=a.full or bool(a.step), inlined=a.inlined, fresh=a.fresh, progress=say, marker=a.marker, stay=not a.no_stay)
+        for l in IS.table(res): print(l)
+        res['_exit'] = 0 if res.get('isolated') else 6
+        return res
+    print('  %-44s %-14s %-9s %-8s %s' % ('function', 'CU', 'level', 'marked', 'why not / what failed'))
+    rows = IS.survey(t, funcs, J=a.j, probs=probs, progress=say)
+    if a.grid:
+        for r in rows:
+            if r.get('isolated') and ((r.get('marked') or {}).get('mode') in ('neutral', 'split', 'control') or (r.get('statement') or {}).get('kind')):
+                g = IS.run(t, r['func'], J=a.j, grid=True, probs=probs, pairs=a.pairs or False, level=r.get('level'), max_pairs=a.max_pairs, full=a.full or bool(a.step), inlined=a.inlined, fresh=a.fresh, progress=say, marker=a.marker, stay=not a.no_stay)
+                for l in IS.table(g): print(l)
+                for k in ('branches', 'pairs', 'dist_now', 'now', 'summary', 'probs', 'coarse', 'allprobs', 'inlined', 'statement'):
+                    if k in g: r[k] = g[k]
+    n = len(rows); lv = {}; mk = {}
+    for r in rows: lv[r.get('level') if r.get('isolated') else 'no'] = lv.get(r.get('level') if r.get('isolated') else 'no', 0) + 1; mk[(r.get('marked') or {}).get('mode') or '-'] = mk.get((r.get('marked') or {}).get('mode') or '-', 0) + 1
+    print('%s: %d function(s) - level: %s - marked branches only: %s' % (t, n, ', '.join('%s %d' % (k, lv[k]) for k in list(IS.LEVELS) + ['no'] if k in lv), ', '.join('%s %d' % (k, mk[k]) for k in ('neutral', 'split', 'control', 'none', '-') if k in mk)))
+    return dict(target=t, funcs=rows, levels=lv, marked=mk, _exit=0)
 
 def p_lint(a):
     """Semantic comparison: strings, constants, calls, globals and log lines of functions whose bytes differ, against the original (lint.py)."""
@@ -853,7 +1332,7 @@ def p_probe(a):
     res = {}
     if not a.dump_only:
         res = probe.run(a.target, a.func, J=a.j, probs=[int(x) for x in a.probs.split(',')] if a.probs else None, depth=a.depth, natural=not a.no_natural,
-                        only=[int(x) for x in a.branch.split(',')] if a.branch else None, top=a.top, combos=a.combos, quick=a.quick, bisect=a.bisect)
+                        only=[int(x) for x in a.branch.split(',')] if a.branch else None, top=a.top, combos=a.combos, quick=a.quick, bisect=a.bisect, verify=not a.no_verify)
     if a.dump or a.dump_only: res['dump'] = probe.dump(a.target, a.func, keep=a.keep)
     return res
 
@@ -976,7 +1455,7 @@ def p_variants(a):
     if t not in core.TARGETS: raise SystemExit('no target %s (targets: %s)' % (t, ' '.join(core.TARGETS)))
     tf = [x for v in (a.types or ()) for x in v.split(',') if x]; take = [x for x in (a.with_ or '').split(',') if x]
     if not a.spec and not tf: raise SystemExit('variants: give a specification file, or --types FUNCTION[,FUNCTION] to make the type variants of functions (or both)')
-    for k in ('kinds', 'to', 'alias', 'emit'):
+    for k in ('kinds', 'to', 'alias', 'emit', 'combine', 'callees', 'limit'):
         if getattr(a, k) and not tf: raise SystemExit('variants: --%s belongs to --types FUNCTION' % k)
     try:
         spec = V.load_spec(a.spec, need_variants=not tf) if a.spec else V.empty_spec()
@@ -985,7 +1464,9 @@ def p_variants(a):
             for x in a.alias or ():
                 if '=' not in x: raise V.SpecError('--alias NAME=TYPE (e.g. --alias u32="unsigned int"): %r' % x)
                 alias[x.split('=', 1)[0].strip()] = x.split('=', 1)[1].strip()
-            sw = V.with_types(t, spec, tf, kinds=[x for x in a.kinds.split(',') if x] if a.kinds else None, to=a.to or 'both', alias=alias, take=take)
+            sw = V.with_types(t, spec, tf, kinds=[x for x in a.kinds.split(',') if x] if a.kinds else None, to=a.to or 'both', alias=alias, take=take,
+                              combine=[x for c in (a.combine or ()) for x in c.split(',') if x] or None, callees=a.callees or 0, limit=a.limit)
+            if sw and a.callees and not a.fn and not spec.get('funcs'): spec['watch_named'] = [v['name'] for k, v in sw['funcs'].items() if not k.startswith('callee:')]      # (the watched functions stay the ones named: a callee is swept for what it does to them)
             if a.emit:
                 from . import typesweep
                 typesweep.emit(a.emit, t, spec, sw); print('specification written: %s (%d variant(s))' % (a.emit, len(spec['variants'])), file=sys.stderr)
@@ -1003,10 +1484,128 @@ def p_variants(a):
                                                              '  (BASE: %d edit(s))' % len(spec['base']) if spec['base'] else ''))
             return dict(target=t, spec=a.spec, listed=rows, notes=spec.get('notes') or [], _exit=1 if any(not r['ok'] for r in rows) else 0)
         if (a.dump or spec.get('dump')) and not a.keep: print('note: dump options without --keep DIR: the dump files are made in the work copies and removed with them', file=sys.stderr)
-        res = V.run(t, spec, funcs=a.fn or (), cus=a.cu or (), J=a.j, keep=a.keep, only=[x for x in a.only.split(',') if x] if a.only else None, full=a.full, dump=a.dump, taken=take)
+        kl = None; tmpk = None
+        if a.keep_linked:
+            if not a.keep: raise SystemExit('variants: --keep-linked leaves the linked files in the directory of --keep DIR - give --keep DIR too')
+            kl = os.path.abspath(a.keep)
+        elif a.exec_ is not None:                             # (--exec alone: the linked files are needed for the runs only)
+            import tempfile; from . import search
+            os.makedirs(search.SP, exist_ok=True); tmpk = kl = tempfile.mkdtemp(prefix='variants_linked_', dir=search.SP)
+        try:
+            kw = dict(keep_linked=kl) if kl else {}
+            res = V.run(t, spec, funcs=a.fn or (), cus=a.cu or (), J=a.j, keep=a.keep, only=[x for x in a.only.split(',') if x] if a.only else None, full=a.full, dump=a.dump, taken=take,
+                        link=a.link, progress=lambda l: print(l, file=sys.stderr, flush=True), **kw)
+            if kl: res['exec_unit'] = _exec_unit(t) or '<build unit>'
+            if a.exec_ is not None: _variants_exec(t, res, a.exec_ or None, a.j, progress=lambda l: print(l, file=sys.stderr, flush=True))
+        finally:
+            if tmpk:
+                shutil.rmtree(tmpk, ignore_errors=True)
+                if 'res' in locals():                         # (the files are gone with the directory: not named in the result)
+                    res.pop('linked', None)
+                    for r in [res.get('base') or {}, res.get('with_base') or {}] + list(res.get('variants') or ()): r.pop('linked', None); (r.get('link') or {}).pop('kept', None)
     except V.SpecError as e: raise SystemExit('variants: %s' % e)
     for l in V.table(res, sort=a.sort, quiet=a.q, rows=a.rows): print(l)
     res['spec'] = a.spec
+    return res
+
+def _variants_exec(t, res, worlds=None, J=None, progress=None):
+    """`recoder variants --exec`: the watched functions run in the linked file of each variant that has one (res['linked'] - the
+    link check built it), and of the current sources, against the original (_exec_linked) -> res['base']['exec'] and the `exec`
+    of each variant: dict(worlds, funcs[...], differ, not_compared, not_run, error, new = the functions that differ in the
+    variant and not in the current sources). Not part of the verdict: the table says it at the end of the line."""
+    lk = res.get('linked') or {}; W = list(res.get('watched') or ()); notes = res.setdefault('notes', []); say = progress or (lambda s: None)
+    if not lk: notes.append('--exec: no linked file to run (the link check built none)'); return
+    if not W: notes.append('--exec: no watched function to run - name some with --fn'); return
+    slim = lambda x: {k: v for k, v in x.items() if k != 'text'}
+    base = None
+    if '(base)' in lk:
+        say('  [variants] exec: %d function(s) in the linked file of the current sources ...' % len(W))
+        base = _exec_linked(t, lk['(base)'], W, worlds, J); res['base']['exec'] = slim(base)
+    rows = ([res['with_base']] if res.get('with_base') else []) + list(res['variants'])
+    todo = [r for r in rows if lk.get(r['name'])]
+    for k, r in enumerate(todo, 1):
+        say('  [variants] exec: variant %s (%d/%d) ...' % (r['name'], k, len(todo)))
+        x = _exec_linked(t, lk[r['name']], W, worlds, J); x['new'] = _exec_new(base, x); r['exec'] = slim(x)
+
+def p_bbro(a):
+    """The block order of a function as GCC lays it out (4.6; 4.9 / 5), simulated from a bbro dump (bbro.py): replay check, what-if
+    with other block frequencies / edge probabilities, check against a really compiled variant. Only reads the dumps."""
+    from . import bbro
+    freq = {}; prob = {}
+    for part in (x for v in (a.freq or ()) for x in v.split(',') if x):
+        m = re.match(r'^(?:bb)?(\d+)=(?:(\d+)|[x*](\d+(?:\.\d+)?))$', part.strip())
+        if not m: raise SystemExit('bbro: --freq BB=F[,BB=F...] with block number and frequency as whole numbers (e.g. --freq 540=11,541=3), or BB=xK for K times the frequency of the dump (--freq 126=x2.4): %r' % part)
+        freq[int(m.group(1))] = int(m.group(2)) if m.group(2) is not None else ('x', float(m.group(3)))
+    for part in (x for v in (a.prob or ()) for x in v.split(',') if x):
+        m = re.match(r'^(?:bb)?(\d+)-(?:bb)?(\d+)=(\d+(?:\.\d+)?)%?$', part.strip())
+        if not m or not 0 <= float(m.group(3)) <= 100: raise SystemExit('bbro: --prob SRC-DST=P[,SRC-DST=P...] with the two block numbers of an edge and its probability in per cent (e.g. --prob 112-113=60): %r' % part)
+        prob[(int(m.group(1)), int(m.group(2)))] = int(round(float(m.group(3)) * 100))
+    if (freq or prob) and a.against: raise SystemExit('bbro: --freq / --prob and --against exclude each other (the frequencies come from the variant dump, or from you)')
+    for p in (a.dump, a.against):
+        if p and not os.path.isfile(p): raise SystemExit('bbro: no such dump file: %s' % p)
+    try: res = bbro.run(a.dump, a.funcs, freq=freq or None, variant=a.against, show=a.show, prob=prob or None, flowed=not a.no_flow, listing=a.blocks)
+    except bbro.DumpError as e: raise SystemExit('bbro: %s' % e)
+    res['_exit'] = 0 if (res['ok'] or freq or prob or a.blocks) else 6
+    return res
+
+def p_dies(a):
+    """The entries directly below the compilation units of .debug_info of a rebuilt file against the original (dies.py): the
+    abstract instances of inlined functions - written in the order the compiler first inlines them -, functions, variables, types.
+    `<unit>`: the linked product of the status build copy (rebuilt when the copy is stale); `<unit> <file>` / `<original ELF>
+    <file>`: a linked file or one object. Read only."""
+    from . import dies
+    cfg = config.get(required=False); unit = None
+    if cfg is not None and not os.path.isfile(a.orig):
+        from . import status, lint
+        unit, _ = _cmp_unit(a.orig, None)
+        if unit is None: raise SystemExit('dies: %s is no build unit and no file (recoder dies <unit> [<rebuilt ELF | file.o>]   or   recoder dies <original ELF> <rebuilt ELF | file.o>)' % a.orig)
+        t = status.BYNAME[unit]; orig = status.EB + '/' + t['prod'][0][0]; reb = a.rebuilt
+        if not reb:
+            lint.target_objs(unit, build=True if a.build else (False if a.no_build else None)); reb = status.root_of(t) + '/' + t['prod'][0][1]
+    else:
+        if not a.rebuilt: raise SystemExit('usage: recoder dies <build unit> [<rebuilt ELF | file.o>]   or   recoder dies <original ELF> <rebuilt ELF | file.o>')
+        orig, reb = a.orig, a.rebuilt
+    for p in (orig, reb):
+        if not os.path.isfile(p): raise SystemExit('dies: no file %s' % p)
+    c = dies.compare(orig, reb)
+    if c is None:
+        print('%s against %s: no debug information to compare (.debug_info with compilation units in both files)' % (os.path.basename(reb), os.path.basename(orig)))
+        return dict(unit=unit, original=orig, rebuilt=reb, compared=False, _exit=1)
+    print('%s against %s: %d compilation unit(s) with %d entries compared - %s' % (os.path.basename(reb), os.path.basename(orig), c['cus'], c['dies'],
+          'every entry stands at the place of the original' if not c['dist'] else '%d entr%s in %d unit(s) not at the place of the original' % (c['dist'], 'y' if c['dist'] == 1 else 'ies', len(c['differ']))))
+    if c['unpaired']: print('  (units of the rebuild the original has not, by name: %s%s)' % (', '.join(c['unpaired'][:8]), ' ...' if len(c['unpaired']) > 8 else ''))
+    for l in dies.lines(c, show=a.show): print('  ' + l)
+    sides = {}
+    for cu in a.cu or ():
+        rows = dies.side(orig, reb, cu, around=a.around)
+        if rows is None: print('  %s: no such unit in both files (units compared: %s%s)' % (cu, ', '.join(list(c['state'])[:10]), ' ...' if len(c['state']) > 10 else '')); continue
+        sides[cu] = [list(r) for r in rows]
+        print('  %s, entry by entry where the two orders differ (place in the original, entry | place in the rebuild, entry; * differs):' % cu if rows else '  %s: the entries stand in the order of the original' % cu)
+        last = None; f = lambda i: '%4d' % i if i is not None else '    '
+        for i, x, j, y, same in rows:
+            if same and last is not None and i != last + 1: print('       ...')
+            print('    %s %-40s %s %s %s' % (f(i), x[:40], ' ' if same else '*', f(j), y[:40]))
+            if i is not None: last = i
+    return dict(unit=unit, original=orig, rebuilt=reb, compared=True, cus=c['cus'], dies=c['dies'], dist=c['dist'], state=c['state'], unpaired=c['unpaired'], sides=sides,
+                differ={cu: dict(n=d['n'], moved=d['moved'], only_orig=d['only_orig'], only_rebuilt=d['only_rebuilt']) for cu, d in c['differ'].items()}, _exit=0)
+
+def p_early(a):
+    """The order in which GCC takes the functions of a unit through its early passes, simulated from the symbol table of a
+    -fdump-ipa-visibility dump (early.py): the order, the check against an einline dump, what-if. Only reads the dumps."""
+    from . import early
+    rng = None; drop = []
+    if a.range:
+        m = re.match(r'^(\d+)[,:-](\d+)$', a.range)
+        if not m: raise SystemExit('early: --range LO,HI with two places of the order (e.g. --range 40,60): %r' % a.range)
+        rng = (int(m.group(1)), int(m.group(2)))
+    for x in a.drop or ():
+        if x.count(':') != 1 or not all(x.split(':')): raise SystemExit('early: --drop CALLEE:CALLER - the call edge to leave out (e.g. --drop memcpy:main): %r' % x)
+        drop.append(tuple(x.split(':')))
+    for p in (a.dump, a.einline):
+        if p and not os.path.isfile(p): raise SystemExit('early: no such dump file: %s' % p)
+    try: res = early.run(a.dump, einline=a.einline, first=a.first, rng=rng, tree=a.tree, callers=a.callers, addr=a.addr or (), drop=drop, always=a.always or ())
+    except early.DumpError as e: raise SystemExit('early: %s' % e)
+    res['_exit'] = 0 if res['ok'] else 6
     return res
 
 def search_diff(F0, G):
@@ -1030,11 +1629,30 @@ def recoder_procs(root='/proc'):
             if i is not None: args = argv[i + 2:]
             elif len(argv) > 1 and os.path.basename(argv[1]) == 'recoder' and 'python' in os.path.basename(argv[0]): args = argv[2:]
             else: continue
-            out.append(dict(pid=int(n), ppid=int(rest[1]), cmd=next((x for x in args if not x.startswith('-')), ''), args=args, since=os.stat('%s/%s' % (root, n)).st_mtime, worker=False))
+            out.append(dict(pid=int(n), ppid=int(rest[1]), cmd=next((x for x in args if not x.startswith('-')), ''), args=args, since=os.stat('%s/%s' % (root, n)).st_mtime, worker=False,
+                            session=proc_session(int(n), root)))
         except (OSError, ValueError, IndexError): continue
     pids = {x['pid'] for x in out}
     for x in out: x['worker'] = x['ppid'] in pids
     return sorted(out, key=lambda x: x['pid'])
+
+def proc_session(pid, root='/proc'):
+    """The session a process belongs to, as `recoder wait --mine` tells sessions apart: the value of RECODER_CONTAINER_PREFIX in its
+    environment ('' when it has none; None when the environment cannot be read - another user's process)."""
+    try: env = open('%s/%d/environ' % (root, pid), 'rb').read().split(b'\0')
+    except OSError: return None
+    return next((x[len(b'RECODER_CONTAINER_PREFIX='):].decode(errors='replace') for x in env if x.startswith(b'RECODER_CONTAINER_PREFIX=')), '')
+
+def wait_mine(a):
+    """Does `recoder wait` match WORD / --any among the commands of this session only? --all: no; --mine: yes; else RECODER_WAIT_MINE
+    (1 / 0), else `[wait] mine` of the configuration, else no."""
+    if getattr(a, 'all', False): return False
+    if getattr(a, 'mine', False): return True
+    v = os.environ.get('RECODER_WAIT_MINE')
+    if v is None:
+        cfg = config.get(required=False)
+        v = (cfg.raw.get('wait') or {}).get('mine') if cfg is not None else None
+    return str(v).strip().lower() in ('1', 'true', 'yes', 'on') if v is not None else False
 
 def _alive(pid, root='/proc'):
     """Does process pid still run (a process that ended and waits to be collected does not)?"""
@@ -1046,37 +1664,64 @@ def _alive(pid, root='/proc'):
     except ProcessLookupError: return False
     except OSError: return True
 
+def wait_limit():
+    """Seconds one `recoder wait` may take at most: RECODER_WAIT_LIMIT, else `[wait] limit` of the configuration; 0 = no limit."""
+    v = os.environ.get('RECODER_WAIT_LIMIT')
+    if v is None:
+        cfg = config.get(required=False)
+        v = (cfg.raw.get('wait') or {}).get('limit') if cfg is not None else None
+    try: return max(0.0, float(v)) if v is not None else 0.0
+    except (TypeError, ValueError): return 0.0
+
 def p_wait(a):
     """Wait until processes have ended: the ones given by --pid, and the other recoder commands whose arguments contain every WORD
     (`recoder wait status` - a running `recoder status ...`; `recoder wait probe demo`), or every other recoder command (--any).
     recoder commands are found by their own argument vector (recoder_procs), never by a pattern over command lines; this command,
     other waits and the processes above it are left out. Without anything to wait for it lists the recoder commands that run.
-    Exit 0 when they have ended (or nothing matched), 3 when --timeout seconds have passed (default 3600; 0 = no limit)."""
+    Exit 0 when they have ended (or nothing matched), 3 when --timeout seconds have passed (default 3600; 0 = no limit).
+    One wait can be limited: `[wait] limit = N` of the configuration, or RECODER_WAIT_LIMIT=N, ends every wait after N seconds at
+    the latest (exit 3, like a timeout) - for a caller that moves a foreground command to the background after some time (an agent
+    harness): a wait that is cut short there keeps running unseen, a wait that ends in time is simply called again.
+    Whose commands: WORD and --any look at every recoder command of this machine - also the ones another session started (another
+    agent that works on another target runs `recoder status` too). --mine narrows them to the commands of this session: those whose
+    environment has the same RECODER_CONTAINER_PREFIX as this one (proc_session); `[wait] mine = true` of the configuration or
+    RECODER_WAIT_MINE=1 makes that the default, --all looks at every one again. --pid is never narrowed. What a wait leaves out, or
+    takes in from another session, it says."""
     import time
+    limit = wait_limit()
+    if limit and (not a.timeout or a.timeout > limit): a.timeout = limit; capped = True
+    else: capped = False
     me = os.getpid(); up = set(); p = me
     for _ in range(64):                                          # the processes above this one (the shell that started it)
         try: st = open('/proc/%d/stat' % p).read(); p = int(st[st.rindex(')') + 2:].split()[1])
         except (OSError, ValueError, IndexError): break
         if p <= 1: break
         up.add(p)
-    words = list(a.words or ()); pids = list(a.pid or ())
+    words = list(a.words or ()); pids = list(a.pid or ()); mine = wait_mine(a); ses = os.environ.get('RECODER_CONTAINER_PREFIX', '')
     def others():
         return [x for x in recoder_procs() if x['pid'] != me and x['pid'] not in up and x['cmd'] != 'wait' and not x['worker']]
-    show = lambda x: '%d  recoder %s  (%d s)' % (x['pid'], ' '.join(x['args'])[:150], max(0, time.time() - x['since']))
+    own = lambda x: x.get('session') == ses
+    show = lambda x: '%d  recoder %s  (%d s)%s' % (x['pid'], ' '.join(x['args'])[:150], max(0, time.time() - x['since']), '' if own(x) else '  [another session: RECODER_CONTAINER_PREFIX=%s]' % (x.get('session') or '-'))
     if not words and not pids and not a.any:
         P = others()
         for x in P: print(show(x))
         print('%d recoder command(s) running%s' % (len(P), '' if P else ' (besides this one)'))
         if P: print('wait for them: recoder wait --pid <pid> [--pid ...] | recoder wait <word of the command line>... | recoder wait --any')
-        return dict(waited=0, running=[dict(pid=x['pid'], cmd=x['cmd'], args=x['args']) for x in P], ended=[], left=[], timeout=False)
+        return dict(waited=0, running=[dict(pid=x['pid'], cmd=x['cmd'], args=x['args'], session=x.get('session'), mine=own(x)) for x in P], ended=[], left=[], timeout=False)
     match = lambda x: all(w in ' '.join(x['args']) for w in words)
-    t0 = time.time(); first = None; seen = {}
+    t0 = time.time(); first = None; seen = {}; skipped = []
     while True:
-        cur = {x['pid']: 'recoder ' + ' '.join(x['args'])[:150] for x in (others() if (words or a.any) else []) if match(x)}
+        P = [x for x in (others() if (words or a.any) else []) if match(x)]
+        if mine and first is None: skipped = [x for x in P if not own(x)]
+        foreign = {x['pid'] for x in P if not own(x)}
+        cur = {x['pid']: 'recoder ' + ' '.join(x['args'])[:150] for x in P if own(x) or not mine}
         cur.update({p: 'pid %d' % p for p in pids if p not in cur and _alive(p)})
         if first is None:
             first = dict(cur)
-            for p, what in sorted(cur.items()): print('waiting for %d  %s' % (p, what))
+            for p, what in sorted(cur.items()): print('waiting for %d  %s%s' % (p, what, '  [another session]' if p in foreign else ''))
+            if skipped: print('not waited for (--mine: %d matching command(s) of another session - another RECODER_CONTAINER_PREFIX; --all waits for them too): %s' % (len(skipped), '; '.join('%d recoder %s' % (x['pid'], ' '.join(x['args'])[:60]) for x in skipped[:4])))
+            elif not mine and any(p in foreign for p in cur):
+                print('note: %d of them run in another session (another RECODER_CONTAINER_PREFIX than this one: another agent\'s command) - --mine waits for the commands of this session only; a WORD that names the target narrows it too' % sum(1 for p in cur if p in foreign))
             gone = [p for p in pids if p not in cur]
             if gone: print('not running (ended already, or no such process): %s' % ' '.join(map(str, gone)))
             sys.stdout.flush()
@@ -1084,10 +1729,11 @@ def p_wait(a):
         if not cur: break
         if a.timeout and time.time() - t0 >= a.timeout:
             print('timeout after %d s - still running: %s' % (time.time() - t0, '; '.join('%d %s' % kv for kv in sorted(cur.items()))))
-            return dict(waited=round(time.time() - t0, 1), ended=sorted(set(seen) - set(cur)), left=sorted(cur), timeout=True, _exit=3)
+            print('exit code 3: run the same wait again to go on waiting%s' % (' (one wait is limited to %g s here: [wait] limit of the configuration / RECODER_WAIT_LIMIT)' % limit if capped else ''))
+            return dict(waited=round(time.time() - t0, 1), ended=sorted(set(seen) - set(cur)), left=sorted(cur), timeout=True, limit=limit or None, mine=mine, skipped=[x['pid'] for x in skipped], _exit=3)
         time.sleep(max(0.2, a.interval))
     print('nothing to wait for' if not seen else 'ended after %d s: %s' % (time.time() - t0, ' '.join(map(str, sorted(seen)))))
-    return dict(waited=round(time.time() - t0, 1), ended=sorted(seen), left=[], timeout=False)
+    return dict(waited=round(time.time() - t0, 1), ended=sorted(seen), left=[], timeout=False, mine=mine, skipped=[x['pid'] for x in skipped])
 
 def p_containers(a):
     """The Docker containers started below recoder commands carry a name (toolchain/containers.py: <prefix><session>_<pid>[_<n>], the
@@ -1142,21 +1788,53 @@ def build_parser():
     x.add_argument('--beam', type=int, default=3); x.add_argument('--pat'); x.add_argument('--no-combo', action='store_true')
     x = sp.add_parser('show', help='show the diff of a variant'); x.add_argument('target'); x.add_argument('func'); x.add_argument('variant')
     x = sp.add_parser('verify', help='full build of the current sources (in a copy)'); x.add_argument('target')
+    x.add_argument('--keep-linked', metavar='DIR', help='leave the linked file of the build in DIR/_base/ (the output directory of the build goes with the copy): the file `recoder exec <unit> --rebuilt <file> <function...>` runs')
     x = sp.add_parser('apply', help='adopt a variant (after a full-build check)'); x.add_argument('target'); x.add_argument('func'); x.add_argument('variant')
-    x.add_argument('--force', action='store_true', help='apply when match is equal even without a size / line-table gain; override the added-call and semantic (lint) rejections (the diagnostic-marker rejection cannot be overridden)')
+    x.add_argument('--force', action='store_true', help='apply when match is equal even without a size / line-table gain; override the added-call, semantic (lint) and link-layout rejections (the diagnostic-marker rejection cannot be overridden)')
     x = sp.add_parser('apply-patch', help='apply a manual edit (patch / .src / directory): check in a copy -> back up -> apply -> re-verify'); x.add_argument('target'); x.add_argument('patch', help='a unified diff, an edited copy of a source file (named like the file it replaces, or with --as) or a directory of such copies')
     x.add_argument('--as', dest='as_file', metavar='FILE', help='the source file that the edited copy replaces, for a copy kept under another name (not for a diff or a directory)')
-    x.add_argument('func', nargs='?'); x.add_argument('--note'); x.add_argument('--dry-run', action='store_true'); x.add_argument('--force', action='store_true', help='override the match-drop and semantic (lint) rejections (never the diagnostic-marker rejection or the final revert)')
+    x.add_argument('func', nargs='?'); x.add_argument('--note'); x.add_argument('--dry-run', action='store_true'); x.add_argument('--force', action='store_true', help='override the match-drop, semantic (lint) and link-layout rejections (never the diagnostic-marker rejection or the final revert). Link layout: the edit is built in a copy and the linked file compared with the original and with the build of the current sources - the size of `.text`, filesz / memsz of the LOAD segments and where the later ones begin, the size of the file -, taken apart per function (code, unwind entry, line program) and per section (the lines `link parts`). The edit is held to the parts it alters: one that ends further from the original rejects it (reason layout-regressed) - also the padding of a section that ends further while the function the edit alters is not the original\'s yet; a size that ends further only by functions the edit does not alter is named and is no reason')
     x.add_argument('--strict', action='store_true', help='no --force; also reject when the semantic state is unavailable, when the gain is illusory (no edited function newly matches) and when calls were added to a function that does not match (what the MCP tool submit_patch uses)')
+    x.add_argument('--keep-linked', metavar='DIR', help='leave the linked file of the edit (the full build in a copy, also with --dry-run) as DIR/<product> and that of the current sources as DIR/_base/<product> - the output directories of the two builds go with their copies. `recoder exec <unit> --rebuilt DIR/<product> <function...>` runs functions of it against the original before anything is applied')
+    x.add_argument('--exec', dest='exec_', nargs='?', type=int, const=0, metavar='WORLDS', help='run the behaviour comparison on the linked file of the edit itself (recoder exec: the functions in the emulator on the same inputs, original against the edit; WORLDS per function, default [exec] worlds): the function named on the command line, else the functions the edit writes. A function that differs in the linked file of the edit and does not in that of the current sources rejects the apply (reason exec-differs; --force overrides; with --dry-run it is said) - one that differs before and after is named and is no reason')
+    x.add_argument('-j', type=int, help='--exec: processes of the emulator (default: as recoder exec)')
     x = sp.add_parser('rescore', help='score one variant again with illusory-match detection'); x.add_argument('target'); x.add_argument('func'); x.add_argument('variant')
     x = sp.add_parser('status', help='build all units, record SHA and grades (--all); without arguments show the last record'); x.add_argument('targets', nargs='*')
     x.add_argument('--all', action='store_true'); x.add_argument('-j', type=int, default=8); x.add_argument('-v', action='store_true')
-    x.add_argument('--no-build', action='store_true', help='only compare the existing products of the copy'); x.add_argument('--no-record', action='store_true')
+    x.add_argument('--no-build', action='store_true', help='only compare the existing products of the copy - as it was last built: an edit applied since (apply-patch writes the sources, not the copy) is not in it; a copy that is not of the current sources is marked STALE COPY, warned about (exit code 2) and not recorded'); x.add_argument('--no-record', action='store_true')
     x = sp.add_parser('cmp', help='the comparer fcmp: <target|original ELF> <file.o> [function...], or <build unit> [--cu <CU>] [function...] (the .o files of its status build copy; the unit by its name, its label or the file name of its original - a CU name that one unit alone has stands for both)'); x.add_argument('orig', help='a build unit (unit form), or a target / the path of the original ELF (with a .o)'); x.add_argument('obj', nargs='?', help='the rebuilt .o (in the unit form: the first function)'); x.add_argument('funcs', nargs='*', help='functions: the symbol, or the name in the source (f, Class::method)')
     x.add_argument('--cu', action='append', help='unit form: only this CU of the unit (repeatable)')
     x.add_argument('-v', action='store_true'); x.add_argument('-q', action='store_true', help='omit matches (a matching function whose debug scopes differ is kept)'); x.add_argument('-d', action='store_true', help='diff line counts: dN instructions that differ, btN branch targets that differ (the same instructions in another block order: d0 with bt > 0 is not alignment), poolN literal loads in another pool slot; also what --calls shows'); x.add_argument('--build', action='store_true', help='unit form: rebuild the copy first')
     x.add_argument('--calls', action='store_true', help='below each function whose scope tree in the debug information differs (the <calls N ...> behind its grade): the inlined call sites whose call line (DW_AT_call_line), order or nesting differs - original against rebuild, with the callee -, lexical blocks, declaration lines and extents. Where the bytes of the function are the same the sites are paired by the offset their code begins at (`call line <callee> +0x<offset> original L | rebuilt L`: the call line the original has at that very call), else by their order')
     x.add_argument('--sites', action='store_true', help='--calls without a cut, and below it the whole table of the entries of each function that differs (of every function asked for by name): each inlined call site and lexical block of both sides - place in the order of each side (o# / r#), offset, nesting, callee, call line of the original | of the rebuild - paired by offset where the bytes are the same, else by order')
+    x.add_argument('--frames', action='store_true', help='the stack frame of each function that differs, original against rebuild: `[frame A/B]` - the bytes the prologue takes from sp for locals (`sub sp`; one figure when both agree), `push A/B` when what is pushed differs - and `slots N/M`: N of the M sp offsets of the original that the alignment of the two instruction sequences pairs with another offset in the rebuild, named below (`sp+32 → sp+56`). `frame` differs: a local or temporary more or fewer; the same frame and many slots: the same locals in another order (declarations, case bodies, branches)')
+    x.add_argument('--cases', action='store_true', help='the jump tables (switch) of each function, original against rebuild: per table which case values lead to which body - where it begins on each side, the source lines it stands on, what it does (calls, constants, strings) - and from that the order the case bodies stand in in the source of the original (by their lines; an estimate) against the rebuild: `SOURCE ORDER differs` names both orders - write the case bodies in the order of the original. Call lines that look right say nothing here: the layout follows the source order, so both are turned round together. Without a line table the bodies are paired by content and the layout is compared. A function named on the command line gets the rows of every table, else only tables that differ; -q keeps a matching function whose tables differ')
+    x = sp.add_parser('why', help='what kind of difference keeps a function from matching: the bodies are read as instructions and made comparable step by step - registers left out, sp offsets left out, blocks allowed to stand elsewhere - and the kinds that explain the difference are named with their shares (align, pool, regs, slots, layout, order, ifconv, tail, sign, data, const, struct), with the places, the source lines of the original, the stretches that differ by size (the first difference can be a consequence) and hints what to try; calls one side has more of are told apart - merged tails (same calls) or calls missing. <build unit> [function...] (no function: every function that differs, grouped by kind), or <original ELF> <file.o> [function...]')
+    x.add_argument('target', help='a build unit (its name, label, the file name of its original, or a CU that one unit alone has), or the path of the original ELF (then the first of the functions is the rebuilt .o)'); x.add_argument('funcs', nargs='*', help='functions: the symbol, or the name in the source (f, Class::method; a clone the compiler split off also by that name with its suffix: f.part.14, f.part); none: every function that differs. Unit form: a first name that is an object file (`why <unit> <file.o> [function...]`) is compared with the original of the unit instead of the build copy')
+    x.add_argument('--all', action='store_true', help='the table of every function that differs, grouped by its kind (the default without functions; with functions: the table of the named ones instead of the full text)'); x.add_argument('--cu', action='append', help='unit form: only this CU of the unit (repeatable)')
+    x.add_argument('-v', action='store_true', help='the full text of every function (also with --all), what each kind means, every detail line, the size balance of the unit also for a function of the same size'); x.add_argument('--build', action='store_true', help='unit form: rebuild the copy first')
+    x.add_argument('--hints', type=int, default=3, metavar='N', help='hints per kind in the text of a function (default 3)'); x.add_argument('--no-hints', action='store_true', help='--all: no hint lines below the groups'); x.add_argument('--no-lines', action='store_true', help='do not read the line tables (the places are given by offset only)')
+    x = sp.add_parser('dies', help='the entries directly below the compilation units of .debug_info against the original, unit by unit: which stand at another place among the others (the fewest that have to move), which only one side has. The abstract instance of an inlined function is written when the compiler FIRST inlines it, so the order of these entries follows the order the early passes take the functions in - two builds whose functions, line rows, scope trees and sizes all agree still differ in the bytes of .debug_info when that order is another one (the column dies of `recoder status`, the gate dies-regressed of `apply-patch`, `dies A→B` of `variants`). <unit>: the linked product of the status build copy; <unit> <file> or <original ELF> <file>: a linked file or one object (a variant kept with `variants --keep`)')
+    x.add_argument('orig', help='a build unit (its name, label, the file name of its original), or the path of the original ELF'); x.add_argument('rebuilt', nargs='?', help='the rebuilt linked file or object (unit form: default the linked product of the status build copy)')
+    x.add_argument('--cu', action='append', metavar='UNIT', help='show this compilation unit entry by entry where the two orders differ, original | rebuild (its file name, with or without the ending; repeatable)'); x.add_argument('--around', type=int, default=3, metavar='N', help='--cu: entries of context around a difference (default 3)')
+    x.add_argument('--show', type=int, default=12, metavar='N', help='entries named per unit (default 12)'); x.add_argument('--build', action='store_true', help='unit form: rebuild the copy first'); x.add_argument('--no-build', action='store_true', help='unit form: use the copy even when it is stale')
+    x = sp.add_parser('early', help='the order in which GCC takes the functions of a translation unit through its early passes (ipa_reverse_postorder of GCC 4.9: callees before callers, the trees of the search in the order of the symbol table), simulated from the `Symbol table:` of a -fdump-ipa-visibility dump (<source>.NNNi.visibility; `recoder variants --dump=-fdump-ipa-visibility --keep DIR` leaves one per variant). The order decides when an inline function is FIRST inlined, and with it the order of the abstract instances in .debug_info (`recoder dies`). Without options: the order; --einline DUMP: is the simulated order the order of that -fdump-tree-einline dump (the check to make before the simulation is used - exit code 6 when not); --first: the callees first inlined per function, from the einline dump; --tree / --range: the order with the function the search came from; --callers F: where the callers of F stand; --addr / --drop / --always: what-if - the order when a function had its address taken, a call edge were not there, a function were always_inline')
+    x.add_argument('dump', help='the dump of -fdump-ipa-visibility'); x.add_argument('--einline', metavar='DUMP', help='the dump of -fdump-tree-einline of the same compile: compare the simulated order with its `;; Function` order')
+    x.add_argument('--first', action='store_true', help='per function of the einline dump the callees inlined there for the first time in the unit (the order the abstract instances are written in by the early inliner)'); x.add_argument('--range', metavar='LO,HI', help='only the places LO..HI of the order')
+    x.add_argument('--tree', action='store_true', help='behind each function: the function the search came from, the root of its tree, the pass (0: roots that are externally visible and whose address is not taken; 1: the rest)'); x.add_argument('--callers', metavar='FUNC', help='the callers of FUNC with their places in the order')
+    x.add_argument('--addr', action='append', metavar='FUNC', help='what-if: treat FUNC as address-taken (repeatable)'); x.add_argument('--drop', action='append', metavar='CALLEE:CALLER', help='what-if: leave the call edge(s) from CALLER to CALLEE out (repeatable)'); x.add_argument('--always', action='append', metavar='FUNC', help='treat FUNC as always_inline (the dump does not print the attribute: `extern inline` functions with a body count as such by themselves)')
+    x = sp.add_parser('isolate', help='one function compiled and compared by itself: the bodies of the functions it cannot need are taken out of a copy (line numbers kept), the function must come out with the bytes it has in the full CU - else the next level (closure, data, unit) is tried and the reason is said -, and its own __builtin_expect are taken away (or the unchanged copy is compiled at the hit rates) so that a probability reaches the marked branches only (where the compiler proper is at hand - caps.expect_patch - a copy of it can give the condition that is expected to be true a hit rate of its own: mode split). --grid: the branches at the probabilities of the list, compared with the original for this function alone: where it matches, else where it is closest - a branch is read as a probability only when the marked function comes out as the reference at some probability; else the marker itself changes the code and that is what the row says. Several functions / --all: one line each')
+    x.add_argument('target'); x.add_argument('funcs', nargs='*', help='functions: the symbol, or the name in the source'); x.add_argument('--all', action='store_true', help='every function of the build unit that differs (read from the status build copy)'); x.add_argument('--cu', action='append', help='--all: only the functions of this CU (repeatable)')
+    x.add_argument('--grid', action='store_true', help='sweep: each branch of the function (if / while / for conditions and their && / || operands, as `recoder probe` numbers them - not what stands in a comment, a string or under `#if 0`; a condition over several lines counts) marked alone. In passes: first at the ends and the middle of the list (1, 50, 99), then the rest of a coarse list (1, 5, 17, 30, 50, 70, 83, 95, 99) and the whole list for the branches whose function is not the same at all of them; where no probability gives the reference back the marker is tried at the probability the compiler gives the branch anyway (profile dump)')
+    x.add_argument('--full', action='store_true', help='--grid: every branch at every probability of the list at once (the grid before the two passes: 29 compiles a branch)'); x.add_argument('--probs', metavar='LIST', help='the probabilities in per cent that the marked condition is true (comma separated, 1..99; default: 29 values that stand on both sides of the if-conversion thresholds 12.5 / 37.5 / 62.5 / 87.5 %% and of 20 %%; in mode split the ones from 50 up when the unchanged function differs below). A list of up to 9 values is compiled whole')
+    x.add_argument('--step', type=int, metavar='N', help='instead of --probs: every N-th per cent (N, 2N, ... below 100), all of them (as --full)'); x.add_argument('--branch', metavar='LIST', help='--grid: only these branch numbers (comma separated); with --pairs: every pair of them, whatever each does alone')
+    x.add_argument('--pairs', nargs='?', const='auto', choices=['auto', 'moving', 'lead'], help='--grid: also two branches at once - the first true N %% of the time, the second N %% or (opposite) 100 - N %%. moving: the branches that move the function alone, with each other; lead: the branch that gets closest alone with every other branch (one that does nothing alone too); auto (the default): both, within --max-pairs. With --branch: every pair of the named branches'); x.add_argument('--max-pairs', type=int, default=4000, metavar='N', help='the most compiles the pair stage may take (default 4000)')
+    x.add_argument('--marker', choices=['auto', 'stmt', 'expr', 'both'], default='auto', help='--grid: how a branch gets its probability. stmt: a statement at the head of what the condition guards from which the compiler takes a prediction and nothing else (`do { continue; } while (0);`, or a label with the attribute hot) - no temporary, the condition is not touched; a copy of the compiler proper (caps.expect_patch) makes that predictor a first match at N. expr: `(__builtin_expect)(!!(cond), 1)` on the condition - it can change the code by itself. auto (the default): the statement marker where the compiler proper is at hand and the branch has a place for it (not an operand of && / ||, not a branch the compiler predicts with a first match that stands in front), else the expression marker. both: such a branch with both markers, and what differs is said')
+    x.add_argument('--inlined', action='store_true', help='--grid: also the branches of the functions of the sources that the function takes in (what its text names, is defined in the sources and is not called in the object): they are numbered behind its own and shown as `[callee] condition`; a marker there stands in every copy of the callee')
+    x.add_argument('--level', choices=['closure', 'data', 'unit'], help='only this level of pruning (default: the first of closure, data, unit whose function has the bytes of the reference)'); x.add_argument('-j', type=int, default=12)
+    x.add_argument('--no-stay', action='store_true', help='a container for every compile and new worker processes for every stretch, as before (default: the worker processes of a run stay, each with its work copy and one container that the compiles are run in with `docker exec`; the containers are removed at the end, by the session when the command is cut short, and end by themselves when unused)')
+    x.add_argument('--fresh', action='store_true', help='compile again what the cache holds (a run that was cut short goes on from the cache without this)'); x.add_argument('--no-progress', action='store_true', help='no progress lines on stderr. With them (the default, also with --json): before a grid starts its plan - branches, compiles of the first pass and the most the later passes can take, the time that is at the pace of a compile -; when a long stretch begins how many compiles it has and about how long they take; every 10 s of a stretch the compiles done / to do, branches through, time elapsed and left, and the count and time of the whole run; and after 60 s in which nothing was said a line `still running` with what the run is at and how long ago the last result came (a compile that hangs is told from a run that works). Several functions / --all: a line per function (done / total, elapsed, time left)')
+    x.add_argument('--keep', metavar='DIR', help='leave the objects in DIR: ref.o (the CU as it is), <level>.o (the pruned copy) - for `recoder cmp DIR/ref.o DIR/closure.o <function>` and `recoder why`')
     x = sp.add_parser('lint', help='semantic comparison (candidate behaviour differences): <target|all> [function...] or <original ELF> <.o> [function...]'); x.add_argument('target'); x.add_argument('funcs', nargs='*')
     x.add_argument('-a', action='store_true', help='matching functions too'); x.add_argument('-v', action='store_true', help='also show functions without differences'); x.add_argument('-d', action='store_true', help='print the fact sets')
     x.add_argument('-g', default='C', help='lowest grade to show, A|B|C (default C)'); x.add_argument('--build', action='store_true', help='rebuild the copy'); x.add_argument('--no-build', action='store_true', help='use the copy even when it is stale')
@@ -1170,6 +1848,7 @@ def build_parser():
     x.add_argument('--dump', action='store_true', help='also summarise the fnsplit / ipa-inline / IRA / profile_estimate dumps'); x.add_argument('--dump-only', action='store_true', help='dump summary only')
     x.add_argument('--keep', action='store_true', help='keep the dump work directory')
     x.add_argument('--quick', action='store_true', help='screen first: every branch in both directions at the strongest hit rate only (2 compiles a branch); the branches that leave the function as it is get no sweep and no place in the two-branch stage. For functions with many branches in a large CU - a branch that moves only between the extremes is missed')
+    x.add_argument('--no-verify', action='store_true', help='do not measure the best branch again with the statement marker of `recoder isolate` (the function alone, no temporaries; needs the compiler proper - caps.expect_patch). The marker of probe is an expression and can change the code by itself: a branch whose baseline comes back at no setting is named in a `!` line either way')
     x.add_argument('--bisect', action='store_true', help='single-branch sweep by bisection instead of the whole grid: 50 %%, the strongest hit rate and the middle of each direction, then the middle of every stretch whose two ends give another function - what lies between two hit rates that give the same function is not compiled (shown with ~). For a function most of whose branches move, where --quick leaves nearly everything to sweep (the two go together): a quarter to a half fewer compiles; a change that comes and goes again between two swept hit rates is missed')
     x = sp.add_parser('crossport', help='try a change that produced a match in one target on the same-named function of other targets (reports improvements only)'); x.add_argument('sources', nargs='*', help='source targets (all when omitted)')
     x.add_argument('--to', help='targets to try (comma separated, default = the same family)'); x.add_argument('--func', help='only these function names (comma separated)'); x.add_argument('--from', dest='frm', choices=['backups', 'current', 'both'], default='both', help='where changes come from: backup chain / text that matches now / both')
@@ -1194,6 +1873,7 @@ def build_parser():
     x.add_argument('--follow', help='callees to run with the function instead of answering them (comma separated; for a callee one build has inlined)')
     x.add_argument('--init', help='functions to run once before the worlds (static initialisers; comma separated)')
     x.add_argument('--plant', action='append', help='force a value in every world: NAME[+OFFSET][+STRIDE*COUNT][:SIZE]=VALUE[/VALUE...] - NAME a global or arg<k>; VALUE an integer, s:TEXT, &SYMBOL or blob (repeatable)')
+    x.add_argument('--no-bool-returns', action='store_true', help='answer a call out whose callee is declared to return bool (in the sources of the unit, the prototypes of [exec] or the debug information of the original) with any value of the world, not with 0 / 1 only (`[exec] bool_returns = false` in the configuration)')
     x.add_argument('--returns', action='append', metavar='NAME=V[/V...]', help='what a call out returns (repeatable)'); x.add_argument('--nargs', action='append', metavar='NAME=N', help='argument words of a call out (repeatable)')
     x.add_argument('--dump', action='append', metavar='NAME:ARG:LEN', help='also compare LEN bytes at pointer argument ARG of the calls to NAME (a buffer on the stack; repeatable)')
     x.add_argument('--stop-at', action='append', metavar='NAME[:N]', help='end the run at the N-th call of NAME (default the first) as if the function returned there - for a function that never returns (a main loop: --stop-at sleep:1; repeatable)')
@@ -1222,20 +1902,35 @@ def build_parser():
     x.add_argument('--types', action='append', metavar='FUNCTION', help='make the type variants of these functions (repeatable, comma separated; names as in the source or symbols, `file.c:name` when several files define the name): every declaration of an integer type - return type with its prototypes, parameters (C), locals, for-declarations, casts - gets the other types of its width (int <-> long <-> unsigned int <-> unsigned long on a 32-bit target), one site per variant. With a specification file: on top of its BASE, next to its VARIANTS')
     x.add_argument('--kinds', metavar='LIST', help='--types: the sites to vary, of ret,param,local,cast (default: all)'); x.add_argument('--to', choices=['width', 'sign', 'both', 'all'], help='--types: the alternatives - width = the other spelling of the same signedness (int <-> long), sign = the other signedness (int <-> unsigned int), both (default), all = every other type of the width')
     x.add_argument('--alias', action='append', metavar='NAME=TYPE', help='--types: a typedef of the project that stands for an integer type (repeatable), e.g. --alias u32="unsigned int"; size_t, ssize_t, int32_t, uint32_t are known')
+    x.add_argument('--combine', action='append', metavar='line|K', help='--types: besides one site per variant, combinations of sites - `line`: every combination of the types of the variables one source line declares (`int n; long kind; unsigned int raw;` - two or more of them at once; with --to all the full grid of the line), a number K: every combination of two .. K sites of the whole sweep. Repeatable / comma separated (`--combine line,2`). A combination is named by its parts: f.L10.kind.uint+L10.raw.int')
+    x.add_argument('--callees', nargs='?', type=int, const=1, default=0, metavar='N', help='--types: also the return type (with its prototypes) and the parameters of the functions the named ones call, as far as they are defined in the same file or in a header - N levels deep (default 1). The type a callee returns, and the parameter types of an inlined callee, are types of the caller\'s code: `<callee>.ret.<type>`, `<callee>.arg.<name>.<type>`. The watched functions stay the named ones; --with <callee variant> sweeps the caller again on top of it')
+    x.add_argument('--limit', type=int, metavar='N', help='--types: the most variants one sweep makes (default 2000): combinations multiply')
     x.add_argument('--with', dest='with_', metavar='NAMES', help='make these variants (comma separated; of the specification or of --types) part of BASE and try the others on top of them: the next step after a variant that helped')
     x.add_argument('--emit', metavar='FILE', help='--types: also write the variants as a specification file (Python) to edit and combine by hand')
     x.add_argument('--fn', action='append', help='function to watch (repeatable; default: FUNCS of the specification, else the functions the edits touch)'); x.add_argument('--cu', action='append', help='CU to compile (repeatable; default: CU of the specification, else the CUs of the edited files)')
     x.add_argument('-j', type=int, default=8); x.add_argument('--only', help='only these variants (comma separated). A variant that --with made part of BASE is answered by the line (BASE): `--with X --only X` shows what X alone does, `--with X --only Y` tries Y on top of X'); x.add_argument('--keep', metavar='DIR', help='leave every variant in DIR/<name>/: the edited source files (a directory `apply-patch` takes), the compiled <CU>.o, the dump files of its compiler options and the output of the compiler (<CU>.log) - and the current sources compiled the same way in DIR/_base/')
     x.add_argument('--dump', metavar='OPTIONS', help="compiler options for every compile, the baseline too (instead of DUMP of the specification) - dump options such as '-fdump-tree-optimized -fdump-rtl-expand': with --keep the dump files are left next to each <CU>.o"); x.add_argument('--rows', action='store_true', help='name the line rows of the watched functions below each variant: what the original has more of / fewer of, and what the variant lost or gained against the baseline')
     x.add_argument('--full', choices=['none', 'best', 'all'], default='none', help='also run the full build in a copy for the variants judged match / better (best) or for all that compile (all): total matches, line, num, size, IDENTICAL')
+    x.add_argument('--link', choices=['auto', 'all', 'none'], default='auto', help='the link check: build the whole target in a copy and compare the linked file with that of the original and of the current sources - the size of `.text`, filesz / memsz of the LOAD segments and where the later ones begin, the size of the file. auto (the default): the variants judged match / better / mixed / suspect; all: every variant that compiles; none: no link check. The figures are taken apart per function (code, unwind entry, line program) and per section, and a variant is held to the parts it alters: one that moves such a part away from the original says LINK AWAY and is `mixed` instead of match / better (the cells of the functions do not show it: 4 bytes closer in one function can be 8 bytes further in `.text` by the padding behind it); a figure that ends further only by functions the variant does not alter is not held against it. One build per variant (what `recoder verify` takes), up to -j at a time, cached per source text; progress on stderr')
+    x.add_argument('--keep-linked', action='store_true', help='with --keep DIR: also leave the linked file of every variant the link check (or --full) builds in DIR/<name>/<product>, and that of the current sources in DIR/_base/ - the files `recoder exec <unit> --rebuilt <file> <function...>` runs; the table ends with their paths. The link check builds the variants judged match / better / mixed / suspect (`--link all`: every variant that compiles); a link result of the cache is used only while its file is there')
+    x.add_argument('--exec', dest='exec_', nargs='?', type=int, const=0, metavar='WORLDS', help='run the behaviour comparison on the linked file of every variant the link check builds, and of the current sources (recoder exec: the watched functions in the emulator on the same inputs, original against the linked file; WORLDS per function, default [exec] worlds; -j processes): a line ends in `exec: no difference in N function(s), W worlds` or `EXEC DIFFERS: f K of W worlds` with `(not in the baseline: f)` / `(as the baseline)`. Not part of the verdict. The linked files are left in --keep DIR with --keep-linked, else removed')
     x.add_argument('--sort', action='store_true', help='best first instead of the order of the specification'); x.add_argument('-q', action='store_true', help='leave out the variants that change nothing')
     x.add_argument('--list', action='store_true', help='only check that the edits fit the sources and list the variants (nothing is compiled)')
+    x = sp.add_parser('bbro', help='the block order of a function as GCC lays it out (bb-reorder: find_traces + connect_traces), simulated from a bbro dump - GCC 4.6: -fdump-rtl-bbro (<source>.206r.bbro), GCC 4.7 and later (4.9, 5): -fdump-rtl-bbro-details-blocks (<source>.NNNr.bbro; the plain dump of these compilers has no blocks and edges); `recoder variants --dump=<option> --keep DIR` leaves one per variant: without options the replay check - does the simulator give the order the compiler wrote into the dump - for the functions named (none: all of the dump); --blocks: the blocks with their frequencies, sizes, source lines and edges (what the numbers of --freq / --prob name; GCC 4.7+: next to bb N the number #M the block carries in the block listing of the dump, where the pass has renumbered the blocks in the final order - `basic block M` and its pred / succ lines there); --freq: the order with other block frequencies (what a change of a branch probability or a dead guard would do to the layout); --prob (GCC 4.7+): with other edge probabilities, and the block frequencies that follow from them; --against: the frequencies and edge probabilities of a really compiled variant put into the base graph - is the simulated order the variant\'s real order (the check of the simulator against real compiles)')
+    x.add_argument('dump', help='the bbro dump of the base'); x.add_argument('funcs', nargs='*', help='function symbols as the dump names them (`;; Function ... (symbol)` / `(symbol, funcdef_no=...)`); none: every function of the dump')
+    x.add_argument('--freq', action='append', metavar='BB=F[,BB=F...]', help='what-if: the frequency F for block BB (block numbers as in `Final order:`; repeatable), or BB=xK for K times its frequency in the dump (126=x2.4) - the frequency of an edge follows its source block (frequency x probability), as in the compiler')
+    x.add_argument('--prob', action='append', metavar='SRC-DST=P[,...]', help='what-if (GCC 4.7+ dumps): the probability P in per cent of the edge from block SRC to block DST (repeatable); the other edges of SRC share the rest. The block frequencies that follow from the new probabilities are estimated and put in as well (the flow through the graph, scaled to the frequencies of the dump); a --freq for the same block goes before the estimate')
+    x.add_argument('--no-flow', action='store_true', help='--prob: only the probabilities, the block frequencies stay those of the dump (and of --freq)')
+    x.add_argument('--blocks', action='store_true', help='list the blocks of the functions in the final order of the dump: frequency, size in bytes (what the log of the pass names, else an estimate from the insn patterns), source lines, successors with their probabilities; GCC 4.6: the insns of each entry are read from the RTL listing as the dump itself pairs it (the second `Reordered sequence:`) - an entry the cleanup merged into another block, a jump or a block of one jump the pass put behind it, an entry the cleanup removed are marked')
+    x.add_argument('--against', metavar='DUMP', help='the bbro dump of a variant that was really compiled: its block frequencies and edge probabilities are put into the base graph and the simulated order compared with its real one; blocks of the variant that carry other numbers are paired by the shape of the graph. A miss says what it stands on (is the own dump of the variant replayed?)')
+    x.add_argument('--show', type=int, default=8, help='blocks to print around the first place two orders differ (default 8)')
     x = sp.add_parser('containers', help='Docker containers started below recoder commands are named <prefix><session>_<pid>[_<n>] (prefix: RECODER_CONTAINER_PREFIX, default recoder_): list them / rm those a recoder process that is gone left behind / run -- <command...> with the naming in force for every `docker run` below it')
     x.add_argument('op', nargs='?', default='list', choices=['list', 'rm', 'run']); x.add_argument('args', nargs='*', help='run: the command and its arguments (behind `--`)')
     x.add_argument('--prefix', help='the prefix to list / remove / name with (default: RECODER_CONTAINER_PREFIX, else recoder_)'); x.add_argument('--force', action='store_true', help='rm: also the containers of recoder processes that are still running')
     x = sp.add_parser('wait', help='wait until processes have ended: --pid PID..., and / or the other recoder commands whose arguments contain every WORD (`recoder wait status`), or every other recoder command (--any). recoder commands are found by their own argument vector, not by a pattern over command lines (a `pgrep -f` loop also finds the shell that runs it and never ends). Without arguments: list the recoder commands that run')
     x.add_argument('words', nargs='*', metavar='WORD', help='wait for the recoder commands whose arguments contain every WORD (e.g. `status`, `probe demo`)'); x.add_argument('--pid', type=int, action='append', help='wait for this process (repeatable; any process)')
-    x.add_argument('--any', action='store_true', help='wait for every other recoder command'); x.add_argument('--timeout', type=float, default=3600, help='give up after this many seconds with exit code 3 (default 3600; 0 = no limit)'); x.add_argument('--interval', type=float, default=2, help='seconds between two looks (default 2)')
+    x.add_argument('--any', action='store_true', help='wait for every other recoder command'); x.add_argument('--timeout', type=float, default=3600, help='give up after this many seconds with exit code 3 (default 3600; 0 = no limit) - then run the same wait again. Where a foreground command is moved to the background after some time (an agent harness), keep one wait below that time - e.g. --timeout 150 for a limit of 180 s, one wait per command line - or set `[wait] limit` in the configuration / RECODER_WAIT_LIMIT, which ends every wait after that many seconds at the latest'); x.add_argument('--interval', type=float, default=2, help='seconds between two looks (default 2)')
+    x.add_argument('--mine', action='store_true', help='WORD / --any: only the commands of this session - those whose environment has the same RECODER_CONTAINER_PREFIX as this one. Without it a WORD also matches the same command of another session (another agent that runs `recoder status` on another target): name the target in the words, or use --mine. `[wait] mine = true` of the configuration / RECODER_WAIT_MINE=1 makes it the default'); x.add_argument('--all', action='store_true', help='WORD / --any: the commands of every session (when --mine is the default)')
     x = sp.add_parser('selftest', help='self-test: pattern registration, example variants, package tests (fixtures, example project, MCP), project regression tests; without a project configuration it runs on a scratch copy of the example project'); x.add_argument('-v', action='store_true')
     x.add_argument('--no-toolchain', action='store_true', help='skip the tests that compile (they need the Docker image of the example project)')
     x = sp.add_parser('mcp', help='MCP server over stdio: the tools status, fcmp, lint, search_patterns, env_detect, probe, submit_patch (each returns the --json document of its command)')
@@ -1246,9 +1941,9 @@ def build_parser():
 def p_init(a):
     from . import seed; seed.seed(db()); n = db().execute('select count(*) from patterns').fetchone()[0]; print('patterns %d' % n); return dict(patterns=n)
 
-NOCFG = ('cmp', 'lint', 'exec', 'contracts', 'scrub-list', 'scrub-check', 'env', 'selftest', 'mcp', 'containers', 'wait')          # commands that run without a project configuration (+ `pat search`)
+NOCFG = ('cmp', 'why', 'lint', 'exec', 'contracts', 'scrub-list', 'scrub-check', 'env', 'selftest', 'mcp', 'containers', 'wait', 'bbro', 'dies', 'early')          # commands that run without a project configuration (+ `pat search`)
 
-VARIANT_FLAGS = ('--json', '--no-evidence', '--fn', '--cu', '-j', '--only', '--keep', '--dump', '--rows', '--full', '--sort', '-q', '--list', '-h', '--help', '--types', '--kinds', '--to', '--alias', '--with', '--emit')
+VARIANT_FLAGS = ('--json', '--no-evidence', '--fn', '--cu', '-j', '--only', '--keep', '--dump', '--rows', '--full', '--link', '--sort', '-q', '--list', '-h', '--help', '--types', '--kinds', '--to', '--alias', '--with', '--emit', '--keep-linked', '--exec')
 
 def parse_command(argv=None):
     """The command line -> (parser, arguments). `exec <original> --rebuilt X function ...`: names behind an option are functions too
@@ -1256,6 +1951,7 @@ def parse_command(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     for i in range(len(argv) - 2, -1, -1):                # `--dump -fdump-...`: a value that starts with a dash is the value all the same (the parser alone wants `--dump=-fdump-...`)
         if argv[i] == '--dump' and 'variants' in argv[:i] and argv[i + 1].startswith('-') and argv[i + 1] not in VARIANT_FLAGS: argv[i:i + 2] = ['--dump=' + argv[i + 1]]
+        if argv[i] == '--exec' and ('variants' in argv[:i] or 'apply-patch' in argv[:i]) and not argv[i + 1].isdigit(): argv[i] = '--exec=0'      # (`--exec <something that is no number of worlds>`: the option without a value, the next word is its own)
     ap = build_parser(); a, extra = ap.parse_known_args(argv)
     if extra:
         if getattr(a, 'cmd', None) == 'exec' and not any(x.startswith('-') for x in extra): a.funcs = list(a.funcs) + extra

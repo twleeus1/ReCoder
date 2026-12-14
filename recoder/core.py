@@ -317,13 +317,15 @@ def score(t, o, cu, fns=(), lines=True, rownames=None, rowsig=False):
         for fn, v in fcmp.difflines(orig(t), o, list(fns), res['fpick']).items(): res['fdiff'][fn] = v  # (orig, rec, diff lines)
     return res
 
-CODE_VERSION = 3        # form of code_state (part of the cache key of the results that carry it)
+CODE_VERSION = 7        # form of code_state (part of the cache key of the results that carry it)
 def code_state(o):
     """What a relocatable object loads, as digests: dict(all = one digest over every section that is loaded (SHF_ALLOC: code, literal
     pools, data, read-only data, unwind tables - not the debug sections, not the symbol table) with its relocations, funcs = {function
     symbol: digest of its bytes and of the relocations inside it}). Two compiles of one CU with the same state have the same code: a
     change of the source that only moves line rows leaves it as it is. A relocation is taken with the name of its symbol (of a section
-    symbol the name of the section), so a symbol that merely moves in the symbol table does not count."""
+    symbol the name of the section), so a symbol that merely moves in the symbol table does not count.
+    order = the function symbols in the order the compiler emitted them (by section, then by address: with -ffunction-sections the
+    order of the .text.* sections) - what the linker lays out, and what an edit in one function can change for another."""
     from . import fcmp
     O = fcmp.load(o); H = hashlib.sha1(); funcs = {}
     def rname(si):
@@ -335,12 +337,14 @@ def code_state(o):
         H.update(('%s|%d|%s|' % (s.name, s['sh_size'], s['sh_type'])).encode())
         if s['sh_type'] != 'SHT_NOBITS': H.update(O.sdata(i))                    # (.bss has a size and no bytes: a gigabyte of zeros is not made to be hashed)
         H.update(repr(rel.get(i, [])).encode())
+    place = []
     for n, si in O.func_syms():
         _, sh, v, sz, t, bd = O.syms[si]
         if not isinstance(sh, int): continue
         a = v & ~1; h = hashlib.sha1(O.sdata(sh)[a:a + sz]); h.update(repr([(off - a, ty, rn, ad) for off, ty, rn, ad in rel.get(sh, []) if a <= off < a + sz]).encode())
         funcs[n] = hashlib.sha1((funcs.get(n, '') + h.hexdigest()).encode()).hexdigest()[:12]      # (a name defined twice: both bodies)
-    return dict(all=H.hexdigest()[:16], funcs=funcs)
+        place.append((sh, a, n))
+    return dict(all=H.hexdigest()[:16], funcs=funcs, order=list(dict.fromkeys(n for _, _, n in sorted(place))))
 
 def fn_cu(t, fn):
     """Function -> CU from the functions table of the DB."""

@@ -14,7 +14,7 @@
             (strict=True records every call).
 A value is recorded twice: normalised (symbol+offset, string content, heap block number, 'stack' ...) so that two builds with other
 addresses compare equal, and raw."""
-import re, math, struct, fnmatch
+import os, re, math, struct, fnmatch
 from .emu import M32, M64, s32, f2u, u2f, d2u, u2d, Stop, norm_name, clone_of, STACK_TOP, ARGAREA, HEAP0, INBUF0, TLS0
 
 ALIAS = {}
@@ -877,6 +877,72 @@ def parse_protos(text):
     for nm in bad: out.pop(nm, None)
     return out
 
+# ---- functions that return bool
+# The code of a caller may test only the low byte of a bool result (`tst r0, #255`) or the whole word (`cmp r0, #0`): both are the
+# same program as long as the callee returns 0 or 1, and a world that answers such a call with -1 or 0x100 shows a difference no
+# run of the program has. Which callees return bool is read from the sources (declarations and definitions with the result type
+# `bool` / `_Bool`) and from the debug information of the original (a subprogram whose DW_AT_type is a boolean base type).
+_BOOLDECL = re.compile(r'^[ \t]*((?:[A-Za-z_]\w*[ \t\*&]+)+?[\*&]*)[ \t]*((?:[A-Za-z_]\w*[ \t]*::[ \t]*)*[A-Za-z_]\w*)[ \t]*\(([^;{}()]*(?:\([^()]*\)[^;{}()]*)*)\)[ \t\n]*(?:const\b[ \t\n]*)?(?:;|\{|__attribute__|=[ \t]*0)', re.M)
+_BOOLQUAL = frozenset('static inline virtual extern friend explicit const constexpr __inline__ __inline volatile'.split())
+def bool_results(text, out=None):
+    """C / C++ source or header text -> {name: {True | False, ...}}: for every function declared or defined there whether its result
+    type is bool (`bool f(...)`, `bool Class::f(...)`; a member declared in its class counts under its bare name, a qualified name
+    under both). A name with both True and False is declared in two ways (overloads, methods of two classes): not known to be bool."""
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S); text = re.sub(r'//[^\n]*', '', text); text = re.sub(r'^[ \t]*#[^\n]*(?:\\\n[^\n]*)*', '', text, flags=re.M)
+    out = {} if out is None else out
+    for m in _BOOLDECL.finditer(text):
+        rt, nm = m.group(1), re.sub(r'\s+', '', m.group(2))
+        if nm in ('if', 'while', 'for', 'switch', 'return', 'sizeof', 'defined') or re.search(r'\b(return|else|typedef|case|goto|new|delete|throw|operator)\b', rt): continue
+        ws = [w for w in rt.replace('*', ' * ').replace('&', ' & ').split() if w not in _BOOLQUAL]
+        b = ws in (['bool'], ['_Bool'])
+        out.setdefault(nm, set()).add(b)
+        if '::' in nm: out.setdefault(nm.rsplit('::', 1)[1], set()).add(b)
+    return out
+
+_DWBOOL = {}
+def dwarf_bool_results(path, limit=64 << 20):
+    """The functions of an ELF file whose result is a boolean by its debug information -> {linkage name or name}: subprograms whose
+    DW_AT_type leads (through typedefs and qualifiers) to a base type of the encoding DW_ATE_boolean. Empty without debug information
+    or without types in it (-g1), and for a .debug_info larger than limit bytes (read once per file)."""
+    try: st = os.stat(path); key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    except OSError: return frozenset()
+    if key in _DWBOOL: return _DWBOOL[key]
+    out = set()
+    try:
+        from elftools.elf.elffile import ELFFile
+        with open(path, 'rb') as fh:
+            e = ELFFile(fh); sec = e.get_section_by_name('.debug_info')
+            if sec is not None and sec['sh_size'] <= limit:
+                dw = e.get_dwarf_info(); isb = {}
+                def boolean(d, n=0):
+                    if d is None or n > 8: return False
+                    if d.offset in isb: return isb[d.offset]
+                    if d.tag == 'DW_TAG_base_type': r = d.attributes.get('DW_AT_encoding') is not None and d.attributes['DW_AT_encoding'].value == 2
+                    elif d.tag in ('DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type') and 'DW_AT_type' in d.attributes: r = boolean(d.get_DIE_from_attribute('DW_AT_type'), n + 1)
+                    else: r = False
+                    isb[d.offset] = r; return r
+                def follow(d, attr, n=0):
+                    """An attribute of a subprogram, or of the declaration / abstract instance it refers to."""
+                    while d is not None and n < 6:
+                        if attr in d.attributes: return d, d.attributes[attr]
+                        k = next((k for k in ('DW_AT_specification', 'DW_AT_abstract_origin') if k in d.attributes), None)
+                        d = d.get_DIE_from_attribute(k) if k else None; n += 1
+                    return None, None
+                def walk(d):
+                    for c in d.iter_children():
+                        if c.tag == 'DW_TAG_subprogram':
+                            td, ta = follow(c, 'DW_AT_type')
+                            if ta is None or not boolean(td.get_DIE_from_attribute('DW_AT_type')): continue
+                            for k in ('DW_AT_linkage_name', 'DW_AT_MIPS_linkage_name', 'DW_AT_name'):
+                                nd, na = follow(c, k)
+                                if na is not None: out.add(na.value.decode(errors='replace') if isinstance(na.value, bytes) else str(na.value)); break
+                        elif c.tag in ('DW_TAG_namespace', 'DW_TAG_class_type', 'DW_TAG_structure_type') and c.has_children: walk(c)
+                for cu in dw.iter_CUs(): walk(cu.get_top_DIE())
+    except Exception: pass
+    _DWBOOL[key] = frozenset(out); return _DWBOOL[key]
+
+BOOLVALS = (0, 1)
+
 # ================================================================ signatures
 class Sig:
     """What is known of a call target. kinds: one per argument (w word, p / P pointer, s / S string pointer, x 64-bit, d double, f float)
@@ -899,6 +965,24 @@ class Sigs:
         self.hard = hard; self.conf = conf or {}; self.protos = protos or {}; self.c = {}; self.L = None; self.path = orig_path
         self.nargs = dict(self.conf.get('nargs') or {}); self.format = dict(self.conf.get('format') or {})
         self.sretfn = None                                  # (set by execcmp: symbol of the original -> what the function writes through its result address)
+        self.bools = {}; self._isbool = {}                  # (bools: {source name: {True | False}} of the declarations read - bool_results; set by execcmp)
+    def isbool(self, name, raw=None):
+        """Is a call target declared to return bool: by a declaration of the sources (its qualified name where the sources have
+        one, else its bare name - a name declared in two ways is not), or by the debug information of the original?"""
+        k = (name, raw)
+        if k not in self._isbool:
+            r = False; dw = dwarf_bool_results(self.path) if self.path else ()
+            for sym in dict.fromkeys(x for x in (raw, name) if x):
+                n = norm_name(sym)
+                if sym in dw or n in dw: r = True; break
+                if n.startswith('_Z'):
+                    from .emu import src_names
+                    sn = src_names(n); q = next((x for x in sn[::-1] if x in self.bools), None)      # (the qualified name first)
+                    if q is not None: r = self.bools[q] == {True}; break
+                    if sn and sn[0] in dw: r = True; break
+                elif n in self.bools: r = self.bools[n] == {True}; break
+            self._isbool[k] = r
+        return self._isbool[k]
     def proto(self, sym):
         """The prototype read from the project sources for a symbol: by its name, a free C++ function by its source name. A member
         function (`_ZN...`) has none: the declaration in its class does not show the object it is called on."""
@@ -1056,6 +1140,7 @@ class Lib:
         self.pure = famset(self.conf.get('pure')); self.dump = self.conf.get('dump') or {}; self.stubs = famset(self.conf.get('stub'))
         self.maxev = int(self.conf.get('events') or 4000); self.hard = cpu.img.hard; self.quiet = False; self.fills = False
         self.resfix = {}; self.resw = {}; self.reswant = None
+        self.boolret = self.conf.get('bool_returns', True) is not False; self.boolseen = set()       # (a callee declared to return bool is answered with 0 / 1: the names so answered)
         self.focc = {}; self.stopat = {}; self.cmpw = []; self.ints = (0, 1, 2, 3, -1); self.wordpool = ('',)       # (ints / words: what the world draws members of a class result from - set by the runner)
         for t in self.conf.get('stop_at') or ():           # NAME[:N] - the run ends, as if the function returned there, at the N-th call of NAME (default the first)
             nm, _, n = str(t).partition(':'); self.stopat[family(nm)] = int(n) if n else 1
@@ -1303,6 +1388,8 @@ class Lib:
             return ((cnt, cnt, cnt, 0, -1)[hval(seed, key, 'pr') % 5]) & M32
         if name == 'ioctl' and len(vals) >= 3: return self.ioctl(vals, key)
         vs = retvals(self.values, name)
+        if not vs and self.boolret and sg.ret not in ('d', 'f', 'x', 'p', 's') and self.sigs.isbool(name):      # declared to return bool: true or false, never another word
+            vs = BOOLVALS; self.boolseen.add(name)
         if rv is None or (vs and rv not in vs):
             pol = w.get('ret', 0)
             if vs: rv = pol if (pol != 'hash' and pol in vs) else vs[hval(seed, name, k) % len(vs)]       # (a function with a known range never returns another value)

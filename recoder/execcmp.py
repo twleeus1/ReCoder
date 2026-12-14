@@ -501,7 +501,7 @@ class Runner:
             elif c['mem'] and rnd.random() < 0.03: c['mem'].pop(rnd.choice(sorted(c['mem'])))
             elif r < 0.4 and seen:
                 key = rnd.choice(seen); nm = key.rsplit('#', 1)[0]
-                vs = emulib.retvals(self.conf.get('values'), nm)
+                vs = emulib.retvals(self.conf.get('values'), nm) or (emulib.BOOLVALS if (self.conf.get('bool_returns', True) is not False and self.sigs.isbool(nm)) else None)
                 fl = rnd.choice(emulib.FILLS)
                 if fl is not None and fl[0] == 's' and rnd.random() < 0.5 and ws: fl = ('s', rnd.choice(ws).encode('latin1') + (b'\n' if rnd.random() < 0.3 else b''))
                 c['plan'][key] = (rnd.choice(vs) if vs else rnd.choice(emulib.VALS), fl)
@@ -828,7 +828,7 @@ class Runner:
         if not opts.get('strict'):                          # that way, a source may test the pointer first) - counted, so that the result can say it
             kept = [e for e in ev if not (e[0] == 'call' and family(e[1]) in NULLFREE and e[2] and e[2][0][0] == 0)]
             nf = len(ev) - len(kept); ev = kept
-        return dict(status=st, free0=nf, nomode=list(lib.nomode) if lib is not None else [], stopcall=lib.stopcall if (lib is not None and kind == 'fault') else None, ev=ev, cov=set(c.cov), seen=list(lib.seen) if lib else [], cmps=list(lib.cmps) if lib else [], steps=c.steps, fills=bool(lib and lib.fills),
+        return dict(status=st, free0=nf, nomode=list(lib.nomode) if lib is not None else [], stopcall=lib.stopcall if (lib is not None and kind == 'fault') else None, ev=ev, cov=set(c.cov), seen=list(lib.seen) if lib else [], cmps=list(lib.cmps) if lib else [], steps=c.steps, bools=sorted(lib.boolseen) if lib else [], fills=bool(lib and lib.fills),
                     cmpw=[x for x in lib.cmpw if not (x[0][0] == 'obj' and SKIPOBJ.match(x[0][1]))] if lib else [], want=want, at=c.stopinfo() if (kind in CUT and c.pc) else None)
     def retval(self, c, lib):
         rk = self.rk; r = c.r; hard = c.img.hard
@@ -1095,13 +1095,15 @@ def sides(orig, rebuilt, opts):
     return O, side(rebuilt, opts, O.img if (rrel and not orel) else None)
 _SIGS = {}
 def sigs_for(path, hard, opts):
-    key = (path, json.dumps(opts.get('lib') or {}, sort_keys=True, default=str), tuple(opts.get('protos') or ()))
+    key = (path, json.dumps(opts.get('lib') or {}, sort_keys=True, default=str), tuple(opts.get('protos') or ()), tuple(opts.get('bool_sources') or ()))
     if key not in _SIGS:
-        pr = {}
-        for f in opts.get('protos') or ():
-            try: pr.update(emulib.parse_protos(open(f, errors='replace').read()))
-            except OSError: pass
-        _SIGS[key] = emulib.Sigs(path, hard, opts.get('lib') or {}, pr)
+        pr = {}; bl = {}
+        for f in list(opts.get('protos') or ()) + [f for f in (opts.get('bool_sources') or ()) if f not in (opts.get('protos') or ())]:
+            try: text = open(f, errors='replace').read()
+            except OSError: continue
+            if f in (opts.get('protos') or ()): pr.update(emulib.parse_protos(text))
+            emulib.bool_results(text, bl)
+        _SIGS[key] = emulib.Sigs(path, hard, opts.get('lib') or {}, pr); _SIGS[key].bools = bl
     return _SIGS[key]
 def load_hook(path, params=None):
     """The functions of a hook file. The file is run with the global HOOK: a dict with 'func' (symbol of the function under test),
@@ -1148,7 +1150,7 @@ def compare_function(orig, rebuilt, osym, rsym, opts):
     _LAYOUT[0] = alike; _APART[0] = bool(O.img.rel) != bool(R.img.rel)
     res['args'] = '%s  (from: %s)' % (fmt_specs(X.specs) or '(none)', X.specsrc); res['abi'] = '%s, %s float' % ('Thumb' if O.img.funcs[osym][2] else 'ARM', 'hard' if O.img.hard else 'soft')
     res['ret'] = {'w': 'r0', 'x': 'r0:r1', 'd': 'd0' if O.img.hard else 'r0:r1 (double)', 'f': 's0' if O.img.hard else 'r0 (float)', 'v': 'none'}.get(X.rk, X.rk)
-    rnd = random.Random(opts['seed']); cov = [set(), set()]; corpus = []; sigseen = {}; opens = {}; stops = {}; cuts = {}; others = {}; W = X.first(); n = 0; nslow = 0
+    rnd = random.Random(opts['seed']); cov = [set(), set()]; corpus = []; sigseen = {}; opens = {}; stops = {}; cuts = {}; others = {}; W = X.first(); n = 0; nslow = 0; bools = set()
     N = opts['worlds']; tmax = opts.get('time') or 0
     pending = []; asked = set(); cw = []; tried = {}; gained = {}
     while n < N and not (tmax and n >= 8 and time.time() - t0 > tmax):
@@ -1157,6 +1159,7 @@ def compare_function(orig, rebuilt, osym, rsym, opts):
             W = X.draw(rnd, corpus[rnd.randrange(len(corpus))][2] if corpus else ()) if (not corpus or rnd.random() < 0.15 or n < min(16, N // 8)) else X.mutate(rnd, *rnd.choices(corpus, weights=cw)[0])
         n += 1
         a = X.run(0, W); b = X.run(1, W); sync_stops(a, b)
+        for nm_ in (a.get('bools') or []) + (b.get('bools') or []): bools.add(nm_)
         if a.get('free0', 0) != b.get('free0', 0): res['ignored']['free(NULL) one side'] = res['ignored'].get('free(NULL) one side', 0) + abs(a.get('free0', 0) - b.get('free0', 0))
         nm = sum(1 for p_, q_ in zip(a.get('nomode') or (), b.get('nomode') or ()) if not same_item(p_, q_))      # (counted where the two builds have other words there)
         if nm: res['ignored'][OPEN_MODE] = res['ignored'].get(OPEN_MODE, 0) + nm
@@ -1248,6 +1251,7 @@ def compare_function(orig, rebuilt, osym, rsym, opts):
         else: rg.append([x, x])
     res['uncovered'] = ['+0x%x' % (p_ - f0) if p_ == q_ else '+0x%x-0x%x' % (p_ - f0, q_ - f0) for p_, q_ in rg][:60]
     res['cov'] = dict(orig=[len(cov[0] & X.own[0]), X.total[0]], rebuilt=[len(cov[1] & X.own[1]), X.total[1]]); res['open_calls'] = dict(sorted(opens.items(), key=lambda kv: -kv[1])[:8])
+    if bools: res['bool_calls'] = sorted(bools)           # (the calls out answered with 0 / 1 only: their callee is declared to return bool)
     wk = int(opts.get('weak') or 0)                         # under this share of the instructions reached, 'no difference' says little
     res['weak_below'] = wk; res['weak'] = bool(not res['differ'] and min(100 * res['cov'][k_][0] // max(res['cov'][k_][1], 1) for k_ in ('orig', 'rebuilt')) < wk)
     res['sec'] = round(time.time() - t0, 2)
@@ -1369,13 +1373,15 @@ def fmt_result(r, show=2, v=False):
             for q in r.get('cuts', [])[:4]: L.append('      %s%s x%d, first in world %d of the %s (%s)' % (q['reason'], fmt_stop(q['status'], dict(func=q['func'], off=q['offset'], incall=q['in_call'], last=(q['last_call'], q['last_call_return']) if q['last_call'] else None, loop=q['loop']) if 'func' in q else None, r['func']), q['n'], q['world'], q['build'], q['input'][:200]))
     if r.get('weak'): L.append('    weak: the worlds reached under %d%% of the instructions - no difference found says little here; see the cut reasons and the ranges not reached (-v), then a better driver (--args, --plant, --returns, --stop-at, a hook)' % r.get('weak_below', 30))
     if v and r.get('uncovered'): L.append('    not reached in the original: ' + ' '.join(r['uncovered'][:40]))
+    if v and r.get('bool_calls'): L.append('    bool results: %s answered with 0 / 1 only (declared to return bool in the sources or the debug information; `[exec] bool_returns = false` / --no-bool-returns: any value)' % ', '.join(r['bool_calls'][:8]) + (' ...' if len(r['bool_calls']) > 8 else ''))
     if r.get('open_calls'): L.append('    argument count not known for: ' + ', '.join('%s (%d)' % kv for kv in r['open_calls'].items()) + '  - set nargs / protos in [exec]')
     for n in r.get('notes', []): L.append('    note: ' + n)
     return L
 
-def options(cfg, a, target=None):
+def options(cfg, a, target=None, unit=None):
     """The options of a run: defaults, then [exec] of the configuration, then the [[exec.func]] entries (resolved per function later),
-    then the command line."""
+    then the command line. target: the directory of the build unit (the {target} of `protos`); unit: its name - the sources of the
+    target of that name are read for functions declared to return bool."""
     o = dict(DEFAULTS); ex = dict((cfg.raw.get('exec') or {}) if cfg is not None else {})
     S = (lambda v: cfg_subst(cfg, v)) if cfg is not None else (lambda v: v)
     funcs = [S(dict(f)) for f in ex.pop('func', [])]
@@ -1391,7 +1397,22 @@ def options(cfg, a, target=None):
         g = g.replace('{target}', target or '')
         pr += sorted(glob.glob(g if os.path.isabs(g) else os.path.join(cfg.project, g), recursive=True))
     o['protos'] = pr
-    o['lib'] = {k: ex[k] for k in ('nargs', 'format', 'values', 'strings', 'alloc', 'noreturn', 'nofill', 'pure', 'stub', 'events', 'stop_at') if k in ex}
+    # where the result type bool of a callee is read from (emulib.bool_results): the prototypes, the files of `bool_protos`, and the
+    # sources of the build unit itself - a declaration `bool f();` at the head of a source file is no header of `protos`
+    bs = []
+    for g in ex.get('bool_protos') or ():
+        if '{target}' in g and not target: continue
+        g = g.replace('{target}', target or '')
+        bs += sorted(glob.glob(g if os.path.isabs(g) else os.path.join(cfg.project, g), recursive=True))
+    if unit or target:
+        try:
+            from . import core
+            tn = next((x for x in (unit, target) if x in core.TARGETS), None)
+            if tn: bs += sorted(os.path.join(core.srcroot(tn), f) for f, _ in core.src_files(tn))
+        except Exception: pass
+    o['bool_sources'] = list(dict.fromkeys(pr + bs))
+    o['lib'] = {k: ex[k] for k in ('nargs', 'format', 'values', 'strings', 'alloc', 'noreturn', 'nofill', 'pure', 'stub', 'events', 'stop_at', 'bool_returns') if k in ex}
+    if getattr(a, 'no_bool_returns', False): o['lib']['bool_returns'] = False
     o['words'] = list(ex.get('words') or ()); o['models'] = list(ex.get('models') or ()); o['funcs'] = funcs
     cli = {}
     for k, v in (('worlds', a.worlds), ('steps', a.steps), ('time', a.time), ('seed', a.seed), ('show', a.show), ('mem', a.mem)):
@@ -1598,7 +1619,7 @@ def main(a, out=print):
             target = unit; how = '--target'
         elif status is not None:
             target = unit_of(status, orig); how = 'original' if target else None
-    o = options(cfg, a, status.BYNAME[target]['dir'] if target else None); o['base'] = cfg.project if cfg is not None else None
+    o = options(cfg, a, status.BYNAME[target]['dir'] if target else None, unit=target); o['base'] = cfg.project if cfg is not None else None
     noreg = bool(getattr(a, 'no_registered', False))
     if o.get('hooks'): o['hook_rules'] = hook_rules(o['hooks'], named, everything=noreg or not o['funcs'])
     O = emu.Image(orig); jobs = []; missing = []; seen = set()

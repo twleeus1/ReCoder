@@ -19,7 +19,10 @@
 | `rescore`, `verify` | 변형 하나를 다시 채점 / 현재 소스 전체 빌드(사본) |
 | `pat`, `log`, `note` | 패턴 지식 조회·추가 / 시도 기록(`log <대상> <함수> <이름> --result … --note …` — 이름 없이 `--result`·`--note` 만 주면 기록하지 않고 오류) / 함수 메모·상태 |
 | `status [--all]` | 모든 보고 단위 빌드·SHA·등급 기록, 나빠지면 경고(종료 코드 2). 인자 없으면 마지막 기록. `calls F/N`·`blk/d/x` 칸은 디버그 정보의 **인라인 호출 자리(호출 줄 `DW_AT_call_line`·순서·겹침)** / 렉시컬 블록·선언 줄·범위가 원본과 다른 함수 수(아래 "디버그 스코프 읽는 법") — 늘면 경고, `-v` 가 함수와 세부를 적는다 |
-| `cmp <대상\|원본 ELF> <파일.o>` / `cmp <단위> [--cu <CU>] [함수…]` | 함수 비교기 fcmp(뒤 꼴은 단위의 빌드 사본 `.o` 전부, `--cu` 로 CU 하나만). 단위는 이름·라벨·원본 파일 이름(`app.lib`)으로, 한 단위에만 있는 CU 이름(`cmp codec`)은 그 단위와 CU 로 읽고, 함수는 심볼 또는 소스 이름(`f`, `Class::method`)으로 준다 — 아래 "cmp 이름 꼴". `-d` 는 함수마다 `dN btN [poolN]`: 다른 명령 수 · **분기 대상이 다른 곳 수** · (명령이 같을 때) 풀 칸이 다른 리터럴 적재 수 — `d0` 이라도 `bt` 가 0 이 아니면 블록 순서가 다른 것이지 정렬이 아니다(아래 "cmp -d 읽는 법"). 등급 뒤 `<calls N (line) …>` 은 디버그 스코프 차이(일치 함수에도 붙고 `-q` 가 남긴다), **`--calls`** 가 원본 줄 ↔ 재빌드 줄과 피호출 함수를 적는다 — 바이트가 같은 함수는 호출 자리를 **시작 오프셋으로 짝지어** 그 호출의 원본 줄을 바로 낸다(`call line <callee> +0x<오프셋> original L \| rebuilt L`). **`--sites`** 는 세부를 자르지 않고 양쪽 호출 자리·블록 전체를 표로 낸다(아래 "디버그 스코프 읽는 법") |
+| `cmp <대상\|원본 ELF> <파일.o>` / `cmp <단위> [--cu <CU>] [함수…]` | 함수 비교기 fcmp(뒤 꼴은 단위의 빌드 사본 `.o` 전부, `--cu` 로 CU 하나만). 단위는 이름·라벨·원본 파일 이름(`app.lib`)으로, 한 단위에만 있는 CU 이름(`cmp codec`)은 그 단위와 CU 로 읽고, 함수는 심볼 또는 소스 이름(`f`, `Class::method`)으로 준다 — 아래 "cmp 이름 꼴". `-d` 는 함수마다 `dN btN [poolN]`: 다른 명령 수 · **분기 대상이 다른 곳 수** · (명령이 같을 때) 풀 칸이 다른 리터럴 적재 수 — `d0` 이라도 `bt` 가 0 이 아니면 블록 순서가 다른 것이지 정렬이 아니다(아래 "cmp -d 읽는 법"). 등급 뒤 `<calls N (line) …>` 은 디버그 스코프 차이(일치 함수에도 붙고 `-q` 가 남긴다), **`--calls`** 가 원본 줄 ↔ 재빌드 줄과 피호출 함수를 적는다 — 바이트가 같은 함수는 호출 자리를 **시작 오프셋으로 짝지어** 그 호출의 원본 줄을 바로 낸다(`call line <callee> +0x<오프셋> original L \| rebuilt L`). **`--cases`** 는 점프 표(switch)를 읽어 case 값 → 몸통(시작 오프셋·줄·내용)과 **case 몸통의 소스 순서**(원본 | 재빌드)를 낸다 — call_line 열이 맞아 보여도 순서가 뒤집혀 있을 수 있다(아래 "점프 표 읽는 법"). **`--sites`** 는 세부를 자르지 않고 양쪽 호출 자리·블록 전체를 표로 낸다(아래 "디버그 스코프 읽는 법") |
+| `why <단위> [함수…]` / `why <원본 ELF> <파일.o> [함수…]` | **차이 분류**: 원본과 재빌드 함수를 명령으로 읽어 레지스터 이름·sp 오프셋·블록 자리를 차례로 빼고 견줘, 차이가 어떤 종류인지와 몫을 낸다 — `align`(정렬만) · `pool`(상수 풀 순서) · `regs`(레지스터 배정) · `slots`(스택 칸) · `layout`(블록 배치·분기 반전) · `order`(블록 안 순서) · `ifconv`(조건부 실행이 한쪽에만 — 어느 쪽·어느 분기·어느 줄) · `tail`(꼬리 공유·호출 수) · `sign`(부호 민감 명령) · `data`(정적 데이터 배치: 같은 객체를 다른 앵커 오프셋으로) · `const`(상수·심볼) · `struct`(어느 것으로도 설명되지 않는 명령 — 처음 갈라지는 오프셋과 줄). 함수 없이 부르면(또는 `--all`) 단위의 다른 함수 전부를 종류별 표로, 크기 합과 링크 여유까지. 종류마다 해법 힌트가 붙는다(프로젝트의 번호 붙은 해법은 `[knowledge] why` 파일). 아래 "why 읽는 법" |
+| `dies <단위> [<링크본\|.o>] [--cu <CU>]` / `early <visibility 덤프> [--einline <덤프>]` | **`.debug_info` 항목 차례**: 컴파일 단위 바로 아래 항목 — 함수·변수·형, 그리고 인라인된 함수마다의 **추상 인스턴스**(컴파일러가 그 함수를 *처음 인라인할 때* 적는다) — 의 차례를 원본과 견줘, 자리가 다른 항목(가장 적게 옮기면 되는 것)과 한쪽에만 있는 항목을 이름으로 낸다. 함수·줄 표·스코프·크기가 다 같아도 이 차례가 다르면 링크본 SHA 가 다르다 — `status` 의 `dies` 칸·`-v` 의 `dies:` 줄(늘면 경고), `apply`/`apply-patch` 의 관문 `dies-regressed`(`--force` 로만 넘김), `variants` 의 `dies A→B`·`order A→B`·판정 `dies-only`. `early` 는 그 차례를 정하는 early pass 처리 차례(GCC 4.9 `ipa_reverse_postorder`)를 `-fdump-ipa-visibility` 덤프의 심볼 표로 모의한다: `--einline` 으로 실제 차례와 대조(다르면 종료 6), `--first`(함수마다 처음 인라인된 피호출자), `--tree`·`--callers`, 컴파일 없는 가정 `--addr F`·`--drop 피호출:호출`·`--always F` (아래 "디버그 항목 차례 읽는 법") |
+| `isolate <대상> <함수> [--grid]` / `isolate <대상> --all` | **함수 격리 진단**: 사본에서 그 함수가 필요로 하지 않는 함수 몸통을 줄 번호를 지키며 빼고 컴파일해, **그 함수가 전체 CU 빌드와 같은 바이트인지 먼저 확인**한다(다르면 다음 수준 `closure → data → unit`, 사유를 적음). 제 `__builtin_expect` 를 없앤 채로도 같은 바이트면 적중률이 **표시한 분기만** 움직인다(`neutral`), 아니면 표기 없는 사본을 적중률마다 컴파일해 흔들리는 적중률을 뺀다(`control`). `--grid` 는 분기마다 확률 격자를 그 함수만 원본과 견줘 "어느 분기가 몇 %면 일치/가장 가까운가"를 낸다 — 성긴 격자로 먼저 훑고 움직이는 분기만 전체 목록, **표시한 함수가 어느 확률에서도 기준이 안 되면 `marker changes the code`**(확률로 읽지 않음; 자연 확률 대조·레이블 표시), `--pairs`(두 분기 조합, `--branch` 로 이름 붙이면 무조건 짝), `--inlined`(인라인된 피호출의 분기), `--full`(전체 격자), 진행 줄은 stderr. 여러 함수·`--all` 은 함수마다 한 줄(격리 수준·표시 분기 방식). 아래 "isolate 쓰는 법" |
 | `variants <대상> [<명세>] [--types 함수…]` | **손으로 쓴 변형 일괄 시험 + 형 바꾸기 일괄(`--types`)**: 명세 파일(이름 → 소스 글 치환 목록)의 변형, 또는 함수의 정수형 선언을 하나씩 폭이 같은 다른 형으로 바꾼 변형(`int`↔`long`↔`unsigned int`↔`unsigned long`: 반환형+원형·매개변수·지역·for·캐스트)을 사본에서 컴파일해 변형마다 지켜보는 함수의 등급·`d`·`bt`·줄 행 거리(`apply-patch` 줄 행 검사와 같은 잣대: 줄·판별자·문장 여부의 다중집합), 디버그 스코프 거리(`scopes N`), 함께 바뀐 함수, 코드와 줄 행이 모두 같은 변형을 표 하나로(코드·줄 행은 같고 인라인 호출 줄·블록만 다른 변형은 `scopes-only`). `--keep` 은 변형의 소스·`.o`·덤프·컴파일러 출력과 현재 소스의 `.o`(`_base/`)를 남긴다. `--with X` 로 BASE 에 넣은 변형을 `--only` 에도 적으면 `(BASE)` 줄이 그 답이다(아래 "variants 쓰는 법") |
 | `lint <대상\|all> [함수…]` | 의미 대조(동작 차이 후보): 문자열·상수·호출·경로 사실 + **호출 인자·반환값의 출처**(아래 "lint 출력 읽는 법"). 대상이 먼저다 — 첫 인자가 대상도 파일도 아니면(`lint v11 app`) 어느 인자가 틀렸는지와 사용법을 내고 종료 1. 소스 점검 `source: … #line … still in force at the pin` 은 빌드 사본의 줄 행이 원본과 어긋나거나 판정할 수 없을 때만 나온다(원본과 같은 의도한 번호 바꿈은 `-v`·JSON `source_ok[]`) |
 | `exec <단위> [함수…]` / `exec <원본 ELF> <재빌드 ELF\|.o> [함수…]` | **실행 대조**: 원본 함수와 재빌드 함수를 에뮬레이터에서 같은 세계(입력·전역·바깥 호출 반환)로 돌려 동작을 견준다(아래 "exec 출력 읽는 법"). 차이가 있으면 종료 코드 5. 설정에 등록된 구동기(`[[exec.func]]`)는 파일 꼴에도 쓰이고(원본으로 단위를 찾음, `--target`), `--hook [이름=]파일` 은 맡은 함수에만 덧씌운다(`--no-registered`: 등록 구동기 없이) |
@@ -30,7 +33,7 @@
 | `scrub-list`, `scrub-check` | 금지어 목록 만들기 / 공개 전 점검(금지어가 있으면 종료 코드 3) |
 | `contracts`, `selftest` | 명령·계약 문서 생성 / 자체 테스트(공개 fixture·예제 프로젝트·MCP 포함) |
 | `containers [rm\|run -- 명령…]` | recoder 명령 아래에서 뜨는 Docker 컨테이너는 모두 `<접두어><세션>_<pid>[_<n>]` 이름을 갖는다(접두어 = 환경 변수 `RECODER_CONTAINER_PREFIX`, 기본 `recoder_`). 목록 / 죽은 실행이 남긴 것 지우기 / 아무 명령이나 이름 붙이기를 켠 채 실행(아래 "컨테이너 이름") |
-| `wait [--pid PID]… [낱말…] [--any]` | 프로세스(pid) 또는 인자에 낱말이 모두 든 다른 recoder 명령이 끝날 때까지 기다림(`--timeout` 초 뒤 종료 코드 3; 인자 없으면 도는 recoder 명령 목록). recoder 명령은 프로세스 자신의 인자 벡터로 찾는다 — `pgrep -f` 루프는 기다리는 셸 자신을 찾아 끝나지 않는다 |
+| `wait [--pid PID]… [낱말…] [--any]` | 프로세스(pid) 또는 인자에 낱말이 모두 든 다른 recoder 명령이 끝날 때까지 기다림(`--timeout` 초 뒤 종료 코드 3 — 같은 wait 를 다시 부른다; 인자 없으면 도는 recoder 명령 목록). 전경 명령을 오래 두지 않는 호출자(에이전트 하네스: 180초 뒤·메시지 도착 시 백그라운드로 옮김)에서는 한 번을 `--timeout 150` 이하로, 한 명령 줄에 wait 하나만 — 설정 `[wait] limit = 150`(또는 `RECODER_WAIT_LIMIT`)이면 `--timeout` 과 무관하게 그 초에서 종료 코드 3 으로 끝난다. recoder 명령은 프로세스 자신의 인자 벡터로 찾는다 — `pgrep -f` 루프는 기다리는 셸 자신을 찾아 끝나지 않는다 낱말·`--any` 는 다른 세션(다른 `RECODER_CONTAINER_PREFIX`)의 명령도 잡는다 — `--mine`(설정 `[wait] mine`)이 이 세션 것만, `--all` 이 전부 |
 | `pat search <낱말…>` | 패턴 지식 찾기(프로젝트 없이도 됨) |
 | `mcp` | MCP 서버(stdio): status · fcmp · lint · search_patterns · env_detect · probe · submit_patch |
 
@@ -58,6 +61,11 @@ A 확실 · B 가능성 높음 · C 참고. 반영 경로의 의미 검사와 au
 플래그를 보는 조건 분기의 각 간선 — 에서 실행된 쪽 팔로만 읽는다(사이에 무조건 명령이 끼어도: `movlt r4, r5 ; ldr r2, [sp] ; blt L` 의 L 에서
 r4 = r5). 트랩(`udf` — `__builtin_trap`, 컴파일러가 미정의로 증명한 경로의 끝) 뒤에 놓인 블록은 그 경로에서 이어지지 않는다.
 `free(0)`·널 `delete` 는 아무 일도 하지 않으므로 한쪽만 0 을 넘기는 것은 항목이 아니다.
+
+**`C call always followed by (inlined on the other side)`**(lint v12): `B call always followed by original only: ~string after assign('글')` 은 "원본은 그 assign 뒤에 늘 ~string 을 부르는데
+재빌드는 아니다"라는 뜻이다. 재빌드가 그 자리에 같은 소멸자를 **인라인**했으면 같은 프로그램이다 — 개수 세는 `std::string`(GCC 5 이전)의 인라인된 소멸자는 마지막 참조가 사라질 때의
+`_M_destroy` 호출을 제 경로에 남긴다. 그래서 한쪽에만 `X 뒤에 늘 E`(E = 그 소멸자)가 있고 반대쪽의 X 자리마다 `_M_destroy` 호출에 닿을 수 있으면 이 이름의 C 항목이 된다(방향 무관). C 라서
+`apply-patch` 의 의미 검사에 걸리지 않는다(`--force` 불필요). 양쪽의 인라인 수는 `call count`(`~string 12→13`, `_M_destroy 9→8`)가 말한다.
 
 `call argument`(상수 인자, lint v9)는 **대상이 받는 워드만** 본다 — 고정 원형 표 → (형식 문자열 함수는 전부) → 링크된 원본의 피호출 코드(결정적일 때:
 인자 레지스터가 쓰이지 않은 채 "인자를 모르는 호출"에 닿는 길이 없을 때) → 코드가 열어 둔 곳·코드가 없는 곳은 C++ 맹글링 이름(둘 중 큰 수) → 아무것도
@@ -125,7 +133,7 @@ debug scopes: inline call sites differ in 3 function(s) (3 site(s)), lexical blo
 | `decls N` | 함수가 선언된 줄 — 함수 자신 또는 인라인된 피호출 함수(`declared  callee  original h.h:154 \| rebuilt h.h:150`) —, 또는 한쪽에서만 인라인 함수의 인스턴스(`DW_AT_abstract_origin`)인 함수 | 함수 이름이 놓인 줄(선언자를 두 줄로 나눈 꼴). 인스턴스: 그 CU 어딘가에서 한쪽만 그 함수를 인라인함 |
 | `extents N` | 인라인 호출·블록의 코드가 함수 안 어디서 시작하고 끝나는지. 함수 바이트가 같고 트리가 같을 때만 견준다 | 어느 명령이 그 인라인 호출에 속하는가 — 대개 줄 행 차이와 함께 온다. 혼자 나오면 같은 줄의 명령이 다른 스코프에 속한 것 |
 
-* **수.** `status` 의 `calls F/N` 은 호출 자리가 다른 함수 수 / 다른 자리 수(줄이 다른 자리·한쪽에만 있는 자리·순서가 옮겨진 자리를 한 번씩, 옮겨지고 줄도 다르면 두 번 셈), `blk/d/x` 는 블록 / 선언 줄 / 범위가
+* **수.** `status` 의 `calls F/N` 은 호출 자리가 다른 함수 수 / 다른 자리 수(줄이 다른 자리·한쪽에만 있는 자리·순서가 옮겨진 자리를 한 번씩, 옮겨지고 줄도 다르면 두 번 셈 — 바이트가 같은 함수는 오프셋 짝으로, 코드가 다른 함수는 순서 짝으로: 아래), `blk/d/x` 는 블록 / 선언 줄 / 범위가
   다른 함수 수다. `status -v` 가 함수와 세부 첫 줄들을 적고, 기록(`total.scopes`)에 남으며, 지난 기록보다 다른 항목이 늘면 다른 악화와 같이 **경고**(종료 코드 2)한다.
 * **`cmp`** 는 함수의 등급 뒤에 `<calls N (종류) blocks N decls N extents N>` 을 붙인다 — 일치 함수에도(그래서 `-q` 가 그 함수를 남긴다). `--calls`(또는 `-d`)가 그 아래 세부 줄을 낸다.
   `--json`: `funcs[].scopes{calls, blocks, decls, extents, kinds, detail, bysite}`, `scopes.total`.
@@ -133,19 +141,23 @@ debug scopes: inline call sites differ in 3 function(s) (3 site(s)), lexical blo
   같으면 각 항목의 코드는 양쪽에서 같은 오프셋에 있으므로, 호출 자리를 **피호출 함수·겹침·코드가 시작하는 오프셋**(`DW_AT_entry_pc`/`low_pc` — 범위가 같으면 범위 전체, 한쪽이
   몇 바이트 먼저 시작하면 겹치는 범위)으로 짝지어 **그 호출의 원본 줄**을 바로 낸다:
   ```
-  render_page    orig=1972  rec=1972  MATCH  <calls 28 (line, order)>
+  render_page    orig=1972  rec=1972  MATCH  <calls 32 (line, order)>
         by offset   37 of 37 call site(s) pair with the original by where their code begins (the bytes of the function are the same): 25 with another call line, 7 at another place in the order of the entries
         call line   sprintf +0x444  original page.c:1103 | rebuilt page.c:1102
         call moved  sprintf +0x472 @page.c:1104  original: call site 9 of 37 | rebuilt: 23 of 37
   ```
   `call line` 줄의 원본 줄에 호출(g++ 은 닫는 괄호, C 는 함수 이름)을 두면 된다. 줄 차가 없고 `call moved` 만 남으면 머리 줄이 `every call line is the original's, only the order of
-  the entries differs` 라고 말한다 — 줄을 옮겨서는 안 움직이고, 선언이 놓인 스코프의 문제다(위 `order`). 모든 자리가 짝지어지면 순서 읽기의 `call line`·`call moved` 줄은 내지
-  않고, 짝 없는 자리가 있으면 `by order` 아래에 순서 읽기도 함께 낸다. **집계(`calls N`)는 순서 읽기 그대로**다(수가 달라 보일 수 있다 — 머리 줄의 수가 오프셋 읽기).
-  `status -v`·반영 경고의 세부도 이 줄들이다. 코드가 다른 함수는 오프셋이 뜻이 없어 순서 읽기뿐이다.
+  the entries differs` 라고 말한다 — 줄을 옮겨서는 안 움직이고, 선언이 놓인 스코프의 문제다(위 `order`). **이런 함수의 집계(`calls N`)는 이 짝의 수**다 — 줄이 다른 자리 +
+  다른 곳에 놓인 자리 + 짝 없는 자리, 곧 머리 줄의 수(위 예 25 + 7 = 32; 순서 읽기는 차이가 가장 적은 짝을 고르므로 28 이었다 — 어느 호출끼리 짝이 되든). 반대쪽에서 코드가
+  다른 곳에서 시작하는 자리는 남은 것끼리 순서로 짝짓고(`+0x60 | +0x70 (paired by order: its code begins elsewhere)`), 그래도 짝이 없으면 한쪽에만 있는 자리다.
+  `status -v`·반영 경고의 세부도 이 줄들이다. 코드가 다른 함수는 오프셋이 뜻이 없어 순서 읽기뿐이고 집계도 전과 같다. (일치 함수의 수는 이 규칙 전 기록과 다를 수 있다 —
+  scopes 판 4. 그때 `status` 는 소스가 안 바뀌었어도 `calls +N` 을 한 번 경고한다.)
 * **`cmp --sites`** 는 세부를 24줄에서 자르지 않고, 차이가 있는 함수마다(함수를 이름으로 주면 차이가 없어도) **양쪽 항목 전체**를 표로 낸다 — 원본 순서대로 한 줄에 한 항목:
   `o#`·`r#`(각 쪽 호출 자리 열에서의 순번), `at`(시작 오프셋; 코드가 다른 함수는 `원본 | 재빌드` 각자의 것), 들여쓴 피호출 함수(겹침; `{}` 는 렉시컬 블록),
   호출 줄(같으면 하나, 다르면 `원본 | 재빌드`), 표시(`line`·`moved`·`extent`·`original only`·`rebuilt only`). 바이트가 같은 함수는 오프셋 짝, 아니면 순서 짝이다.
   `--json`: `funcs[].sites{by, n, rows[{o, r, depth, kind, callee, orig, rebuilt, at, marks}]}`.
+* **`cmp --cases`** 는 호출 자리가 아니라 점프 표를 읽는다 — case 값이 어느 몸통으로 가는지, case 몸통이 소스에서 어떤 순서로 놓였는지. call_line 열이 다 맞아 보여도
+  알 수 없는 것이다(아래 "점프 표 읽는 법").
 * **`variants`** 는 지켜보는 함수마다 `scopes N`(모든 종류 합), 줄 끝에 컴파일한 CU 전체의 기준선 대비 `scopes +N` 을 보이고 `--rows` 가 세부 줄을 낸다. 코드와 줄 행은 기준선과 같고
   스코프 트리만 다른 변형은 **`scopes-only`** 다(전에는 `no-change` 였고, 그 점만 다른 변형들이 `= 이름` 으로 접혔다) — 닫는 괄호 줄만 옮기는 변형, 헤더에 원형을 더하는 변형을 이것으로 시험한다.
 * **`apply`·`apply-patch`** 는 전후 전체 빌드의 트리를 견줘 `debug scopes (…): 10 / 60 -> 10 / 61` 과, 원본에서 **멀어진 함수를 경고**로(거부 아님 — 줄 행과 같음) 항목과 함께 낸다
@@ -156,6 +168,114 @@ debug scopes: inline call sites differ in 3 function(s) (3 site(s)), lexical blo
 * **범위.** 코드가 있는 함수 아래만 본다(형·변수·매개변수·단위 항목은 안 봄). 코드가 다른 함수의 항목은 그 코드 차이도 따른다 — 코드를 먼저 맞추고 남는 것을 읽는다.
   `[target.<이름>] features = { scopes = false }`(단위는 `[unit.<이름>] scopes = false`)로 끈다. 디버그 정보 없는 원본은 표에 `-`. 원본의 트리는 작업 폴더에 캐시한다(`cache/scopes_*.pkl`).
 * 프로젝트 없이 두 파일만: `python -m recoder.scopes <원본> <재빌드 .o|ELF> [함수…] [--sites]`.
+
+## 디버그 항목 차례 읽는 법 — 추상 인스턴스·함수 배출 순서 (`dies` · `early` · `status` · `apply-patch` · `variants`)
+
+함수·줄 표·스코프 트리·구역 크기가 모두 원본과 같아도 링크본이 원본이 아닐 수 있다. `.debug_info` 의 컴파일 단위 바로 아래에는 코드가 있는
+함수·변수·형과 함께, 어디선가 인라인된 함수마다 **추상 인스턴스**(`DW_AT_inline` 이 붙은 `DW_TAG_subprogram`)가 선다. 컴파일러는 추상
+인스턴스를 그 함수를 **처음 인라인하는 순간** 적으므로, 그 차례는 소스 차례가 아니라 패스가 함수들을 처리한 차례다. 어떤 함수에 호출을 하나
+더하거나, 잎 함수로 만들거나, 주소를 잡으면 손대지 않은 함수들의 처리 차례가 바뀌고 — `.debug_info` 의 바이트(오프셋)만 달라진다.
+
+```
+$ recoder dies app                 # 단위의 빌드 사본 링크본 ↔ 원본
+app.lib against app.lib: 62 compilation unit(s) with 10026 entries compared - 3 entries in 1 unit(s) not at the place of the original
+  main.cpp: 3 of 226 entries the two have stand at another place
+      key_up                                       -3   abstract instance (written when the function is first inlined)
+      memcpy                                       +23   abstract instance (written when the function is first inlined)
+$ recoder dies app --cu main       # 그 단위를 항목별로 나란히(원본 | 재빌드, 다른 곳만)
+$ recoder dies app out/v1/main.o   # .o 하나(variants --keep 이 남긴 변형) 또는 링크본
+```
+
+* **수.** 단위마다(`DW_AT_name` 으로 짝) 항목을 이름 차례로 견준다(`name` 함수·추상 인스턴스, `@name` 인라인 함수의 코드, `tag:name` 그 밖; 같은
+  이름이 여럿이면 `#2`). *자리가 다른 항목* = 한 차례를 다른 차례로 바꾸려면 옮겨야 하는 가장 적은 항목(`+N` 뒤로, `-N` 앞으로) + 한쪽에만 있는 항목.
+* **`status`**: `dies` 칸(단위 합; `-` 는 디버그 정보 없음), `-v` 의 `dies: …` 줄이 항목을 이름으로 적는다. 이전 기록보다 늘면 경고.
+  `-v` 의 `order:` 줄은 자리가 다른 함수마다 그것을 정의하는 CU 를 붙인다(`video: conv#2 -1`).
+  `status --no-build` 는 빌드 사본이 지금 소스의 것이 아니면(반영 뒤 등) `STALE COPY (<파일> differs from the copy)` 로 표시·경고(종료 2)하고 기록하지 않는다.
+* **`apply` / `apply-patch`**: `debug info of the edit …: A -> B out of place` 줄. 어떤 단위의 **추상 인스턴스**(자기들끼리 견준 차례)가 원본에서
+  더 멀어지면 `DEBUG-INFO REGRESSION` — 사유 `dies-regressed`, 링크 배치 관문처럼 `--force` 로만 넘기고 `--dry-run` 은 미리 알린다. 나머지 항목(코드가
+  있는 함수의 자리·유무)은 세어서 이름만 적는다 — 그것은 함수 비교·배출 순서·링크 배치가 판정한다.
+* **`variants`**: 컴파일한 CU 마다 원본 대비 두 수 — `order N`(.o 가 원본과 다른 자리에 배출한 함수)·`dies N`. 변형 줄은 바뀐 곳에
+  `order A→B`·`dies A→B`(이름). 코드·줄 행·스코프가 기준과 같고 항목 차례만 다른 변형은 `no-change` 가 아니라 **`dies-only`** 이고, 차례가 다른
+  변형끼리 `= 이름` 으로 접히지 않는다. 지켜보는 함수 거리가 그대로인 변형은 order·num·추상 인스턴스 차례가 원본에 가까워지면 `better`, 멀어지면 `worse`
+  (전에는 둘 다 `same`). 링크 검사도 링크본의 함수 순서·항목 차례를 견준다(멀어지면 `LINK AWAY`).
+
+**차례가 어디서 오는가 — `recoder early`.** `-fdump-ipa-visibility`(`<소스>.NNNi.visibility`)의 `Symbol table:` 로 GCC 4.9 의
+`ipa_reverse_postorder`(피호출자 먼저, 탐색 나무는 심볼 표 차례)를 그대로 돌려 early pass 가 함수를 처리하는 차례를 낸다.
+`--einline <소스>.NNNt.einline`(`-fdump-tree-einline`)으로 컴파일러가 실제로 쓴 차례와 대조한다(다르면 종료 6 — 먼저 이것부터).
+`--first` 는 함수마다 거기서 처음 인라인된 피호출자, `--tree`·`--callers F` 는 함수가 왜 그 자리에 있는지, `--addr F`·`--drop 피호출:호출`·
+`--always F` 는 컴파일 없이 "주소가 잡히면 / 이 호출이 없으면" 을 답한다. 함수는 호출자를 따라 닿는 뿌리 가운데 심볼 표에서 가장 먼저 오는 것의
+나무에서 처리되고, 주소가 안 잡힌 외부 공개 함수의 나무가 먼저(pass 0) 돈다. 덤프는 `recoder variants --dump="-fdump-ipa-visibility
+-fdump-tree-einline" --keep DIR` 로 변형마다 남긴다. (검증: GCC 4.9.3 — 다른 판은 `--einline` 대조가 맞는지 먼저 볼 것.)
+
+**`bbro --blocks` 의 두 번호**(GCC 4.7+): `bb N` 은 패스·로그·`Final order:`·`--freq`/`--prob` 가 쓰는 번호, `#M` 은 덤프의 블록 목록
+(`Reordered sequence:` 뒤)에서 그 블록이 가진 번호다 — 패스가 최종 순서로 번호를 다시 매기므로 목록의 `basic block 122` 와 그 `pred:`/`succ:` 줄은 bb 122 가 아니다.
+
+**`why` 이름 꼴**: 컴파일러가 떼어 낸 클론은 소스 이름 + 접미사로도 찾는다(`f.part.14`·`f.part` → `_Z1fjPPcPv.part.14`). `why <단위> <파일.o> [함수…]` 는
+그 `.o`(변형 폴더에 남긴 것 등)를 단위의 원본과 견준다.
+
+## 점프 표 읽는 법 — case 값 → 몸통, case 몸통의 소스 순서 (`cmp --cases`)
+
+컴파일러가 `switch` 를 표 점프(`cmp rX, #N ; ldrls pc, [pc, rX, lsl #2]` + 주소 표, `addls pc, …` + 분기 표, `tbb`/`tbh`, Thumb-2 주소 표)로 만들면 표가 코드에 남는다: i번째 칸이
+case 값 `최저값 + i` 가 가는 곳이다. `recoder cmp <단위> [함수…] --cases`(또는 `cmp <대상|원본 ELF> <파일.o> [함수…] --cases`)가 원본과 재빌드의 표를 나란히 놓는다:
+
+```
+pick_pins    orig=1420  rec=1420  DIFF @+0x28(target)  {tables 1 (source order differs, layout differs)}
+      switch 1    at +0x94 | +0x94 (original | rebuilt): values 0..6, 4 bodies, lines of board.c - SOURCE ORDER differs: the case bodies of the original stand in the order 1,2,6 → 0 → 4 → 3,5+default, those of the rebuild 0 → 1,2,6 → 4 → 3,5+default - write them in the order of the original (…); layout differs (by address: original 4 0 1,2,6 3,5+default | rebuilt 4 1,2,6 0 3,5+default)
+        case 0            +0x1c8 lines 318-321 | +0x2d0 lines 312-315  #17 #18 #40 #41 ...
+        case 1,2,6        +0x2a0 lines 312-315 | +0x1f4 lines 318-321  #52 #53 #60 #61 ...
+        case 3,5+default  +0x3fc lines 330-331 | +0x428 lines 330-331  "unknown board\n" log()
+        case 4            +0xb8 lines 324-327  | +0xe4 lines 324-327   #17 #18 #40 #41 ...
+        first lines, original: 1,2,6@312  0@318  4@324  3,5+default@330
+        first lines, rebuilt:  0@312  1,2,6@318  4@324  3,5+default@330
+jump tables: 1 in 1 function(s); the case bodies stand in another order in the source in 1: pick_pins
+```
+
+* **몸통**은 그 칸의 대상에서 닿고 다른 칸의 대상에서는 닿지 않는 코드다(switch 뒤 코드·합쳐진 꼬리처럼 몸통들이 함께 쓰는 것은 누구의 것도 아니다). 한 줄에
+  그 몸통으로 가는 case 값(`default` = 표 밖의 값이 가는 곳, `3,5+default` = 3·5 칸도 거기로), 양쪽 시작 오프셋, 놓인 소스 줄, 내용 — 호출(lint 값 추적이 찾은 문자열 인자 포함),
+  비교·적재하는 상수(`#17`), 인라인된 피호출 함수 — 을 적는다(다른 몸통과 구별되는 것부터).
+* **줄**은 switch 가 쓰인 함수의 줄이다 — 인라인된 호출은 호출 줄(`DW_AT_call_line`)로 치고, 인라인된 함수 안의 switch 는 그 함수의 줄로 읽는다. 디버그 정보는 명령 단위로
+  정확하지 않으므로(복사·병합된 블록은 온 곳의 줄을 그대로 가짐) 한 줄은 그 줄의 바이트를 다른 몸통의 두 배 이상 가진 몸통의 것으로만 치고, 범위는 가운데 줄 둘레에서 바이트의 9할을 담는 구간이다.
+* **`SOURCE ORDER differs`** — 몸통을 줄 순서로 늘어놓은 것이 원본과 재빌드에서 다르다. 원본의 순서가 곧 **원본 소스에 case 몸통이 쓰인 순서**(추정; `first lines, original:` 에 몸통마다 줄)다.
+  몸통이 모두 제 case 에 있고 디버그 정보의 call_line 열이 다 맞아 보여도 — 배치가 소스 순서를 따르므로 몸통을 거꾸로 쓰면 둘이 함께 뒤집힌다 — 코드는 다르다: **case 몸통을 원본 순서로 다시 쓴다.**
+  한쪽에서만 다른 몸통이 흘러드는 몸통(그쪽에서 컴파일러가 합친 꼬리 — 상대 몸통의 줄을 가짐)과 둘 이상이 흘러드는 몸통(switch 뒤 코드: 바로 나가는 case)은 순서에서 빼고, 그 줄에 그렇게 적는다.
+* **`CONTENT`** — 재빌드의 한 몸통 내용이 원본의 다른 case 의 것이고 그 반대도 그렇다: case 라벨 둘이 맞바뀐 것, 곧 다른 프로그램이다. 서로 맞바뀐 경우만 말한다(한쪽에서 커지거나 줄어든 몸통은 짝 하나만 달라진다).
+* **`values grouped differently`** — 한쪽에서만 여러 case 가 한 몸통을 쓴다(컴파일러가 같은 몸통을 합쳤거나, 소스가 라벨을 한 몸통에 붙였거나). **`layout differs`** — 주소 순서. 블록 배치만의 문제라
+  소스 순서가 같을 때는 "배치에 남은 차이"로 읽는다. `original only`/`rebuilt only` — 한쪽에만 있는 표(다른 쪽은 비교 사슬 — 인라인이 달라 case 가 줄었거나 컴파일러가 비교를 골랐거나).
+  그 표의 몸통은 있는 쪽만 적는다(`+0x450 lines 216-217 | -`).
+* **표 밖의 값이 가는 곳(`default`)**: 조건부 표 점프(`cmp rX, #N ; ldrls pc, …`·`addls pc`)는 낙하 자리(점프 뒤 `b default`)가, 무조건 점프(`tbb`/`tbh`)는 범위 cmp 와 점프 사이의 `bhi` 가 default 다.
+  범위 cmp **앞**의 조건 분기는 범위 검사가 아니다 — `cmp r4, #153 ; … ; beq L ; sub r4, r4, #150 ; cmp r4, #6 ; ldrls pc` 는 switch 앞에서 값 하나를 따로 검사한 것(소스의 `if`). 최저값은 범위 cmp 앞의
+  뺄셈이며, 컴파일러가 그 사이에 프롤로그를 끼워도(`sub r0, r0, #150 ; push {…} ; mov r4, r1 ; cmp r0, #6`) 읽는다.
+* **줄 표가 없으면**(디버그 정보 없는 대상) 소스 순서는 못 읽는다: 값·내용만 견주고, 배치가 다르면 다른 자리에 놓인 몸통을 짚는다(`at another place among the others: 0`) — case 몸통이 쓰인
+  순서가 배치를 정하는 요인의 하나이므로, 그 몸통을 소스의 다른 자리에 두어 보라는 단서다.
+* 함수를 이름으로 주면 모든 표의 몸통 줄을, 아니면 다른 표만 몸통 줄을 낸다(`layout` 뿐이면 한 줄). `-q` 는 표가 다른 일치 함수를 남긴다. `--json`: `funcs[].cases[{at, n, low, bodies[{label, values,
+  default, orig{at, size, lines, mid, file, entered, content, calls}, rebuilt{…}, rlabel, sim, content_of}], order{file, orig, rebuilt, first, same}, layout, flags, text}]`, `funcs[].cases_flags`,
+  전체 `cases{tables, functions, order[], content[], values[], layout[], …}`.
+* 표는 (칸 수, 최저값)이 같은 것끼리 차례로 짝짓는다 — 블록 배치가 달라 표의 차례가 바뀐 함수에서도 맞는 표끼리 만난다. 비교 사슬로 바뀐 switch 는 표가 없어 보이지 않는다.
+
+## 스택 틀 읽는 법 — 틀 크기와 칸 (`cmp --frames`, variants 의 `frame`·`slots`)
+
+두 빌드의 함수가 지역 변수 자리만 다르면 지역을 건드리는 명령마다 오프셋이 달라 diff 줄 수는 크고 원인은 안 보인다. `recoder cmp <단위> [함수…] --frames` 는 다른 함수마다 등급 뒤에 틀을 붙인다:
+
+```
+open_panel      orig=4104  rec=4112  DIFF @+0x8(bytes)   [frame 131516/131476 slots 7/15]
+      slots (original → rebuild): sp+24 → sp+28 (6 of 7 uses); sp+52 → sp+48 (3 of 3 uses); ...
+run_command     orig=9216  rec=9240  DIFF @+0x8(lit)     [frame 1180 slots 21/140]
+      slots (original → rebuild): sp+360 → sp+528 (3 of 4 uses); sp+528 → sp+360 (4 of 4 uses); ...
+```
+
+* **`frame A/B`** — 프롤로그가 지역용으로 sp 에서 떼는 바이트, 원본/재빌드(같으면 수 하나): 프롤로그의 `sub sp, sp, #N`, 즉치 하나에 안 들어가면 둘 다 합쳐서(`sub sp, sp, #0x20000 ; sub sp, sp, #444` = 131516),
+  바로 앞에서 리터럴로 적재한 레지스터를 빼는 꼴도. 앞에서 push 하는 양이 다르면 `push A/B` 가 붙는다. push **앞**의 `sub sp`(Thumb `sub sp, #16 ; push {…}`)는 값으로 넘긴 구조체의 인자 레지스터를
+  저장하는 영역이라 어느 쪽에도 안 센다. `-` 는 읽지 못한 프롤로그 꼴.
+* **`slots N/M`** — 두 명령열을 명령의 **꼴**(니모닉·조건·피연산자 종류; 레지스터와 sp 오프셋은 빼고, 호출은 대상 이름)로 정렬하고, 양쪽이 칸을 쓰는 정렬 짝(`[sp, #N]`, `add rX, sp, #N`)마다 "원본 sp+X = 재빌드 sp+Y"
+  로 읽는다. 짝이 지어진 원본 칸 M 개 가운데 N 개가 주로 다른 오프셋과 짝이다. 틀이 커져 함께 밀린 칸(제 오프셋 + 틀 차)은 세지 않는다. 아래 줄이 많이 쓰인 것부터 이름을 댄다.
+* **읽는 법**: `frame` 이 다르면 재빌드에 지역·임시가 하나 더 있거나 덜 있다 — 차가 그 크기다(4·8: 스필 칸·정렬, 24: 원본이 따로 두는 객체를 재빌드가 다른 것과 한 칸에 둠). `frame` 이 같고 `slots` 가 크면 같은
+  지역이 다른 순서로 놓인 것이다. 컴파일러는 같은 크기의 칸을 변수를 만나는 순서로 놓으므로 **선언 순서**가, 임시는 그것을 만드는 코드의 순서 — **switch 의 case 몸통 순서, if 의 두 갈래 순서** — 가 정한다.
+  칸이 원본 자리에 오도록 그 순서를 맞춘 뒤 diff 를 다시 읽는다.
+* **한계**: 짝은 코드 위치를 따른다 — 같은 모양 몸통이 여럿인 함수는 일부가 엇갈려 짝지어지고, 코드가 많이 다른 함수는 정렬이 나쁘다(`2 of 9 uses`). 변형끼리 견주는 척도이지 변수 개수가 아니다. 코드가 다른
+  함수에만 붙는다. `--json`: `funcs[].frame{frame, push, slots, of, pairs, unpaired}`. capstone 필요.
+
+`recoder variants` 는 지켜보는 함수(다른 것)의 칸에 같은 수치를 넣는다 — `DIFF d310 bt9 4104/4112 rows 12 frame 131516/131476 slots 7/15` — 변형 줄에서는 기준선 대비 바뀐 수치를 `frame 444/404→412`·
+`slots 40→28/140` 로 적고, `--rows` 는 그 아래에 칸 이름을 낸다. 판정에는 들어가지 않는다(틀이 맞는 변형이 `mixed` 로 보일 때 틀 수치로 가른다).
 
 ## variants 쓰는 법
 `recoder run` 은 패턴 지식에서 변형을 만든다. `recoder variants <대상> <명세>` 는 **직접 쓴 변형**을 받는다: 변형마다 소스 글 치환 몇 개. 변형을 사본에 적용해 관련 CU 만
@@ -197,8 +317,17 @@ match 1 / better 1 / worse 2 / no-change 2 / bad 1  (7 job(s))
   `find_slot rows 7: the original has more of 33, 33/d2, 34, 39; the rebuild has more of 33/d3, 34/d1, 38   | against the baseline: lost 33/d2, new 33/d3`
   (원본에 더 있는 행 / 재빌드에 더 있는 행 / 기준선과 견줘 잃은·생긴 행; `x3` 은 세 번). JSON 은 칸마다 `rows`·`nrows`·`rows_missing`·`rows_surplus`·`rows_lost`·`rows_new`·`rows_changed`,
   예전 잣대(코드가 있는 줄의 집합)는 `lines`·`lost`·`surplus` 로 남는다.
+* **같은 CU 의 다른 함수.** 큰 CU 에서는 한 함수의 수정이 다른 함수를 바꾼다 — 함수들 사이의 자리(컴파일러가 함수를 내보내는 순서 = 링커가 놓는 순서)나 코드(단위의 인라인 예산):
+  ```
+    stack3    mixed     cu 41/46   parse DIFF d301 bt21 2664/2612 (-12)   num 0→2 (order: Reader::flush +1)
+    stack1    worse     cu 40/46 (-1)   LOST MATCH: Reader::find   parse DIFF d313 bt20 2664/2612   also changed: Reader::find MATCH->DIFF
+  ```
+  `num A→B` 는 컴파일한 CU 의 num(`status`·반영 경로의 그 수 — 번호 붙은 심볼, 함수 순서로 재는 대상(`numgap = "order"`)은 함수 배출 순서가 원본에서 얼마나 먼가)이 기준선과 달라졌다는 것,
+  `(order: f +1)` 은 기준선과 견줘 다른 자리에 내보내진 함수(뒤로 `+`, 앞으로 `-`; 옮겨야 하는 최소 함수)다 — num 이 그대로여도 순서가 바뀌면 적는다. `LOST MATCH: f` 는 기준선에서 일치하던
+  같은 CU 의 함수가 깨졌다는 것(지켜보든 아니든; 칸 **앞**에 적고 `also changed` 에서도 맨 앞). `(base)` 줄은 기준선 num 이 0 이 아니면 `num N` 으로 끝난다. JSON: `num`·`dnum`·`order[{func, cu, by}]`·`lostmatch[]`.
+  쌓기(`--with`)·탐욕 스크립트는 이 표시가 붙은 줄을 거른다 — `.text.*` 순서를 따로 대조할 필요가 없다.
 * 판정: `match`(지켜보는 함수가 새로 일치) · `better`/`worse`(지켜보는 함수의 거리; 일치하던 함수가 깨져도 worse) · `same`(코드는 달라졌는데 거리는 같음) ·
-  **`mixed`**(거리는 줄었는데 지켜보는 함수의 **크기가 원본에서 더 멀어짐** — 칸에 `size gap 4→12`) ·
+  **`mixed`**(거리는 줄었거나 새로 일치했는데 **값을 치름** — 지켜보는 함수의 크기가 원본에서 더 멀어짐(`size gap 4→12`), 함수 배출 순서가 원본에서 더 멀어짐(`num 0→2`), 같은 CU 의 일치 함수가 깨짐(`LOST MATCH`)) ·
   **`suspect`**(거리는 줄었는데 **부호 민감 명령이 원본에서 더 멀어짐** — 칸에 `sign 0→1 [cc.s 6→5 (original 6)]`: 줄이 준 것이 `len < 0` 검사가 사라졌거나 두 본문이 합쳐진 탓일 수 있다. 동작 변경부터 의심할 것) ·
   `illusory`(CU 일치 수는 늘었는데 지켜보는 함수는 일치도 가까워짐도 없음 — 수정 뒤 함수들의 정렬이 맞았을 뿐) ·
   `rows-only`(코드는 같고 줄 행만 바뀜) · `no-change`(코드·줄 행이 기준선과 같음) · `error`(컴파일 실패) · `bad`(치환이 안 맞음: old 가 없거나 횟수가 다름 — 그런 변형은 빌드하지 않는다).
@@ -221,6 +350,15 @@ match 1 / better 1 / worse 2 / no-change 2 / bad 1  (7 job(s))
   만든 변형을 명세 파일로 써 준다(손으로 고쳐 다시 실행). 명세 파일 안에서는 `from recoder.variants import types` → `VARIANTS = types('대상', ['함수'], to='sign')`.
   같은 부호 안의 바꿈(`int`↔`long`)이 하나도 코드를 바꾸지 않으면 그렇다고 `note:` 로 적는다(GCC 4.9 이전은 두 형을 내내 한 형으로 다룬다 — `--to sign` 으로 뺀다).
   **부호를 바꾸는 변형(`(signedness)`)이 `better` 로 보여도 `sign` 칸이 멀어졌으면 `suspect`** 다 — 값은 unsigned 로 담고 부호 쓰임만 `(int)` 캐스트로 살린 꼴을 따로 시험할 것.
+* **형 조합 `--combine line|K`**: 자리 하나씩 바꿔서는 둘을 함께 바꿔야 나오는 꼴을 놓친다. `--combine line` 은 변수를 여럿 선언한 소스 줄(`int n; unsigned int buf[2]; long kind; unsigned int raw;`, `int a, b;`)마다
+  그 변수들의 형 조합 — 둘 이상을 동시에, 각자의 대안마다 — 을 전부 더한다(`--to all` 이면 그 줄의 격자 전체: 변수 4개면 4⁴ − 1 줄). 그런 줄의 단독 변형은 저마다 줄 전체를 바꾸는 편집이라 `--emit` 원자를
+  손으로는 못 섞는다 — 조합은 편집이 아니라 자리에서 만들어 한 줄의 여러 바꿈을 새 줄 하나로 쓴다. `--combine K`(2, 3 …)는 훑는 자리 전체에서 2~K 개 조합(지역 + 캐스트, 호출자 지역 + 피호출 반환형).
+  둘 다는 `--combine line,2`. 이름은 부분들을 이은 `f.L10.kind.uint+L10.raw.int`(다른 함수는 제 이름을 붙여 `f.ret.long+g.ret.int`), `--list` 에는 `combo kind+raw: long, unsigned int → unsigned int, int`,
+  `--with` 로 BASE 에 넣는 것도 같다. 조합은 곱으로 는다: `--limit`(기본 2000)을 넘는 훑기는 개수를 적고 거절한다 — `--kinds`·`--to`·함수 수로 줄인다.
+* **피호출 함수의 형 `--callees [N]`**: 이름 준 함수가 부르는 함수 가운데 같은 파일이나 헤더에 정의된 것의 반환형(원형 포함)과 매개변수를 훑기에 넣는다(N 단계, 기본 1): `get_level.ret.long`,
+  `get_level.arg.pin.uint`. 피호출의 반환형은 호출자가 그 값을 변환·비교하는 꼴을 정하고, 인라인되면 매개변수 형이 곧 호출자 코드의 형이다 — 도우미 함수 머리의 형이 원본과 같아지기 전에는 호출자가 안 풀리는
+  경우가 있다. 지켜보는 함수는 이름 준 함수 그대로다(제 심볼이 있는 피호출의 변화는 `also changed`·`LOST MATCH` 에). 효과 있는 피호출 변형은 `--with` 로 BASE 에 넣고 호출자를 그 위에서 다시 훑는다.
+  헤더에 정의된 함수는 그 헤더를 포함하는 CU 가 모두 C 소스면 C 로 본다(매개변수도 바꾼다). 피호출의 지역·캐스트는 훑지 않는다 — 필요하면 그 함수를 `--types` 에 직접 적는다.
 * `BASE` 가 있으면 `(base)` 아래에 `note: BASE: N edit(s) … are applied before every variant` 와 BASE 만 적용한 줄 **`(BASE)`** 가 나온다(`--keep` 폴더는 `_BASE/`). 변형이 BASE 의 치환을
   되풀이하면(`VARIANTS = {'a': BASE + […]}`) 오류다 — BASE 는 명세가 읽는 이름이니 보조 목록은 `base` 처럼 다른 이름으로. `FUNC`·`VARIANT`·`FILES`·`DUMPS` 처럼 명세 이름과 비슷한
   대문자 이름은 읽지 않으며 그렇다고 `note:` 로 알린다. 변형 이름은 글자·숫자·`_.+=,@-`(첫 글자는 글자·숫자·`_`; `_base`·`_BASE` 는 예약).
@@ -236,6 +374,162 @@ match 1 / better 1 / worse 2 / no-change 2 / bad 1  (7 job(s))
   `<CU>.log` 로 남는다. `--dump` 값이 `-` 로 시작해도 그대로 쓴다(`--dump -fdump-rtl-ira` 또는 `--dump='-fdump-tree-all'`). 같은 폴더를 다시 쓰면 이름이 같아도 내용이 다른 변형은 다시 컴파일해 `.o` 와 덤프를 바꾼다.
 * 파일은 바이트 그대로 읽고 쓴다: 글이 아닌 바이트와 CRLF 줄 끝이 보존된다(`\n` 으로 쓴 치환도 CRLF 파일에 맞는다). UTF-8 이 아닌 소스(예: 한글 주석이 cp949)는 `ENCODING = 'cp949'` 로
   치환 글을 그 인코딩으로 넣는다 — ASCII 만 든 치환은 인코딩과 무관하게 된다.
+
+## why 읽는 법 — 차이의 종류 (`recoder why`)
+`cmp -d` 의 `d`·`bt` 는 "얼마나 먼가"만 말한다. `recoder why` 는 "어떤 종류의 차이인가"를 말한다. 두 본문을 명령 하나씩 토큰으로 만들고(패딩·리터럴 풀 워드는 빼고, 리터럴 적재는 읽는 내용,
+호출은 대상 이름, movw/movt 는 만드는 주소를 싣는다), 레지스터 이름과 sp 오프셋을 뺀 열쇠로 맞춘다: 순서를 지킨 맞춤 = 제자리 명령, 남은 것끼리 다시 맞춘 것 = **옮겨진 구간**, 그래도 남은 것은
+더 느슨한 열쇠(상수·조건 제외)로 짝짓거나 한쪽에만 있는 명령이다. 짝마다 정확히 견줘 같음 / 레지스터만 다름 / sp 오프셋만 다름을 센다.
+```
+$ recoder why app find_slot
+find_slot  DIFF  orig=1182 rec=1176 (-6 B)  d22 bt5
+  kind: if-conversion
+  shares (instructions): layout 35% (7), regs 30% (6), ifconv 25% (5), order 10% (2)
+  instructions: original 377, rebuild 377 - 367 the same, 6 another register, 0 another sp offset, 0 both; 6 moved (4 to another block place, 2 inside a block); ...
+  first difference: +0x1f0 (line codec.c:1089)  original `mov r3, r6` - conditional on one side only; the rebuild has `str r2, [sp, #0x28]` here (+0x200)
+  ifconv: conditional execution: original 3 group(s), rebuild 4
+          only the rebuild: +0x1f8 (line codec.c:1089) `itt hi; movhi r2, r6; movhi sl, r6`  <- the original has a branch `bls` at +0x1ee
+  layout: 4 instruction(s) in 2 stretch(es) stand elsewhere: +0x232..+0x23c (lines codec.c:1051, codec.c:1052) -> rebuild +0x1d2 (3); ...
+  regs:   6 paired instruction(s) differ in registers only ...   substitutions (original -> rebuild): r3->r2 x4, lr->r3 x2   one consistent renaming explains them: ...
+  size:   rebuild -6 B against the original; 2 B of padding behind the function in the original
+          unit: the functions of the rebuild are +8 B in sum against the original (8 larger, 6 smaller)
+          the code behind the unit (timer_create) stands where it does in the original, 0 B behind the end of the unit: the unit can grow by 0 B before it moves ...
+          matching this function alone (+6 B) moves what follows the unit - pair it with 6 B or more saved elsewhere: parse +32, flush +16
+  try [ifconv] isolate --grid: ...
+```
+| 종류 | 뜻 | 세부 줄이 적는 것 |
+|---|---|---|
+| `align` | 등급 align — 패딩만 다름 | 앞 함수 크기가 원인 |
+| `pool` | 명령·분기 대상이 같고 리터럴이 풀의 다른 칸에 | `cmp -d` 의 `pool N` |
+| `regs` | 같은 명령, 다른 레지스터 | 치환 표(`r4->r5 x8`), **일관된 한 가지 이름 바꿈으로 설명되는지**(`reg-permutation` ↔ `reg-mixed`), 저장 레지스터 집합, 한쪽에만 있는 복사 |
+| `slots` | 같은 명령, 다른 sp 오프셋 | 틀 크기·칸 짝(`cmp --frames` 와 같은 수치): `frame-differs` / `slot-swap` |
+| `layout` | 같은 명령이 다른 자리의 블록에 | 옮겨진 구간(원본 오프셋·줄 → 재빌드 오프셋), 반전된 조건 분기(`bne \| beq`), 한쪽에만 있는 무조건 점프, `cbz` ↔ `cmp + beq`(분기 거리) |
+| `order` | 같은 블록 안에서 순서만 다름 | 옮겨진 명령(저장이면 `store-order`: memset·초기화 문장 순서) |
+| `ifconv` | 조건부 실행이 한쪽에만(Thumb `it` 블록, 조건 붙은 ARM 명령) | 어느 쪽(`only the rebuild` / `only the original`)·오프셋·줄·묶음 내용, 반대쪽의 분기(`<- the original has a branch bls at +0x1ee`) |
+| `tail` | 점프·반환 앞 명령열이나 호출이 한쪽에 더 많음(교차 점프·꼬리 공유) | 꼬리 내용과 횟수(`x2 in the original, x1 in the rebuild`), 호출 수(`log 30/13`)와 그 뜻: `merged tails - same calls, likely the same behaviour` / `calls missing` / 미정 / 인라인 결정 차 |
+| `sign` | 부호 민감 명령 수가 다름(`variants` 의 sign 칸과 같은 수치) | `cc.s 4/5, cc.u 7/6` — 표시(tag)로만 붙고 몫은 없다 |
+| `data` | 짝지은 명령이 **같은 정적 객체를 앵커에서 다른 오프셋으로** 가리킴 — 단위의 정적 데이터 배치가 다르다(사이 객체의 크기·순서). 원인은 그 함수 밖에 있고 대개 여러 함수가 한 원인을 나눠 갖는다 | 두 명령과 객체 이름(`sub r2, r4, #0x240 \| sub r2, r4, #0x238 (__FUNCTION__ of f)`) |
+| `const` | 짝지은 명령이 상수나 가리키는 심볼만 다름 | 두 명령 — **동작 차이 후보**(`recoder lint`) |
+| `struct` | 위 어느 것도 아닌, 한쪽에만 있는 명령 | 양쪽의 처음 몇 개(오프셋·줄), `first difference` |
+
+* **`kind`** 는 몫이 가장 큰 종류다. 다만 한쪽에만 있는 코드(`struct` + `tail`)가 20% 이상이거나, 한쪽에만 있는 조건부 실행(`ifconv`)이 20% 이상이면 그것으로 이름 붙인다(`named-by-cause`) —
+  레지스터·자리 차이는 그 결과일 수 있기 때문이다. 몫은 `shares` 줄에 전부 나온다(명령 수). 90% 이상이면 `almost nothing else`, 다른 몫이 없으면 `nothing else`.
+* **호출 수가 다를 때(`calls (original/rebuild): log 30/13`)** — 꼬리가 합쳐진 같은 호출인지, 한쪽에 없는 코드인지를 가른다. 여러 경로가 호출 하나를 함께 쓰면(교차 점프: 호출 뒤 명령이 같아 한 번만 둠)
+  경로마다 제 인자는 여전히 따로 준비하고 그 호출로 점프한다. 그래서 호출이 많은 쪽이 호출 앞에서 싣는 것(문자열, 줄 번호 같은 상수)을 반대쪽에서 찾는다: 빠진 것이 없으면
+  `kind: … (merged tails - same calls, likely the same behaviour)`(표시 `tail-merged`), 문자열이 없으면 `(calls missing)`(`calls-missing`, 그 문자열을 적음), 상수만 없으면
+  `(merged tails or calls missing - not decided)`(`calls-unclear`), 한쪽에서만 부르는 피호출 함수가 있으면 `another inlining decision`(`inline-differs`: 반대쪽은 그 몸통과 그 안의 호출이 함수 안에 있다).
+  확정은 `recoder exec <단위> <함수>`(다른 세계 0 = 동작 같음); `recoder lint` 는 경로마다 다른 인자를 한쪽만의 상수로 적을 수 있다.
+* **`first difference` 와 `largest stretches that differ`**: 첫 차이는 주소 순서로 처음일 뿐이다 — 레지스터와 블록 자리는 함수 전체로 정해지므로 뒤쪽 차이의 **결과(증상)** 일 수 있다. 그 아래에 원본에서 다른 구간을
+  크기순으로 적는다(한쪽에만 있는 명령·옮겨진 명령·다른 상수 수, 레지스터만 다른 것은 뒤로): `+0x938..+0x9d4 (lines 227, 228): 39 instruction(s) - 22 only the original, 4 stand elsewhere, 2 another register / sp offset; begins …`
+  (`-v` 는 전부, JSON `spans[]`·`nspans`).
+* **줄**은 원본 줄 표의 줄(`line 파일:줄`, CU 자기 파일이면 줄만), 재빌드에만 있는 것은 재빌드 줄 표의 줄. 줄 표가 없는 원본은 오프셋만.
+* **`size` 줄**: 함수 크기 차, 원본에서 함수 뒤 패딩, 단위 전체의 크기 합(`+N B in sum`), 그리고 **링크 여유** — 재빌드 산출물에서 단위 코드 바로 뒤의 함수가 원본과 같은 자리에 있는지와 그 앞 패딩
+  (`can grow by N B before it moves`). 여유보다 크게 늘리는 수정은 뒤 코드를 민다: `matching this function alone (+16 B) moves what follows the unit - pair it with 16 B or more saved elsewhere: …`
+  (짝 후보 = 지금 원본보다 큰 함수들). 뒤 코드가 이미 원본 자리에 없으면 그 거리와, 이 함수를 맞추면 가까워지는지를 적는다.
+* **`recoder why <단위>`**(함수 없이, 또는 `--all`)는 다른 함수 전부를 종류별로 묶은 표와 마지막에 종류별 개수·크기 합·링크 줄을 낸다. `-v` 는 함수마다 전체 글도. `--cu` 로 CU 하나만.
+* **힌트**(`try [종류] 근거: 글`): 종류와 표시(tag)에 맞는 조언. 일반 조언은 패키지의 `knowledge/why.toml`, 프로젝트의 것(번호 붙은 해법)은 설정 `[knowledge] why = "파일"`
+  (기본 `<프로젝트>/.recoder/knowledge/why.toml`)에 같은 꼴로 적는다 — 프로젝트 힌트가 앞에 나온다:
+  ```toml
+  [kind.slots]
+  title = "스택 칸"                       # (선택) 종류 이름
+  [[kind.slots.hint]]
+  ref = "(396)"                           # 근거(해법 번호 등)
+  text = "칸이 쌍으로 맞바뀌면 연속 memset 문장 순서를 뒤집어 본다"
+  when = "slot-swap"                      # (선택) 결과에 이 표시가 있을 때만
+  ```
+  표시: `thumb` `arm` `size-larger` `size-smaller` `reg-permutation` `reg-mixed` `push-differs` `frame-differs` `slot-swap` `store-order` `ifconv-rebuilt` `ifconv-original` `calls-differ`
+  `tail-fewer` `tail-more` `tail-merged` `calls-missing` `calls-unclear` `inline-differs` `sign` `equal-blocks` `data` `named-by-cause`.
+* **한계**: 분류는 무엇을 시험할지 고르는 도움이지 증명이 아니다(일치 판정은 fcmp 만 한다). 맞춤은 코드 위치를 따르므로 같은 모양 몸통이 많은 함수는 일부가 엇갈린다. 심볼에서 먼 주소
+  (표 기저 − 상수)는 그 자리에 우연히 있는 내용으로 읽힌다 — 두 쪽이 그 주소를 같은 변위로 같은 객체에 쓰면(색인을 더하거나 복사한 뒤에도) 같은 자리로 본다; 다르게 쓰이는 것은 여전히 `const` 로 보일 수 있다.
+  링크된 파일에서 `movw`/`movt` 주소의 두 반쪽은 레지스터 복사와 (호출이 보존하는 레지스터면) 호출을 건너서도 짝짓는다. 틀 수치는 `cmp --frames` 의 한계를 그대로 갖는다. 확률이 원인인 차이는 `regs`·`layout`·`ifconv` 로 **증상**만 보인다 —
+  어느 분기가 몇 %여야 하는지는 `recoder isolate --grid` 가 잰다. capstone 필요. `--json`: `funcs[]{kind, pure, kinds[[종류, 몫, 명령 수]], tags, counts, first, detail, moved, inverted, groups_only, tails, calls, subs, frame, sign}`, `spans[]{at, end, n, hard, only_original, only_rebuilt, moved, other, regs, lines, text}`, `nspans`, `tail_verdict(merged|missing|unclear|inlined)`, `tail_lost{strings, consts, side}`, `kinds{종류: [함수]}`, `sizes{net, larger, smaller, room}`.
+
+## isolate 쓰는 법 — 함수 하나만 컴파일·비교, 표시한 분기만 확률 (`recoder isolate`)
+확률 진단(`probe`, variants 의 `--param builtin-expect-probability=N`)은 한 컴파일에 적중률이 하나뿐이라 CU 안의 모든 `__builtin_expect` — 다른 함수의 것, 그 함수가 인라인하는 헤더·매크로의 것 — 이 함께
+움직이고, 채점도 CU 전체다. `recoder isolate` 는 함수 하나만 본다.
+```
+$ recoder isolate app find_slot --grid [-j 12] [--marker auto|stmt|expr|both] [--full] [--probs 5,10,20] [--step 2] [--branch 3,9] [--pairs [auto|moving|lead]] [--inlined] [--fresh] [--level closure|data|unit] [--keep 폴더]
+app find_slot [codec]  DIFF  orig=856 rec=852  d54 bt6   (1.6 s the CU)
+  isolated at level closure: the function has the bytes of the reference - 16 of 269 function bodies kept, 0.5 s a compile
+  marked branches only: yes - without its own __builtin_expect ('-D__builtin_expect(e,c)=(e)') the function has the bytes of the reference; a hit rate moves the marked branch alone
+  grid: 19 branch(es), first at 1, 50, 99 % (of 9: 1, 5, 17, 30, 50, 70, 83, 95, 99), then at the whole list of 29 where the function is not the same at all of them ...
+  branch                                             probability (% true) at which the function matches | else the smallest distance (now d54 bt6; d = instructions that differ, bt = branch targets, as `recoder cmp -d` and the status table count them)
+  (s = statement marker: no temporaries, the probability of the way into the guarded block - a copy of the compiler proper;  e = expression marker: __builtin_expect on the condition)
+  #9  L204 (src 185) if        strncasecmp(argv[1], …  s closer: d28 bt3 at 1..9   changes at 1..44, 56..99
+  #12 L216 (src 199) for       i < 18                  e closer: d31 bt3 at 91   changes at 1..93, 97..99   [expression marker: the compiler's own first match for the branch (loop iterations) stands in front of the statement marker's predictor]
+  #14 L220 (src 203) if||      n < 201                 e marker changes the code (structure, not probability): d58 bt6 at every probability tried (4, the natural 39 % among them), 6 instruction(s) from the reference - the probability of this branch does nothing   [expression marker: no place for a statement marker (an operand guards no block of its own)]
+  #17 L239 (src 218) if        ret != 0                s does nothing (the function is the reference at every probability tried: 3)
+  read as probability: 17 of 19 branch(es) (the marked function is the reference at some probability); marker changes the code: 2 (#14, #15); with the statement marker: 12
+```
+1. **기준(reference)**: CU 를 지금 소스 그대로 컴파일한다. 그 `.o` 의 함수가 "전체 빌드의 그 함수"다 — status 빌드 사본이 최신이면 그 `.o` 와도 견줘, 다르면 `!` 줄로 알린다.
+2. **가지치기**: 사본에서 그 함수가 필요로 하지 않는 함수 몸통을 뺀다. 줄 수는 그대로다(`__LINE__`·줄 표가 안 바뀜): 보통 함수는 선언으로(`{ … }` → `;`), `Class::method`·초기화 목록 있는 생성자는 통째로
+   지운다. 전처리 줄(`#if`·`#define`)과 `@N` 줄 고정은 남긴다. 남기는 것 = 그 함수 + 그 글이 이름을 언급하는 함수(되풀이). 수준:
+   `closure`(그것만) → `data`(단위의 정적 데이터를 건드리는 함수도 — 앵커 데이터 배치가 코드의 오프셋에 드러난다) → `unit`(아무것도 안 뺌).
+   **수준마다 그 함수가 기준과 같은 바이트인지(비교기, `.o` 대 `.o`) 확인하고, 같은 첫 수준을 쓴다.** 다르면 사유를 적는다: 호출 목록이 다르면 `another inlining decision: calls gone (inlined here, called in the
+   full build): f`, 아니면 `recoder why` 가 두 본문 사이에서 본 것(`the code differs (const 59% + regs 37%) - offsets of static data …`). 어느 수준도 안 되면 `not isolable: …`(종료 코드 6) — 조용히 틀린 결과를 내지 않는다.
+3. **표시한 분기만**: 사본을 `-D'__builtin_expect(e,c)=(e)'` 로 컴파일해 소스·헤더의 모든 `__builtin_expect` 를 없애고, 표기는 매크로가 건드리지 않는 `(__builtin_expect)(!!(조건), 1)` 로 쓴다.
+   그래도 함수가 기준과 같은 바이트면(제 expect 가 컴파일러 기본 적중률에서 아무 일도 안 함) 적중률 N 은 표시한 분기만 N % 로 만든다 — **`neutral`**. 아니면 expect 를 그대로 두고 표기 없는 사본을
+   적중률마다 컴파일한다(대조군): 이미 달라지는 적중률은 빼고 나머지만 읽는다 — **`control`**. 남는 적중률이 없으면 **`none`**(그 함수의 expect 를 표시 분기와 구분할 수 없음 — 사유를 적음).
+   `--param` 이 없는 컴파일러(GCC 4.9 미만)는 probe 와 같이 `caps.expect_patch` 의 진단 사본으로 적중률을 준다. 그런 컴파일러에서 `neutral` 이 안 되면(문자열 클래스처럼 함수가 인라인하는 헤더 코드의
+   `__builtin_expect(x, 0)` 이 블록 배치를 정하는 경우) **`split`** 을 먼저 시험한다: 컴파일러 본체는 기대값을 두 호출 자리에서 예측한다 — 조건이 거짓으로 기대될 때와 참으로 기대될 때. 진단 사본은 참 쪽 자리의
+   예측기 상수를 표의 빈 first-match 항목("loop iterations" — 그 예측은 표의 적중률을 읽지 않는다)으로 바꾸고 그 항목에 적중률을 준다(코드 1바이트 + 표 4바이트, `tools/expectpatch.find_split`; 32비트 x86 본체만).
+   그러면 `__builtin_expect(x, 0)` 꼴은 원래 확률 그대로이고 참으로 기대되는 조건만 N % 가 된다. 사본 소스는 `-D'__builtin_expect(e,c)=((c)?(e):__builtin_expect((e),0))'`(likely 꼴은 없앰)로 컴파일하고,
+   표기 없는 사본이 적중률마다 기준과 같은지 대조군으로 확인한다 — 절반 이상 같으면 `split`, 다른 적중률은 뺀다(조건이 뒤집혀 참 쪽으로 가는 unlikely 가 있으면 50 % 아래가 빠진다).
+4. **격자 `--grid`**: 함수의 분기(`probe` 와 같은 번호: if/while/for 조건과 `&&`·`||` 피연산자)를 하나씩 표시해 그 함수만 원본과 견준다.
+   `MATCH at 91..95` / `closer: d28 bt3 at 1..9`(지금보다 가까운 최솟값과 그 확률) / `moves the function, never closer` / `does nothing`. `changes at …` 는 함수가 기준과 달라지는 확률 구간.
+   기본 목록은 29점(if-변환 문턱 12.5·37.5·62.5·87.5 % 와 20 % 양쪽; `--probs`·`--step` 으로 바꿈)이고 **세 번에 나눠** 컴파일한다: 먼저 목록의 두 끝과 가운데(1·50·99 %), 셋에서 함수가 모두 같지 않은 분기만 성긴 목록
+   (1·5·17·30·50·70·83·95·99)의 나머지, 성긴 점 전부에서 같지 않은 분기만 목록 전체. 아무 일도 안 하는 분기는 3 컴파일로 끝나고, 성긴 점 사이의 좁은 창(25 % 한 점 MATCH)도 성긴 목록 어딘가에서
+   함수가 달라지기만 하면 찾는다. `--full` 은 예전처럼 모든 분기 × 모든 확률을 한 번에(`--step`, 9점 이하 목록도 통째로). `split` 방식은 성긴 점에서 50 % 아래가 이미 달라지면 기본 목록을 50 % 이상으로 줄인다.
+5. **표시 두 가지 `--marker auto|stmt|expr|both`**: 분기에 확률을 주는 방법은 둘이다.
+   * **문장 표시**(표의 `s`) — 조건이 지키는 몸통 머리에 두는, 컴파일러가 예측만 읽어 가고 아무 코드도 남기지 않는 문장: `do { continue; } while (0);`(앞단이 그 블록으로 드는 길에 예측기 "continue" 를
+     적어 둔다 — 그 예측기는 표에서 50 %·결합형이라 문장만으로는 아무 일도 없다) 또는 `레이블: __attribute__((hot));`. **임시 변수가 생기지 않고 조건식은 손대지 않는다.** 컴파일러 본체의 사본
+     (`caps.expect_patch` 에 `cc1`·`cc1plus`; 사본은 작업 폴더에만 만들고 툴체인은 읽기만 한다)이 그 예측기 하나를 적중률 N 의 first match 로 바꾸면 그 블록으로 드는 길이 다른 예측기와 무관하게 N 이 된다.
+     단위가 1/10000 이라 "컴파일러가 원래 준 확률에 표시를 둔" 대조가 정확하다. 어느 문장을 쓰는가: C 와 GCC 4.6 의 C++ 는 `continue`, GCC 4.9/5 의 C++ 는 레이블(그 C++ 앞단은 `continue` 에 예측을
+     적지 않는다; 레이블은 GCC 4.8 부터) — `caps.predict_marker` 로 바꿀 수 있다. 몸통이 떠나는 문장(`return`·`goto`·`break`·`continue`)뿐이면 레이블이 설 제 블록이 없으므로 if 문 **뒤**에 두어
+     "몸통을 지나치는 길"(100 − N)을 표시한다.
+   * **식 표시**(`e`) — 조건에 `(__builtin_expect)(!!(조건), 1)`, 적중률은 `--param builtin-expect-probability`(또는 본체 사본). 식이므로 함수에 임시 변수를 넣는다 — 그 뒤 임시 변수의 번호가 바뀌고,
+     동률로 갈리던 레지스터 배정이 분기와 먼 곳에서 달라진다 — 그리고 `&&`·`||` 의 피연산자에 붙이면 컴파일러가 피연산자를 합치지 못한다.
+
+   `auto`(기본)는 문장 표시가 식 표시와 **같은 뜻**인 곳마다 문장 표시를 쓴다: 단순 조건, 몸통이 제 블록인 `||` 조건(모든 피연산자가 몸통으로 든다), 몸통이 떠나기만 하는 `&&` 조건(모든 피연산자가
+   몸통을 지나친다), 컴파일러가 한 검사로 만드는 조건. 문장이 마지막 피연산자만 뜻할 수 있는 곳(몸통 있는 `a && b`: 몸통으로 드는 길은 `b` 의 것)은 조건 줄에 식 표시를 두고 **마지막 피연산자 줄**에
+   문장 표시를 준다. 나머지 피연산자는 제 블록이 없어 식 표시로 남고, 컴파일러의 first match 가 표에서 표시의 예측기보다 앞서는 분기("loop iterations"; 레이블이면 "loop exit"·"noreturn call" 등도 —
+   줄에 무엇인지 적는다)도 식 표시다. 함수가 스스로 가진(또는 인라인하는 피호출 함수의) `continue` 는 같은 표 항목으로 예측되므로 **표기 없는 함수를 사본으로 컴파일한 대조군**을 둔다. 움직이면
+   그 함수의 `continue` 를 사본에서 단순 점프(루프 몸통 끝 레이블로 `goto` — 같은 흐름, 예측 메모만 없음; 함수가 기준 그대로일 때만 채택)로 바꾸고, 그래도 움직이면(인라인하는 피호출·라이브러리 코드에 `continue` 가 있을 때)
+   레이블로 바꾸거나(GCC 4.9/5), 문장 표시를 포기하고 식 표시로 남긴다(식 표시도 못 쓰는 함수면 안 움직이는 적중률에서만 문장 표시를 읽는다). `stmt`·`expr` 는 한쪽만, `both` 는 문장 표시 줄을 식 표시로도 재어 **둘이 갈리는 곳을 적는다**.
+
+   어느 표시든 한 줄은 **표시한 함수가 어느 확률에선가 기준과 같은 바이트일 때만** 확률로 읽는다(`neutral`). 목록 어느 확률에서도 기준이 안 나오면, 컴파일러가 원래 그 분기에 주는 확률(CU 를 한 번
+   덤프 옵션으로 컴파일해 profile 덤프에서 읽음 — 문장 표시는 정확한 값, 식 표시는 정수 %가 아니면 양쪽, 그래도 아니면 100 − N)에 표시를 두고 다시 컴파일해 판정한다:
+   * `marker changes the code (structure, not probability): d439 bt44 at every probability tried (5, the natural 61 % among them), 83 instruction(s) from the reference - the probability of this branch does nothing`
+     — 확률과 무관하게 늘 같은(기준과 다른) 함수: 표시가 코드를 바꿨고 이 분기의 확률은 아무 일도 안 한다.
+   * `marker changes the code (structure, not probability): the reference comes back at no probability, the natural 28 % (d451 bt45, 20 instruction(s) from the reference) included; with the marker: best d434 bt44 at 93..99`
+     — 확률에 따라 움직이지만 표시가 바꾼 것 위에서다: 수치는 "표시 + 확률".
+   * `not verified (marker or probability)` — 위와 같되 자연 확률에 둘 수 없었다: 모르거나(덤프 없음, 인라인된 피호출 함수의 분기) 그 방식이 줄 수 없는 적중률이다(`split`: 50 % 아래).
+
+   이런 줄은 `MATCH`·`closer` 집계에서 빠지고(그 표시로 나온 일치는 `MATCH with the marker … - not counted` 로만 적음), 끝의 `read as probability: 25 of 40 branch(es) …; with the statement marker: 25`
+   줄이 믿을 수 있는 줄 수를 말한다. 식 표시만 쓸 때 흔한 원인 둘: 컴파일러가 한 검사로 접는 사슬의 피연산자(`a < 201 || a > 254` 는 범위 검사 하나 — 피연산자의 분기가 원래 없다: 조건 전체 줄을 볼 것),
+   그리고 레지스터 배정이 임시 변수 번호에 걸려 있는 함수(어느 분기에 식 표시를 해도 움직인다 — 문장 표시는 안 움직인다). 본체 사본이 없는 `--param` 방식 컴파일러에서는 이런 줄에 `hot`/`cold` 레이블을
+   두 끝(`never taken = …`, `always taken = …`)으로만 시험한다.
+6. **짝 `--pairs [auto|moving|lead]`**: 두 분기를 함께 — 첫째는 참 N %, 둘째는 N % 또는 (opposite) 100 − N %(식 표시만: 한 컴파일의 적중률은 하나, 문장 표시의 표 항목도 하나), 같은 세 단계로 훑는다. 두 표시를 섞은 짝도 된다(`[expr+stmt]`). `moving`: 혼자서 함수를 움직이는(모든 확률에서 같지는 않은)
+   분기끼리, `lead`: 혼자 가장 가까워지는 분기 × 나머지 전부(혼자서는 아무 일도 안 하는 분기 포함), `auto`(기본): 둘 다 그 순서로 `--max-pairs` 컴파일 안에서. **`--branch a,b,…` 로 이름 붙인 분기는
+   혼자 무엇을 하든 모두 짝짓는다**(혼자 무변인 분기가 짝에서 일치를 완성할 수 있다). 표시가 중립이 아닌 분기가 낀 짝은 줄에 그렇게 적는다.
+7. **인라인된 피호출 함수의 분기 `--inlined`**: 그 함수가 품는 소스의 함수 — 글이 이름을 언급하고, 소스에 정의가 있고, 기준 `.o` 에서 호출되지 않는 것 — 의 분기를 제 분기 뒤 번호로 넣어
+   `[피호출] 조건` 으로 보인다. 거기 표시는 그 피호출 함수의 모든 사본에 선다.
+
+   **컴파일 한 번의 비용**: 칸 하나 = 컴파일 한 번 + 비교 한 번. 여기 세 종류 툴체인에서 잰 값 — 컴파일러 본체 0.2~3 초(가지친 단위), 비교 0.03~0.2 초, 그리고 컴파일마다 만드는 컨테이너가 혼자면 0.25 초,
+   열둘을 한꺼번에 띄우면 0.8 초(데몬이 하나씩 만든다). 그래서 한 실행의 작업 프로세스는 끝까지 남고, 저마다 작업 사본과 **상주 컨테이너 하나**를 둔다: 컴파일은 그 안으로 `docker exec`(0.06 초, 열둘 동시에도 같음),
+   Wine 은 그 안에 wine server 를 띄워 둔다. 상주 컨테이너도 다른 것과 같은 이름 규칙이고, 실행 끝에 지우며, 명령이 끊기면 세션 정리로 지워지고, 1~2분 안 쓰이면 스스로 끝난다. 칸의 `.o` 는 한 번만 읽고 기준 `.o` 는
+   읽은 채 둔다. `--no-stay` 는 예전처럼 컴파일마다 컨테이너(결과는 칸마다 같다).
+
+   칸의 거리는 status 표·`cmp -d` 와 같은 표기(`d` 다른 명령, `bt` 분기 대상, `pool`)로 적고 순위는 그 합이다. **진행 줄**은 긴 구간에서 10초마다 stderr 로 나온다(`--json` 에서도; `--no-progress` 로 끔):
+   `[isolate find_slot] grid, pass 3 of 3 (the whole list, 12 of 19 that move): 181/348 compile(s), branch 6/12, 0:41 elapsed, about 0:38 left`. 칸은 컴파일되는 대로 DB `cache` 표에 남으므로
+   **끊긴 실행은 다시 부르면 거기서 이어진다**(`… (120 from the cache)`); `--fresh` 는 다시 컴파일한다.
+* **분기 번호가 바뀌었다**: 분기 목록(`probe` 와 공유)은 코드만 읽는다 — `/* */` 주석(여러 줄 포함)·`//` 뒤·문자열·전처리 줄·`#if 0` 구간의 `if (…)` 는 분기가 아니고, 여러 줄에 걸친 조건은 분기다(피연산자도).
+  그 전(isolate 첫 판·예전 probe)에는 주석 속 `if (…)` 를 셌고 여러 줄 조건은 못 셌다. **그때 적어 둔 분기 번호는 지금 다른 분기일 수 있다** — 줄(`L204`)과 조건 글로 대조할 것.
+* **여러 함수 / `--all`**(status 빌드 사본에서 다른 함수 전부): 함수마다 `수준 · 표시 분기 방식 · 실패한 수준의 사유` 한 줄과 집계 — `app: 23 function(s) - level: closure 14, data 3, unit 6 - marked branches only: neutral 20, split 2, none 1`.
+* 소스는 건드리지 않는다. 사본은 탐색 작업 폴더에 만들고 끝나면 지운다. `--keep 폴더` 는 `ref.o`(CU 그대로)·`<수준>.o` 를 남긴다(`recoder cmp 폴더/ref.o 폴더/closure.o 함수`, `recoder why`).
+* **한계**: 여기서 찾은 확률은 측정값이다 — 소스는 자연형으로 그 확률에 닿아야 한다(`probe` 의 자연형 후보, 설명서 9절), 그리고 자연형도 식 표시처럼 임시 변수를 바꾼다. 문장 표시는 블록으로 드는(또는 지나치는) 길에 확률을 준다 — 컴파일러가 여러 분기로 남기는 `&&`·`||` 조건에서는 "모든 피연산자" 또는 "마지막 피연산자"이지(줄에 적힘) 그 밖의 피연산자 하나가 아니다. 두 단계 격자는 성긴 점 전부에서 함수가 같은데
+  그 사이에만 있는 창을 놓친다(`--full` 은 안 놓침). switch 에는 `__builtin_expect` 가 듣지 않는다. 한 컴파일의 적중률은 하나라
+  두 분기를 서로 무관한 확률로 둘 수는 없다(`--pairs` 는 N / 100 − N 조합까지). 가지치기는 함수 정의를 글로 찾는다 — 매크로가 만드는 정의는 못 보고 남긴다. `split` 에서는 표시 분기의 확률이 대조군이 같은 적중률(대개 50 % 이상)로 제한되고 `--pairs` 의 반대 방향 조합이 없다.
+  `--json`: `isolated, level, levels[], marked{mode, unstable, valid}, probs, coarse, now, statement{kind(continue|label|null), why, unstable}, branches[]{k, at, cond, fn, how(stmt|expr|null), side(body|after), note, expr{marker, match, best, best_dbt, best_at, agrees, cells}(`--marker both`), marker(neutral|changes|unverified|error|none), const, same, match, best, best_dbt, best_at, moved, points, natural, with{match, best, best_at, at_natural, from_ref, closer}, label{never, always}, cells{확률: {grade, d, bt, pool, dist, rsize, same, ref_d}}}`, `summary{branches, trusted, statement, changes, unverified, none, match, closer, with_marker_match, label_match, disagree, pair_match, compiles}`, `pairs{mode, pairs, rows[]{a, b, opposite, why, match, best, best_dbt, best_at, alone, trusted}, jobs, cut}`, `inlined[]`.
 
 ## cmp 이름 꼴
 ```
@@ -409,6 +703,10 @@ recoder exec app main --stop-at sleep:1               # 끝나지 않는 함수:
   drivers: app.elf is the original of the build unit app - its registered drivers ([[exec.func]]) are used, for 1 of 1 function(s) (--no-registered: without them)
   drivers: variant.o is not the original of a build unit of the configuration - the [[exec.func]] entries registered for a unit are NOT used (name the unit: --target NAME)
   ```
+* **bool 을 돌려주는 피호출에는 0/1 만** — bool 함수의 결과를 코드가 워드 전체로 볼 수도(`cmp r0, #0`), 아래 바이트만 볼 수도(`tst r0, #255`·`uxtb`) 있다. 피호출이 0/1 을 돌려주는 한 같은 프로그램이고,
+  세계가 −1·256 으로 답하면 갈라지지만 그런 실행은 실제로 없다. 그래서 반환형이 `bool` 로 선언된 피호출의 호출에는 0/1 만 답한다. 선언은 빌드 단위의 소스, `[exec] protos`·`bool_protos` 의 파일
+  (`bool f(…)`, `bool Class::f(…)`, 클래스 안 선언은 맨이름으로; 두 가지로 선언된 이름 — 오버로드·두 클래스의 같은 이름 — 은 bool 로 치지 않는다)과 형이 있는 디버그 정보(`DW_AT_type` 이 boolean 기본형)에서 읽는다.
+  `-v` 에 `bool results: is_ready answered with 0 / 1 only`, `--json` 에 `bool_calls[]`. 그 함수에 준 범위(`[exec] values`·`--returns`·훅)가 먼저다. 끄기: `[exec] bool_returns = false` 또는 `--no-bool-returns`.
 * **호출 이름 별칭** — 라이브러리 함수에 준 답(훅 `rets`·`--returns`·`[exec] values`·`strings`·`alloc`·`nofill`·`pure`·`stub`·`noreturn`·`--stop-at`)은 그 별칭과
   fortify 꼴에도 적용된다: `read` = `__read`·`__read_chk`, `poll` = `__poll`·`__poll_chk`, `sprintf` = `__sprintf_chk`, `open` = `__open_2`. 기본 이름으로 준
   함수는 기본 함수의 인자(`read(fd, buf, n)` — `__read_chk` 의 대상 크기 없이)를 받고, 변형의 정확한 이름으로 준 함수는 호출이 넘긴 그대로 받는다.

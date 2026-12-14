@@ -60,7 +60,9 @@ TOOLS = [
                                   only_bad=_b('leave out matching functions'), verbose=_b('show notes (cause of align, unverified masks)'),
                                   diff_lines=_b('add per function the number of differing lines of the normalised listing (d), of branch targets that differ (bt: d 0 with bt > 0 is the same instructions in another block order - not alignment) and of literal loads in another pool slot (pool)'), rebuild=_b('target form: rebuild the copy first'),
                                   calls=_b('list below each function the entries of its scope tree in the debug information that differ: the call line of an inlined call (original | rebuilt; paired by the offset its code begins at where the bytes of the function are the same), call order, lexical blocks, declaration lines'),
-                                  sites=_b('as calls, without a cut, and with the whole table of the inlined call sites and lexical blocks of both sides (funcs[].sites)'))),
+                                  sites=_b('as calls, without a cut, and with the whole table of the inlined call sites and lexical blocks of both sides (funcs[].sites)'),
+                                  cases=_b('the jump tables (switch) of each function: which case value leads to which body (offset, source lines, content) and the order of the case bodies in the source, original against rebuild (funcs[].cases, cases)'),
+                                  frames=_b('the stack frame of each function that differs: the bytes its prologue takes from sp for locals, original / rebuild, and the sp offsets of the original that the aligned instructions pair with another offset of the rebuild (funcs[].frame)'))),
          annotations=dict(readOnlyHint=True, openWorldHint=False)),
     dict(name='lint', title='Semantic comparison',
          description='For functions whose bytes differ: do they still do the same thing as the original? Compares strings, call targets, float and integer '
@@ -146,7 +148,7 @@ def argv_for(name, a, tmp):
         return ['status'] + (_names(a['targets'], 'target') if a.get('targets') else ['--all']) + (['-v'] if a.get('verbose') else [])
     if name in ('fcmp', 'lint'):
         fl = []
-        if name == 'fcmp': fl = [f for k, f in (('only_bad', '-q'), ('verbose', '-v'), ('diff_lines', '-d'), ('rebuild', '--build'), ('calls', '--calls'), ('sites', '--sites')) if a.get(k)]
+        if name == 'fcmp': fl = [f for k, f in (('only_bad', '-q'), ('verbose', '-v'), ('diff_lines', '-d'), ('rebuild', '--build'), ('calls', '--calls'), ('sites', '--sites'), ('cases', '--cases'), ('frames', '--frames')) if a.get(k)]
         else: fl = [f for k, f in (('all_functions', '-a'), ('rebuild', '--build')) if a.get(k)] + (['-g', a['min_grade']] if a.get('min_grade') else [])
         fns = _names(a.get('functions') or [], 'function')
         if a.get('original'):

@@ -57,8 +57,12 @@ recoder note app net_send 메모… [--state guess]
 recoder cmp <대상|원본 ELF> <.o> [함수…] [-v] [-q] [-d]         # -d: 함수마다 dN btN [poolN] (4절)
 recoder cmp <단위> [--cu <CU>] [함수…] [-q] [-d]                # 단위의 빌드 사본 .o 전부(단위: 이름·라벨·원본 파일 이름; 함수: 심볼·소스 이름)
 recoder cmp <단위> [함수…] --calls | --sites                    # 디버그 스코프 세부(바이트가 같은 함수는 오프셋 짝) / 자르지 않은 세부 + 호출 자리 전체 표
+recoder cmp <단위> [함수…] --frames                             # 스택 틀: frame 원본/재빌드(sub sp 바이트) · slots N/M(정렬 짝이 다른 오프셋을 가리키는 원본 칸) — variants 칸에도 같은 수치
+recoder cmp <단위> [함수…] --cases                              # 점프 표(switch): case 값 → 몸통, case 몸통의 소스 순서 원본 | 재빌드(SOURCE ORDER differs)
 recoder wait [--pid PID]… [낱말…] [--any] [--timeout 초]        # 프로세스·다른 recoder 명령이 끝나기를 기다림(인자 없으면 도는 recoder 명령 목록, 11절)
 recoder variants app spec.py [-j 8] [--list] [--only a,b] [--keep 폴더] [--dump 옵션] [--rows] [--full best|all]   # 손으로 쓴 변형 목록을 한꺼번에 컴파일해 표로(15절)
+recoder why <단위> [함수…]                                       # 차이 분류: regs · slots · layout · order · ifconv · tail · data · const · struct 의 몫, 처음 갈라지는 오프셋·줄, 크기 합과 링크 여유, 종류별 힌트(commands.md "why 읽는 법")
+recoder isolate <대상> <함수> [--grid]                           # 함수 격리 진단: 다른 함수 몸통을 뺀 사본에서 그 함수가 전체 CU 와 같은 바이트인지 확인, 표시한 분기만 확률 격자(commands.md "isolate 쓰는 법")
 recoder containers [rm|run -- 명령…] [--prefix P]               # 이름 붙은 컨테이너 목록·정리·이름 붙여 실행(11절)
 recoder status [--all] [대상…] [--no-build] [--no-record] [-v]
 recoder lint <대상|all> [함수…] [-g A|B|C] [-a] [-v] [-d]      또는  recoder lint <원본 ELF> <.o> [함수…]
@@ -362,7 +366,9 @@ GOT 칸 순서는 diff(sym). 재배치 없는 워드는 그대로 비교한다. 
   `DW_AT_call_line`·순서·겹침)가 다른 함수 수/자리 수, 렉시컬 블록·선언 줄·범위가 다른 함수 수. 줄 표 비교(`line`·`rows`)가 보지 못하는 차이이고, 기록의 `total.scopes` 에 남는다.
   `status -v` 는 그 함수들을 세부 첫 세 줄과 함께 적고(더는 `recoder cmp <단위> <함수> --calls`), `cmp` 는 등급 뒤에 `<calls N (line) blocks N …>` 을 붙인다.
   **바이트가 같은 함수**의 호출 자리는 코드가 시작하는 오프셋으로도 짝짓는다: `call line <callee> +0x<오프셋>  original L | rebuilt L` 이 "바로 그 호출의 원본 줄"이다
-  (순서로 짝지으면 순서도 다른 함수에서 엉뚱한 줄끼리 짝이 된다). `cmp --sites` 는 세부를 자르지 않고 양쪽 호출 자리 전체를 표로 낸다(명령 안내 "디버그 스코프 읽는 법").
+  (순서로 짝지으면 순서도 다른 함수에서 엉뚱한 줄끼리 짝이 된다) — 그런 함수는 집계 `calls N` 도 이 짝의 수다(줄이 다른 자리 + 옮겨진 자리 + 짝 없는 자리; 코드가 다른 함수는 순서 짝).
+  `cmp --sites` 는 세부를 자르지 않고 양쪽 호출 자리 전체를 표로 낸다(명령 안내 "디버그 스코프 읽는 법"). switch 의 case 몸통이 원본 소스와 다른 순서로 쓰였는지는 call_line 으로는
+  알 수 없다(배치와 함께 뒤집힌다) — `cmp <단위> <함수> --cases` 가 점프 표로 읽는다(명령 안내 "점프 표 읽는 법").
 
 ## 7. 대상 추가
 `recoder.toml` 에 `[target.<이름>]`(단일 CU 컴파일·채점)과 `[unit.<이름>]`(전체 빌드·SHA 보고)을 적는다. 값은 `recoder env detect` 결과에서 온다:
@@ -382,7 +388,11 @@ GOT 칸 순서는 diff(sym). 재배치 없는 워드는 그대로 비교한다. 
 `__builtin_expect` 는 진단용으로만 쓰고 변형으로 넣지 않는다.
 
 ## 9. probe — 분기 확률 진단
-1. 함수의 조건 분기(한 줄 안에서 닫히는 `if`/`while`/`for` 조건, 최상위 `&&`·`||` 피연산자)를 찾는다.
+1. 함수의 조건 분기(`if`/`while`/`for` 조건 — 여러 줄에 걸친 것 포함, 주석·문자열·`#if 0` 구간 제외 — 와 최상위 `&&`·`||` 피연산자)를 찾는다.
+   **probe 의 표시는 식이다**(`__builtin_expect`): 임시 변수를 넣고 `&&`·`||` 묶음을 바꾸므로 표시 자체가 코드를 바꿀 수 있다. 분기마다 "표시를 둔 채 기준선(판정·diff 수)이 어느 설정에선가
+   돌아오는가"를 보아(`branches[].reference`), 돌아오지 않는 분기는 줄 끝 `! marker: the baseline comes back at no setting` 과 `! marker: …` 요약 줄(`marker_changes[]`)로 알린다 — 그 줄의 수치는
+   "표시 + 확률"이다. 최선 분기는 끝에서 `recoder isolate` 의 **문장 표시**(임시 변수 없음 — commands.md "isolate 쓰는 법" 5)로 함수 하나만 다시 재어 한 줄로 붙인다(`best.statement`; 컴파일러 본체
+   사본이 있어야 한다 — `caps.expect_patch`; `--no-verify` 로 끔). 둘이 갈리면 문장 표시 쪽이 표시 효과 없는 값이다.
 2. 분기 하나에 `__builtin_expect(!!(조건), 0|1)` 를 넣고 `--param builtin-expect-probability=N`(기본 50,55,65,75,85,90,95,99)을 훑어 그 CU 만 컴파일,
    대상 함수의 판정·diff 줄 수를 기준선과 비교. 좋아진 분기 상위 2개는 최선 확률 둘레를 1~2 % 간격으로 다시 훑는다.
    **격자는 적중률 N(50~100)의 목록**이다: 방향 1 표기는 참 N %, 방향 0 표기는 참 100−N % 이므로 N 하나가 참 확률 둘을 뜻하고, **50 은 하나**다(두 방향이
@@ -439,6 +449,8 @@ JSON: `control{N: {ok, diff}}`, `unstable[N]`, `foreign_expect{파일: 수}`, `c
 덤프, `__LINE__`, 줄 표의 수이고 원본의 줄 번호와 견주는 수). probe 가 대는 줄은 전부 ③이다: 분기 목록·조합·판정의 `#k L<n>`, 자연형 후보 이름 끝의 `#L<n>`,
 `--dump` 의 `bb … line <n>`. ①이 다르면 `(src N)` 을 붙인다(`#4 L133 (src 141) if fd == -1`, `bb 7 line 133 (src 141)`), `#line` 이 다른 파일을 가리키면 `파일:줄`.
 JSON 은 `branches[]`·`best`·`combo.sets[]` 에 `line`·`file`(③), `src_line`(①), `at`(표기)를 주고, `gen_file`(생성 파일 이름)과 `lines`(`exact` | `approximate: …`)를 둔다.
+**분기 번호 `#k`.** 분기 목록(`isolate --grid` 와 같은 목록)은 코드만 읽는다: `/* */` 주석(여러 줄 포함)·`//` 뒤·문자열·전처리 줄·`#if 0` 구간의 `if (…)` 는 분기가 아니고, 여러 줄에 걸친 조건은
+분기다(피연산자도 — 자연형 후보는 한 줄 조건에만 낸다). 이전 판은 주석 속 `if (…)` 를 세고 여러 줄 조건을 빠뜨렸으므로 **그때 기록한 `#k` 는 지금 다른 분기일 수 있다** — 줄(`L<n>`)과 조건 글로 대조한다.
 ①→② 는 대상의 줄 생성기 그 자체로 구한다(`core.line_map` → `tools/linepad.linemap`: 생성기가 내는 줄마다 어느 `.src` 줄에서 왔는지 들고 있다). "`@N` 뒤 줄은 N, 그 뒤는 하나씩"으로
 세면 틀린다 — `fit`·`fit-tail`·`trim` 은 앞 구간이 넘치면 빈 줄을 지우거나 줄을 합쳐 `@N` 을 지키므로 그 뒤 줄이 당겨진다(합친 줄은 같은 번호). 생성기가 거부하는 글(지나간
 줄을 가리키는 `@N` 등)은 줄 고정만으로 세고 `lines` 와 출력의 `!` 줄이 어림임을 알린다. crossport 의 `pin` 꼴이 두 판의 줄 번호 차이를 잴 때도 같은 지도를 쓴다.
@@ -624,9 +636,20 @@ JSON 은 `branches[]`·`best`·`combo.sets[]` 에 `line`·`file`(③), `src_line
 recoder wait                      # 지금 도는 recoder 명령 목록(pid · 인자 · 경과 초)
 recoder wait --pid 12345          # 그 프로세스가 끝날 때까지(아무 프로세스나; 여러 번 줄 수 있음)
 recoder wait status               # 인자에 그 낱말이 모두 든 다른 recoder 명령이 끝날 때까지(`recoder wait probe app`)
-recoder wait --any --timeout 600  # 다른 recoder 명령 전부; 600 초가 지나면 남은 것을 적고 종료 코드 3(기본 3600, 0 = 제한 없음)
+recoder wait --any --timeout 150  # 다른 recoder 명령 전부; 150 초가 지나면 남은 것을 적고 종료 코드 3(기본 3600, 0 = 제한 없음)
 ```
 자기 자신, 다른 `wait`, 풀 작업 프로세스, 자기 위의 프로세스(띄운 셸)는 대상에서 뺀다. 기다릴 것이 없으면 바로 0 으로 끝난다.
+
+**종료 코드 3 = 같은 wait 를 다시 부른다.** 전경 명령을 오래 두지 않는 호출자가 있다 — 에이전트 하네스는 전경 명령이 몇 분(예: 180초)을 넘거나 그 사이 메시지가 도착하면 그 명령을
+백그라운드로 옮기고, 옮겨진 wait 는 보이지 않는 채 계속 돈다. 그래서 **한 번의 wait 는 그 한도 아래로**(`--timeout 150`), **한 명령 줄에 wait 하나만**(둘을 이어 쓰면 합쳐서 넘는다) 두고 종료 코드로
+되풀이한다. 설정에 `[wait] limit = 150`(또는 환경 `RECODER_WAIT_LIMIT=150`)을 두면 프로젝트의 규칙이 된다: `--timeout` 을 크게 주거나 안 줘도 그 초에서 종료 코드 3 과
+`run the same wait again to go on waiting (one wait is limited to 150 s here …)` 로 끝난다. 그래도 백그라운드로 옮겨진 wait(메시지 도착)는 아무 일도 하지 않은 것이니 그 작업을 멈추고 다시 부른다 —
+wait 는 잠금을 쥐지 않고 아무것도 쓰지 않는다.
+
+**누구의 명령을 기다리나.** 낱말(과 `--any`)은 이 기계의 모든 recoder 명령과 맞춘다 — 다른 세션이 띄운 것도: 두 대상을 맡은 두 에이전트가 저마다 `recoder status` 를 돌리면 한쪽의 `recoder wait status` 가
+남의 것까지 기다린다. `--mine` 은 **이 세션의 명령** — 환경의 `RECODER_CONTAINER_PREFIX` 가 이 명령과 같은 것(컨테이너를 세션별로 가르는 그 접두어, `cli.proc_session` 이 `/proc/<pid>/environ` 에서 읽는다) — 으로
+좁힌다. 설정 `[wait] mine = true`(또는 환경 `RECODER_WAIT_MINE=1`)면 그것이 기본이고 `--all` 이 전부를 본다. 빼놓은 것은 `not waited for (--mine: 1 matching command(s) of another session …)` 로, `--mine` 없이
+남의 것을 기다리면 `[another session]` 표시와 안내로 알린다. `--pid` 는 좁히지 않는다. 둘 다 안 쓸 때는 낱말에 대상 이름을 넣는다(`recoder wait status app_v2`).
 
 ## 12. 근거·한계, 스냅샷, 계약, 금지어 검사
 * 모든 판정·보고 명령은 근거(어떤 바이트/명령/심볼/빌드/기록 비교로 판정했는지)와 한계(가림·근사·범위·툴체인)를 붙인다. 실제 값에서 만든다.
@@ -696,6 +719,8 @@ recoder exec app build_index --heap 64M        # 큰 할당이 있는 함수
   ② 다른 클론(`.constprop`·`.isra`)을 부르는 호출은 인자를 견주지 않는다. ③ 차이가 나면 다른 쓰레기 무늬로 다시 돌려, 같은 자리 같은 사건으로
   남는 것만 `differ`, 아니면 `uninit`. 한쪽 값이 "아무도 안 쓴 값"이면 바로 `uninit`. ④ 끊긴 실행은 끊긴 데까지 같으면 `cut`. ⑤ 인자 수를 모르는
   호출은 첫 워드만 확실한 것으로, 뒤 워드 차이는 `arity`. ⑥ 코드를 자료로 읽는 실행(세계 값이 우연히 코드 주소)은 끊는다.
+* **bool 반환 피호출** — 반환형이 `bool` 로 선언된 피호출(단위의 소스·`protos`·`bool_protos` 의 선언, 형이 있는 디버그 정보; `emulib.bool_results`·`dwarf_bool_results`·`Sigs.isbool`)의 호출에는 0/1 만 답한다:
+  워드 전체 검사(`cmp r0, #0`)와 아래 바이트 검사(`tst r0, #255`)는 0/1 에서 같은 프로그램이고, −1·256 같은 답은 실제 실행에 없는 세계다. `-v` 의 `bool results: …`, 끄기 `--no-bool-returns` / `[exec] bool_returns = false`.
 * **구동기** — 기본은 원형(`[exec] protos` 로 읽은 프로젝트 소스) → 맹글 이름 → 코드가 읽는 인자 워드 수. `(int, char **, void *)` 꼴은 `argc argv ctx`.
   값 전달 구조체는 `v:크기`, 연속 호출·상태 심기·추가 관찰은 훅(예: 키 사건열을 차례로 넣기, 전역 표를 힙 블록으로 심고 끝난 뒤 내용을 관찰에 넣기,
   `poll`·`read` 가 사건을 채우게 하기 — 예전에 따로 짜던 구동기가 하던 일). 함수별 설정은 [config.md](config.md) 의 `[exec]`·`[[exec.func]]`.
@@ -761,6 +786,14 @@ recoder exec app build_index --heap 64M        # 큰 할당이 있는 함수
 전체와 변수별로 그 줄에서 쪼갠 꼴) · `cast`(`(int)x`, `…_cast<int>`, `va_arg(ap, int)`). 치환은 그 줄과 유일해질 때까지의 이웃 줄을 통째로, 파일에서 읽은 바이트 그대로 쓴다(`raw` — 인코딩·줄 끝 변환 없음).
 `--kinds`·`--to width|sign|both|all`·`--alias 이름=형`·`--with 변형[,변형]`(BASE 로 올리고 그 위에서 다시 훑기 — BASE 가 바뀌면 변형을 다시 만든다)·`--emit 파일`(명세로 쓰기)·명세 도우미 `types(대상, 함수)`.
 데이터 모델은 원본 ELF 클래스로 정한다(32비트: `int`=`long`, 64비트: `long`=`long long`). 명세 파일과 함께 주면 명세의 `BASE` 위에서 만들고 명세의 `VARIANTS` 옆에 둔다.
+변형은 편집 글이 아니라 **자리와 열 연산**으로 만든다(`typesweep._render`: 한 줄의 여러 바꿈을 오른쪽부터 넣고, 한 선언의 변수들은 새 선언 글 하나로 — 같은 형의 이웃은 한 선언으로 남는다). 그래서 자리를 묶을 수 있다:
+**`--combine line`** = 변수를 여럿 선언한 소스 줄마다 그 변수들의 형 조합 전부(둘 이상 동시; 줄 전체를 바꾸는 단독 편집끼리는 손으로 못 섞는다), **`--combine K`** = 훑는 자리 전체에서 2~K 개 조합, `--limit` = 변형 수 상한(기본 2000).
+**`--callees [N]`** = 이름 준 함수가 부르는 함수(같은 파일·헤더에 정의된 것, N 단계)의 반환형·매개변수도 자리로 넣는다(`typesweep.callees_of`) — 피호출의 반환형과 인라인된 피호출의 매개변수 형은 호출자 코드의 형이다.
+지켜보는 함수는 이름 준 함수 그대로. 헤더에 정의된 함수는 그 헤더를 넣는 CU 가 전부 C 면 C 로 본다.
+
+**스택 틀 `frame`·`slots`**(`frames.py`, 컴파일 결과의 `frames`, 캐시됨): 지켜보는 함수가 다르면 칸에 `frame 원본/재빌드`(프롤로그 `sub sp` 바이트; 같으면 수 하나)와 `slots N/M`(두 명령열을 꼴로 정렬해 양쪽이 칸을
+쓰는 짝을 모으고, 짝이 지어진 원본 칸 M 개 가운데 주로 다른 오프셋과 짝인 것 N 개 — 틀 차만큼 밀린 것은 제외)이 붙는다. 변형 줄은 기준선 대비 `404→412`·`40→28/140`. 틀이 다르면 지역·임시의 개수가, 틀이 같고 칸이 다르면
+선언·case 몸통·if 갈래의 **순서**가 다르다. 판정에는 넣지 않는다. `recoder cmp <단위> --frames` 가 같은 것을 함수마다 낸다. 읽는 법: [commands.md](commands.md) "스택 틀 읽는 법".
 
 **판정의 두 안전 장치**(모든 변형에, `--types` 가 아니어도): ① **부호 민감 명령**(`signs.py`) — 지켜보는 함수의 부호 있는/없는 조건·`asr`/`lsr`·`sxt`/`uxt`·좁은 적재·`sdiv`/`udiv`·`smull`/`umull`·
 `vcvt` 변환·부호별 런타임 도우미 호출을 다중집합으로 세어 원본 함수와 견준 수가 `sign N`(컴파일 결과의 `signs`, 캐시됨). 거리(`d + bt + pool`)는 줄었는데 이 수가 기준선보다 커진 변형은
@@ -776,6 +809,6 @@ recoder exec app build_index --heap 64M        # 큰 할당이 있는 함수
 
 ## 16. 파일 구성
 `cli.py`(명령), `config.py`(설정 로더), `core.py`(어댑터·컴파일·채점·함수 위치), `fcmp.py`(비교기), `scopes.py`(디버그 스코프 비교 — 인라인 호출 줄·렉시컬 블록·선언 줄·범위), `lint.py`(의미 대조), `emu.py`·`emulib.py`·`execcmp.py`(실행 대조 `exec`), `search.py`(실행기·기준선·
-전체 빌드·백업·작업 풀), `patterns.py` + `knowledge/patterns.toml`(변형과 지식), `variants.py`(손으로 쓴 변형 일괄 시험) + `typesweep.py`(형 바꾸기 변형) + `signs.py`(부호 민감 명령), `probe.py`, `crossport.py`, `audit.py`, `prov.py`, `status.py`,
+전체 빌드·백업·작업 풀), `patterns.py` + `knowledge/patterns.toml`(변형과 지식), `why.py`(차이 분류) + `knowledge/why.toml`(종류별 힌트), `isolate.py`(함수 격리 진단·표시 분기 확률 격자), `variants.py`(손으로 쓴 변형 일괄 시험) + `typesweep.py`(형 바꾸기 변형) + `signs.py`(부호 민감 명령), `probe.py`, `crossport.py`, `audit.py`, `prov.py`, `status.py`,
 `guards.py`(진단 표기 검사·엄격 규칙), `report.py`(근거·한계·JSON), `snapshot.py`, `contracts.py`, `env.py`(빌드 환경 파악), `scrub.py` + `knowledge/scrub_allow.toml`,
 `toolchain/`(플러그인, `containers.py` = 컨테이너 이름·정리), `tools/`(linepad·linetable·numsyms·funcorder·expectpatch), `mcp/`(MCP 서버), `selftest.py` + `tests/`(+ `tests/fixtures/demo`). 예제 프로젝트는 저장소의 `examples/demo`.

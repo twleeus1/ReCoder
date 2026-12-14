@@ -199,6 +199,67 @@ def run(argv, **kw):
     if r.returncode >= 125 or r.returncode < 0: remove([name])
     return r
 
+# ---------------------------------------------------------------- a container that stays: many commands, one start
+KEEP_ENV = 'RECODER_KEEP_CONTAINERS'       # a directory: set by a command that compiles many times; a container that stays is noted there by its name
+KEEP_IDLE = 60                             # seconds: a container that stays ends by itself when nothing was run in it for one to two of these
+_STAY = 'wineserver -p 2>/dev/null; while :; do sleep %d; [ -e /tmp/.recoder-used ] || exit 0; rm -f /tmp/.recoder-used; done'
+_kept = {}                                 # (process, options, image) -> name
+
+def keep_dir():
+    """The directory of KEEP_ENV when containers are to stay (and docker is there), else None."""
+    d = os.environ.get(KEEP_ENV)
+    return d if d and os.path.isdir(d) and real_docker() else None
+
+def _start_kept(opts, image, wine):
+    a, name = named([real_docker(), 'run', '-d', '--rm'] + list(opts) + [image, 'sh', '-c', (_STAY if wine else _STAY.split('; ', 1)[1]) % KEEP_IDLE]); _mark()
+    try: r = subprocess.run(a, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, timeout=120)
+    except BaseException:
+        remove([name]); raise
+    if r.returncode: remove([name]); return None, r
+    d = keep_dir()
+    if d:
+        try:
+            with open(os.path.join(d, '%d.%s' % (os.getpid(), name)), 'w') as f: f.write(name)
+        except OSError: pass
+    return name, r
+
+def run_kept(opts, image, argv, user=None, workdir=None, env=(), wine=False, **kw):
+    """Run a command in a container of this process that stays (started on first use with `docker run -d --rm <opts> <image>`,
+    named like every other container): `docker exec` instead of `docker run` - no container is made per command (a start
+    costs a quarter of a second alone and three times that when a dozen are started at once; an exec costs a twentieth).
+    opts = the options of the run (mounts, user, working directory, environment); the exec gets user / workdir / env again.
+    The container ends by itself when it stays unused (KEEP_IDLE), is removed with the session like any other, and by name
+    by remove_kept(). wine: a wine server is left running in it. -> what subprocess.run gives (kw as there)."""
+    key = (os.getpid(), tuple(opts), image); real = real_docker(); r = None
+    for attempt in (0, 1):
+        name = _kept.get(key)
+        if name is None:
+            name, r0 = _start_kept(opts, image, wine)
+            if name is None: return r0
+            _kept[key] = name
+        a = [real, 'exec'] + (['-u', user] if user else []) + (['-w', workdir] if workdir else [])
+        for e in env: a += ['-e', e]
+        a += [name, 'sh', '-c', ': > /tmp/.recoder-used; exec "$@"', 'sh'] + list(argv)
+        r = subprocess.run(a, **kw)
+        err = r.stderr if isinstance(r.stderr, str) else (r.stderr or b'').decode('latin-1', 'replace')
+        if attempt == 0 and r.returncode in (1, 125, 126, 137) and ('is not running' in err or 'No such container' in err): _kept.pop(key, None); continue      # it ended in the meantime: once more with a new one
+        return r
+    return r
+
+def remove_kept(d):
+    """Remove the containers that were noted in directory d (and the notes). -> names"""
+    names = []
+    try: fs = os.listdir(d)
+    except OSError: return names
+    for f in fs:
+        try:
+            with open(os.path.join(d, f)) as h: names.append(h.read().strip())
+            os.unlink(os.path.join(d, f))
+        except OSError: pass
+    names = [n for n in names if name_re().match(n)]
+    remove(names)
+    return names
+
 def listing(pfx=None, session=None):
     """Containers this scheme named with a prefix -> [dict(name, state, status, image, session, owner (pid), alive (is the owner still
     running), mounts)], or None when docker is not there / does not answer."""

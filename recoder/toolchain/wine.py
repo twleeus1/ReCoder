@@ -29,6 +29,12 @@ class WineDocker(_Flat):
         for v in self.volumes: d += ['-v', v]
         return d + ['-v', '%s:%s' % (w, self.mount), '-w', self.mount, self.image, 'wine', self.exe.replace('{tool}', tool)] + rest
     def run(self, T, w, cmd):
+        if containers.keep_dir():                                      # a command that compiles many times: the container of this process and work directory stays, and a wine server in it (docker exec)
+            a = shlex.split(cmd); user = '%d:%d' % (os.getuid(), os.getgid()); env = ['%s=%s' % kv for kv in self.env.items()]; opts = ['--user', user]
+            for e in env: opts += ['-e', e]
+            for v in self.volumes: opts += ['-v', v]
+            return containers.run_kept(opts + ['-v', '%s:%s' % (w, self.mount), '-w', self.mount], self.image, ['wine', self.exe.replace('{tool}', a[0])] + a[1:], user=user, workdir=self.mount, env=env, wine=True,
+                                       cwd=w, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)
         return containers.run(self.argv(T, w, cmd), cwd=w, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL)      # (a named container - containers.py)
     def describe(self):
         d = Toolchain.describe(self); d['image'] = self.image; d['exe'] = self.exe; return d

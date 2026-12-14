@@ -15,7 +15,7 @@ from .. import fcmp, lint, srctext, guards, scrub
 from .. import patterns as PT
 from . import demo
 
-TITLE = 'public fixture tests (comparer grades · diff line counts and branch targets · lint findings · lint path facts · lint value tracking · lint 64-bit compares · lint value sources · lint branch edges and traps · lint argument words · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene · scope trees of the debug information)'
+TITLE = 'public fixture tests (comparer grades · diff line counts and branch targets · lint findings · lint path facts · lint value tracking · lint 64-bit compares · lint value sources · lint branch edges and traps · lint argument words · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene · scope trees of the debug information · block order of real bbro dumps · entry order of .debug_info and early order)'
 ELF = demo.fix('demo.elf')
 
 def _grades(o):
@@ -568,7 +568,7 @@ def f22_scope_trees():
         r = scopes.compare(SCOPES + '/' + o, SCOPES + '/scopes_wip.o', cache=False); F = r['funcs']
         assert {n: (d['grade'], d['calls'], d['blocks'], d['decls'], d['kinds']) for n, d in F.items()} == want and r['paired'] == 6 and 'same' not in F, (o, F)
         assert all(d['extents'] == 0 and len(d['dig']) == 8 for d in F.values())
-        assert F['call_line']['detail'] == ['call line   twice  original scopes.c:36 | rebuilt scopes.c:34'], F['call_line']['detail']
+        assert F['call_line']['detail'] == ['call line   twice +0x8  original scopes.c:36 | rebuilt scopes.c:34'] and F['call_line']['by'] == 'offset', F['call_line']['detail']      # (the same bytes: paired - and counted - by offset)
         assert F['call_order']['detail'] == ['call order  original: twice:43 pick:43 twice:19 | rebuilt: pick:43 twice:19 twice:43', 'call moved  twice @scopes.c:43  original: call site 1 of 3 | rebuilt: 3 of 3'], F['call_order']['detail']
         assert F['inline_only']['detail'] == ['- twice @scopes.c:58  (the original alone has it)'] and F['decl_line']['detail'] == ['declared    moved  original scopes.c:24 | rebuilt scopes.c:22']
         assert F['extra_block']['detail'][0].startswith('lexical block  in the scope of the function: original 0 | rebuilt 1') and 'without a prototype' in F['extra_block']['detail'][0]
@@ -599,8 +599,336 @@ def f22_scope_trees():
         for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
         if b'\0' in b[:8192]: assert set(re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t)) <= {'/src/scopes'} and len(b) < 8192, (f, len(b))
 
+CASES = os.path.join(os.path.dirname(demo.FIX), 'cases')
+
+def f23_jump_tables():
+    """The jump tables of a function (fixtures/cases: cases.c compiled as it is - linked and relocatable - and as a restoration
+    that differs in one way per function, with -g1): which case value leads to which body, what the body does, the source lines
+    it stands on - and from the lines the order the case bodies are written in. `order` has every body at its case and the
+    bodies of case 0 and case 1,2 written the other way round: the source order differs, the values and the content agree.
+    `labels` has two case labels exchanged: the content of the two bodies is exchanged (another program). `same` agrees,
+    `plain` (two cases: compares) has no table. Without the line tables the bodies are paired by content alone."""
+    from .. import switches as SW
+    for o in ('cases.elf', 'cases_orig.o'):
+        r = SW.compare(CASES + '/' + o, CASES + '/cases_wip.o', cache=False)
+        assert set(r) == {'same', 'order', 'labels'} and all(len(T) == 1 for T in r.values()), (o, sorted(r))
+        d = r['order'][0]; B = {x['label']: x for x in d['bodies']}
+        assert d['flags'] == ['order'] and d['n'] == [6, 6] and d['low'] == [0, 0] and set(B) == {'0', '1,2', '3', '4', '5', 'default'} and d['at'][0] == d['at'][1], (o, d['flags'], sorted(B))
+        assert d['order']['orig'][:3] == ['1,2', '0', '3'] and d['order']['rebuilt'][:3] == ['0', '1,2', '3'] and not d['order']['same'] and d['order']['file'] == ['cases.c', 'cases.c'] and d['layout']['same'], d['order']
+        assert B['0']['orig']['lines'][0] > B['1,2']['orig']['lines'][0] and B['0']['rebuilt']['lines'][0] < B['1,2']['rebuilt']['lines'][0] and B['3']['orig']['lines'] == B['3']['rebuilt']['lines']
+        assert B['0']['sim'] == 1.0 and '#101' in B['0']['orig']['content'] and '#201' in B['1,2']['rebuilt']['content'] and any(c.startswith('note()') for c in B['0']['orig']['content']) and not any(x.get('content_of') or x.get('rlabel') for x in d['bodies'])
+        assert B['0']['orig']['at'] == B['0']['rebuilt']['at'] and B['default']['default'] and B['1,2']['values'] == [1, 2]                                    # (the layout is the same here: the compiler sorts these bodies by value)
+        assert 'SOURCE ORDER differs: the case bodies of the original stand in the order 1,2 → 0 → 3 → 4 → 5 → default, those of the rebuild 0 → 1,2 → 3 → 4 → 5 → default' in d['text'], d['text']
+        e = r['labels'][0]; L = {x['label']: x for x in e['bodies']}
+        assert 'content' in e['flags'] and L['0']['content_of'] == '1' and L['1']['content_of'] == '0' and not L['2'].get('content_of') and L['0']['sim'] < 0.6, (o, e['flags'], L['0'])
+        assert 'CONTENT: case 0 of the rebuild has the content of case 1 of the original; case 1 of the rebuild has the content of case 0 of the original - the case labels are exchanged (another program)' in e['text']
+        g = r['same'][0]; assert g['flags'] == [] and g['order']['same'] and g['order']['orig'] == ['0', '1', '2', '3', '4', '5', 'default'] and g['text'].startswith('source order as in the original (0 → 1 → 2')
+        T = '\n'.join(SW.fmt(r['order'])); assert 'switch 1    at +0x8 | +0x8 (original | rebuilt): values 0..5, 6 bodies, lines of cases.c' in T and 'first lines, original: 1,2@' in T and 'first lines, rebuilt:  0@' in T, T
+        assert SW.brief(r['order']) == 'tables 1 (source order differs)' and 'another order in the source in 2: labels, order' in SW.summary(r) and 'exchanged in 1: labels' in SW.summary(r)
+        res = fcmp.compare_obj(CASES + '/' + o, CASES + '/cases_wip.o'); SW.attach(CASES + '/' + o, CASES + '/cases_wip.o', res, cache=False)
+        by = {x['name']: x for x in res['funcs']}; assert 'cases' in by['order'] and 'cases' not in by['plain'] and by['same']['grade'] == 'match', sorted(by)
+        t = fcmp.fmt(res, only_bad=True, cases=True); assert '{tables 1 (source order differs)}' in t and 'SOURCE ORDER differs' in t and '\nsame ' not in t and '{tables' not in fcmp.fmt(res), t
+        n = SW.compare(CASES + '/' + o, CASES + '/cases_wip.o', cache=False, lines=False)                                                                     # without line tables: values and content, no source order
+        assert n['order'][0]['order'] is None and n['order'][0]['flags'] == [] and 'no line table to read the source order from' in n['order'][0]['text'] and 'content' in n['labels'][0]['flags'] and 'order' not in n['labels'][0]['flags']
+        assert SW.compare(CASES + '/' + o, CASES + '/cases_orig.o', cache=False)['order'][0]['flags'] == []                                                      # the original against its own object
+    X = fcmp.load(CASES + '/cases.elf'); S = SW.Side(X, X.funcs['order'][0], X); tb = S.tables[0]                                                              # the table itself: `cmp r0, #5 ; ldrls pc, [pc, r0, lsl #2]`
+    assert (tb['n'], tb['low'], tb['reg'], len(set(tb['entries']))) == (6, 0, 0, 5) and tb['default'] is not None and tb['entries'][1] == tb['entries'][2]
+    Bd = SW.bodies(S.F, tb, S.S, S.at); assert [SW.label(b) for b in Bd] == ['0', '1,2', '3', '4', '5', 'default'] and all(b['ins'] and not b['from'] for b in Bd[:5])
+    assert not SW.Side(X, X.funcs['plain'][0], X).tables and not [f for f in os.listdir(CASES) if f.endswith('.lt.elf')]                                      # (the temporary link of the line table is removed again)
+    for f in sorted(os.listdir(CASES)):                                                                                             # hygiene: the only path inside is the directory the fixture was compiled in
+        b = open(CASES + '/' + f, 'rb').read(); t = scrub.binary_text(b, CASES + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert set(re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t)) <= {'/src/cases'} and len(b) < 8192, (f, len(b))
+
+FRAMES = os.path.join(os.path.dirname(demo.FIX), 'frames')
+
+def f24_tables_one_side_and_the_value_outside():
+    """Two readings of a jump table (fixtures/frames: frames.c as ARM and as Thumb-2 code, original and restoration).
+    `pretest` tests one value in front of its switch - `cmp r4, #153 ; ... ; beq L ; sub r4, r4, #150 ; cmp r4, #6 ; ldrls pc` -:
+    that branch is no bound check; a value outside the table goes where the conditional jump falls through to (`b default` behind
+    it; in Thumb the `bhi` between the bound compare and tbb), and the tested value 153 has the body of the default as the source
+    says. `onesided` is a switch on one side and two compares on the other: the table of the one side is told with its bodies,
+    as text too."""
+    from .. import switches as SW
+    for o, w in (('frames.elf', 'frames_wip.o'), ('frames_orig.o', 'frames_wip.o'), ('frames_t_orig.o', 'frames_t_wip.o')):
+        X = fcmp.load(FRAMES + '/' + o); S = SW.Side(X, X.funcs['pretest'][0], X); tb, = S.tables; pre = [I for I in S.F.ins[:tb['_i']] if I.flow and I.flow[0] == 'br' and I.flow[2]]
+        assert (tb['n'], tb['low']) == (7, 150) and pre and tb['default'] is not None and tb['default'] != SW._final(S.F, S.at, pre[0].flow[1]), (o, tb['n'], tb['low'], tb['default'])     # (not where the test of 153 goes)
+        assert tb['entries'][3] == tb['default'] and [SW.label(b) for b in SW.bodies(S.F, tb, S.S, S.at)] == ['150', '151', '152', '153+default', '154', '155', '156'], (o, [SW.label(b) for b in SW.bodies(S.F, tb, S.S, S.at)])
+        r = SW.compare(FRAMES + '/' + o, FRAMES + '/' + w, cache=False); assert set(r) == {'pretest', 'onesided'}, (o, sorted(r))
+        d, = r['pretest']; assert d['flags'] == [] and d['low'] == [150, 150] and [x['label'] for x in d['bodies']] == ['150', '151', '152', '153+default', '154', '155', '156'] and not any(x.get('rlabel') for x in d['bodies']), (o, d['flags'], [x['label'] for x in d['bodies']])
+        assert 'values 150..156, 7 bodies' in SW.fmt(r['pretest'])[0] and d['order']['same'], SW.fmt(r['pretest'])[0]
+        e, = r['onesided']; L = SW.fmt(r['onesided'], full=False)
+        assert e['flags'] == ['original only'] and e['at'][1] is None and len(e['bodies']) == 7 and all('orig' in x and 'rebuilt' not in x for x in e['bodies']) and 'the original alone has this table' in e['text'], (o, e['flags'])
+        assert len(L) == 8 and all(' | -' in l for l in L[1:]) and 'case 0' in L[1] and L[-1].lstrip().startswith('default') and SW.brief(r['onesided']) == 'tables 1 (original only)', L
+        b = SW.compare(FRAMES + '/' + w, FRAMES + '/' + w.replace('wip', 'orig'), cache=False) if o.endswith('.o') else None                    # the other way round: the table is the rebuild's alone
+        if b: f, = b['onesided']; M = SW.fmt(b['onesided']); assert f['flags'] == ['rebuilt only'] and all('rebuilt' in x and 'orig' not in x for x in f['bodies']) and all('- | +0x' in l for l in M[1:]), M
+        res = fcmp.compare_obj(FRAMES + '/' + o, FRAMES + '/' + w); SW.attach(FRAMES + '/' + o, FRAMES + '/' + w, res, cache=False)
+        t = fcmp.fmt(res, only_bad=True, cases=True); assert '{tables 1 (original only)}' in t and 'a table the original alone has in 1: onesided' in SW.summary(r), t                    # (the text of a whole object: it raised KeyError)
+
+def f25_stack_frames():
+    """The stack frame of a function against the original's (frames.py; fixtures/frames as ARM and Thumb-2 code): `swapped` has
+    two locals of one size declared the other way round - the frame is the same, the slots are exchanged; `larger` has one local
+    more - the frame is larger, and what moved with it is no slot that differs; `steady` differs in a constant - the same frame
+    and slots; `byvalue` takes a structure by value - the `sub sp` in front of the pushes is the area of the argument
+    registers, not the locals."""
+    from .. import frames as FR
+    for o, w in (('frames.elf', 'frames_wip.o'), ('frames_orig.o', 'frames_wip.o'), ('frames_t_orig.o', 'frames_t_wip.o')):
+        res = fcmp.compare_obj(FRAMES + '/' + o, FRAMES + '/' + w); fr = FR.attach(FRAMES + '/' + o, FRAMES + '/' + w, res); by = {x['name']: x for x in res['funcs']}
+        assert set(fr) == {'swapped', 'larger', 'steady', 'byvalue', 'pretest', 'onesided'} and by['swapped']['frame'] is fr['swapped'], (o, sorted(fr))
+        s = fr['swapped']; assert s['frame'] == [64, 64] and s['push'][0] == s['push'][1] and s['slots'] == 4 and s['of'] == 6 and s['pairs'][0][:2] == [4, 36] and [44, 12] in [p[:2] for p in s['pairs']], (o, s)
+        assert FR.brief(s) == 'frame 64 slots 4/6' and FR.lines(s)[0] == 'sp+4 → sp+36 (2 of 2 uses)', (FR.brief(s), FR.lines(s))
+        l = fr['larger']; assert l['frame'] == [32, 56] and l['slots'] == 0 and l['unpaired'] == [0, 1] and FR.brief(l) == 'frame 32/56', (o, l)                 # 24 bytes more: `a` moved with the frame
+        assert fr['steady'] == dict(frame=[32, 32], push=fr['steady']['push'], slots=0, of=2, pairs=[], unpaired=[0, 0]) and FR.brief(fr['steady']) == 'frame 32', fr['steady']
+        O = fcmp.load(FRAMES + '/' + o); rd = FR.read(O.body(O.funcs['byvalue'][0])); assert (rd['frame'], rd['args']) == (32, 16) and rd['push'] >= 8 and fr['byvalue']['frame'] == [32, 32] and fr['byvalue']['slots'] == 0, (o, rd['frame'], rd['push'], rd['args'])
+        assert FR.read(O.body(O.funcs['pretest'][0]))['frame'] == 0 and fr['onesided']['frame'] == [8, 0]
+        t = fcmp.fmt(res, frames=True); assert '[frame 64 slots 4/6]' in t and 'slots (original → rebuild): sp+4 → sp+36 (2 of 2 uses)' in t and '[frame 32/56]' in t and '[frame' not in fcmp.fmt(res), t
+        st = FR.state(FRAMES + '/' + o, FRAMES + '/' + w, {'swapped': (O.funcs['swapped'][0], by['swapped']['si']), 'gone': (None, None)}); assert st['swapped'] == s and st['gone'] is None
+    same = fcmp.compare_obj(FRAMES + '/frames.elf', FRAMES + '/frames_orig.o'); assert FR.attach(FRAMES + '/frames.elf', FRAMES + '/frames_orig.o', same) == {}                     # (a matching function has the frame of the original)
+    from .. import emulib
+    dw = emulib.dwarf_bool_results(FRAMES + '/boolret.o'); assert dw == {'_Z8is_readyi', '_Z7is_flagi', '_ZNK3Box4fullEv', '_ZN3Box3anyEi'}, sorted(dw)                           # bool by the debug information: through the typedef too; not int, unsigned char, bool *
+    assert emulib.dwarf_bool_results(FRAMES + '/frames_orig.o') == frozenset() and emulib.dwarf_bool_results(FRAMES + '/nowhere.o') == frozenset()                               # (-g1: no types)
+    sg = emulib.Sigs(FRAMES + '/boolret.o', False); assert sg.isbool('_Z7is_flagi') and sg.isbool('_ZN3Box3anyEi') and not sg.isbool('_Z5counti') and not sg.isbool('_Z3lowi')
+    b = emulib.bool_results(open(FRAMES + '/boolret.cpp').read()); assert b['is_ready'] == {True} and b['Box::full'] == {True} and b['count'] == {False} and b['is_flag'] == {False} and b['where'] == {False}, b
+    for f in sorted(os.listdir(FRAMES)):                                                                                            # hygiene: the only path inside is the directory the fixture was compiled in
+        b = open(FRAMES + '/' + f, 'rb').read(); t = scrub.binary_text(b, FRAMES + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert set(re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t)) <= {'/src/frames'} and len(b) < 8192, (f, len(b))
+
+WHY = os.path.join(os.path.dirname(demo.FIX), 'why')
+
+def f26_kinds_of_difference():
+    """`recoder why` (why.py; fixtures/why: one function per kind, linked and relocatable original): the same instructions with
+    two registers exchanged are `regs` with one consistent renaming, two locals at exchanged sp offsets `slots` with the same
+    frame, blocks in another order with the branch inverted `layout`, stores in another order inside a block `order`, a
+    conditional instruction against a branch `ifconv` (the side that executes conditionally is named - ARM and a Thumb `it`
+    block), a clean-up tail the original has twice and the restoration once `tail`, another constant `const`, a static object
+    reached at another offset from its anchor (the data in between is larger in the restoration) `data`, a test only the
+    original has `struct` with the place of the first difference; a function that matches is not listed. The hints come from the
+    packaged file, a project file is read in front of it, and a hint with `when` is given only for a result that has the tag.
+    Calls one side has more of: where every path still sets its own arguments and one call serves them all the verdict is
+    `merged tails - same calls`, where a string the calls are given is nowhere on the other side `calls missing`; a callee one
+    side does not call at all is another inlining decision. An address far from any symbol (the base `table - 32`, which lies in
+    other data) is the same place when both sides use it with the same displacement into the same object; the low half of an
+    address made in one register and copied, and a pair with a call in between, are read as addresses in a linked file. The
+    stretches that differ are listed by size, and the first difference is said to be possibly a consequence."""
+    from .. import why
+    want0 = dict(k_regs='regs', k_slots='slots', k_layout='layout', k_order='order', k_ifconv='ifconv', k_it='ifconv', k_tail='tail', k_const='const', k_struct='struct', k_data='data', k_merged='tail', k_missing='tail', k_copy='const', k_far='const')
+    H = why.load_hints(extra=[])
+    assert set(why.KINDS) <= set(H) and all(H[k]['hints'] and H[k]['title'] and H[k]['means'] for k in why.KINDS if k != 'sign'), sorted(H)
+    for o in ('why.elf', 'why_orig.o'):
+        rows = why.explain(WHY + '/' + o, WHY + '/why_wip.o'); by = {r['name']: r for r in rows}
+        want = {k: v for k, v in want0.items() if not (k == 'k_far' and o == 'why_orig.o')}          # (two relocatable objects name the place the same way: the comparer has no difference there)
+        assert {n: r['kind'] for n, r in by.items()} == want, (o, {n: r['kind'] for n, r in by.items()})
+        for n in ('k_regs', 'k_slots', 'k_layout', 'k_order', 'k_ifconv', 'k_it', 'k_const', 'k_struct', 'k_data'): assert by[n]['pure'] and len(by[n]['kinds']) == 1, (o, n, by[n]['kinds'])
+        r = by['k_regs']; assert 'reg-permutation' in r['tags'] and sorted(x[:2] for x in r['subs']) == [['r4', 'r5'], ['r5', 'r4']] and r['counts']['reg'] == 6 and r['counts']['same'] == 4, (o, r['subs'], r['counts'])
+        r = by['k_slots']; assert 'slot-swap' in r['tags'] and r['frame']['frame'] == [16, 16] and r['counts']['slot'] == 5 and r['counts']['reg'] == 0, (o, r['tags'], r['frame'], r['counts'])
+        r = by['k_layout']; assert r['counts']['moved_blocks'] == 5 and r['counts']['inverted'] == 1 and r['inverted'][0]['original'] == 'bne' and r['inverted'][0]['rebuilt'] == 'beq' and r['first']['at'] == 12, (o, r['counts'], r['inverted'], r['first'])
+        r = by['k_order']; assert 'store-order' in r['tags'] and r['counts']['moved_inside'] >= 1 and r['counts']['moved_blocks'] == 0, (o, r['counts'])
+        r = by['k_ifconv']; assert 'ifconv-original' in r['tags'] and r['groups_only']['original'][0]['text'].startswith('moveq r4') and not r['groups_only']['rebuilt'] and r['dsize'] == 4, (o, r['groups_only'])
+        r = by['k_it']; assert 'ifconv-rebuilt' in r['tags'] and r['thumb'] and r['groups_only']['rebuilt'][0]['form'] == 'itt' and r['groups_only']['rebuilt'][0]['cc'] == 'hi' and r['groups_only']['rebuilt'][0]['at'] == 8, (o, r['groups_only'])
+        assert any('the original has a branch `bls`' in l for l in r['detail']['ifconv']) and 'struct' not in r['detail'], r['detail']
+        r = by['k_tail']; assert r['calls'] == {'done': [2, 1], 'note': [2, 1]} and r['tails'][0]['n'] == 6 and (r['tails'][0]['orig'], r['tails'][0]['rebuilt']) == (2, 1) and 'tail-fewer' in r['tags'] and 'calls-differ' in r['tags'] and r['dsize'] == -20, (o, r['calls'], r['tails'], r['tags'])
+        r = by['k_const']; assert any('#0x64' in l and '#0x60' in l for l in r['detail']['const']), r['detail']
+        r = by['k_data']; assert r['counts']['data'] == 2 and r['counts']['const'] == 0 and any('(d_object)' in l for l in r['detail']['data']) and r['first']['what'].startswith('the same static object'), (o, r['counts'], r['detail'])
+        r = by['k_struct']; assert r['first']['at'] == 8 and r['first']['original'].startswith('rsb') and r['first']['what'] == 'only the original has it' and r['counts']['only_original'] == {'other': 1, 'compare': 1, 'branch': 1}, (o, r['first'], r['counts'])
+        # calls one side has more of: merged tails / calls missing
+        r = by['k_merged']; assert r['tail_verdict'] == 'merged' and 'tail-merged' in r['tags'] and r['calls'] == {'note': [2, 1]} and r['tail_lost'] is None, (o, r['tail_verdict'], r['tags'], r['calls'])
+        r = by['k_missing']; assert r['tail_verdict'] == 'missing' and 'calls-missing' in r['tags'] and r['tail_lost']['strings'] == ['path four'] and r['tail_lost']['side'] == 'original', (o, r['tail_verdict'], r['tail_lost'])
+        assert by['k_tail']['tail_verdict'] == 'merged' and by['k_struct']['tail_verdict'] is None and 'tail-merged' not in by['k_struct']['tags']
+        assert why.tail_verdict([], [], {'f': [0, 1], 'g': [3, 2]}) == ('inlined', dict(callees=['f'])) and why.tail_verdict([], [], {}) == (None, {})
+        # an address far from any symbol; the halves of an address apart
+        if 'k_far' in by: r = by['k_far']; assert r['counts']['same'] == 6 and r['counts']['const'] == 0 and 'const' not in r['detail'] and not r['counts']['only_original'] and not r['counts']['only_rebuilt'], (o, r['counts'], r['detail'])
+        r = by['k_copy']; assert r['counts']['same'] == 11 and r['counts']['const'] == 1 and not r['counts']['only_original'] and not r['counts']['only_rebuilt'] and '[r1, #4]' in r['detail']['const'][0], (o, r['counts'], r['detail'])
+        # the stretches that differ
+        for n, r in by.items(): assert r['nspans'] == len(r['spans']) >= (0 if n == 'k_far' else 1) and all(z['end'] > z['at'] and z['n'] >= 1 for z in r['spans']), (o, n, r['spans'])
+        z = by['k_struct']['spans'][0]; assert (z['at'], z['hard'], z['only_original'], z['regs']) == (8, 3, 3, 0) and why.span_text(z).startswith('+0x8..+0x14: 3 instruction(s) - 3 only the original; begins `rsb r3, r4, #0`'), (o, z, why.span_text(z))
+        two = dict(by['k_struct'], nspans=2, spans=[z, dict(z, at=40, end=44, n=1, hard=0, only_original=0, regs=1, text='mov r0, r1')])
+        t2 = '\n'.join(why.fmt(two, H)); assert 'largest stretches that differ (2 in all; the first difference in address order can be the consequence of a later one' in t2 and 'another register / sp offset' not in t2 and 'largest stretches' not in '\n'.join(why.fmt(by['k_struct'], H)), t2
+        assert 'k_same' not in by and why.explain(WHY + '/' + o, WHY + '/why_wip.o', ['k_same'])[0]['kind'] == 'match'
+        t = '\n'.join(l for r in rows for l in why.fmt(r, H)); tb = '\n'.join(why.table(rows, H))
+        for k in ('kind: register allocation - nothing else', 'one consistent renaming explains them: r4->r5, r5->r4', 'kind: if-conversion', 'only the rebuild: +0x8 `itt hi; movhi r3, #0; strhi r3, [r1, #4]`',
+                  'x2 in the original, x1 in the rebuild', 'first difference: +0x8  original `rsb r3, r4, #0` - only the original has it', 'try [layout] isolate --grid:'): assert k in t, (o, k, t)
+        for k in ('== register allocation (1)', '== block layout (1)', '== if-conversion (2)', '== shared tails / calls (3)', '== static data layout (1)', '== structure (1)', 'regs (only)  [reg-permutation]', 'tail (calls missing) (only)  [calls-differ calls-missing]', 'tail (merged tails - same calls, likely the same behaviour) 86% + layout 14%'): assert k in tb, (o, k, tb)
+        for k in ('kind: shared tails / calls (calls missing) - nothing else', 'kind: shared tails / calls (merged tails - same calls, likely the same behaviour)', "calls missing: the original gives its calls strings the other side has nowhere ('path four')", 'try [tail] exec:'): assert k in t, (o, k, t)
+        hk = [x for x in why.hints_for(by['k_ifconv'], H, 9)]; assert any('the original converts and the rebuild does not' in x[2] for x in hk) and not any('the rebuild converts and the original does not' in x[2] for x in hk), hk
+    from .. import isolate as IS                                                                                               # the reason `recoder isolate` gives when a level does not give the reference back (reference | level)
+    wd = {f: IS._why_differs(WHY + '/why_orig.o', WHY + '/why_wip.o', f) for f in ('k_order', 'k_regs', 'k_struct', 'k_tail', 'k_same')}
+    assert wd['k_order'].startswith('the code differs (order (only)); first at +0x14 `str r3, [r0, #8]` - stands elsewhere in this level (+0x8); this level has `add r0, r0, r1` at that place') and not any(re.search(r'`([^`]+)` \| `\1`', x) for x in wd.values()), wd
+    assert '`mov r4, r0` | `mov r5, r0` - another register / sp offset' in wd['k_regs'] and 'only the reference has it' in wd['k_struct'] and wd['k_same'] == 'the same bytes' and 'inlining' not in wd['k_tail'] and 'tail (merged tails' in wd['k_tail'], wd
+    same = why.explain(WHY + '/why.elf', WHY + '/why_orig.o'); assert same == [], same                                       # the original against itself: nothing differs
+    O = fcmp.load(WHY + '/why.elf'); tx = [x.text for x in why.decode(O.body(O.funcs['k_copy'][0]), O)]                        # a linked file: no relocation says what a movw / movt builds
+    for k in ("movw r2, #:lower16:'the first path'", "movt r3, #:upper16:'the first path'", "movw r6, #:lower16:'the second path'", "movt r6, #:upper16:'the second path'"): assert k in tx, (k, tx)
+    r = why.explain(ORDER + '/order.elf', ORDER + '/order_wip.o'); by = {x['name']: x for x in r}                           # the fixtures of cmp -d: pool order, equal blocks exchanged, alignment only
+    assert by['pool_order']['kind'] == 'pool' and by['swap_cold']['kind'] == 'layout' and 'equal-blocks' in by['swap_cold']['tags'] and by['pad_only']['kind'] == 'align' and by['grow']['kind'] == 'struct', {n: x['kind'] for n, x in by.items()}
+    # a project file: its hints stand in front of the packaged ones, its title replaces the packaged one
+    import tempfile
+    with tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False) as f:
+        f.write('[kind.regs]\ntitle = "registers (project)"\n[[kind.regs.hint]]\nref = "(7)"\ntext = "the note of the project"\n[[kind.regs.hint]]\nref = "(8)"\ntext = "only for a mixed one"\nwhen = "reg-mixed"\n'); pf = f.name
+    try:
+        HP = why.load_hints(extra=[pf]); rr = why.explain(WHY + '/why.elf', WHY + '/why_wip.o', ['k_regs'])[0]
+        assert HP['regs']['title'] == 'registers (project)' and HP['regs']['hints'][0]['ref'] == '(7)' and len(HP['regs']['hints']) == len(H['regs']['hints']) + 2
+        hk = why.hints_for(rr, HP, 9); assert ('regs', '(7)', 'the note of the project') in hk and not any(x[1] == '(8)' for x in hk), hk
+    finally: os.unlink(pf)
+    # the size balance of a unit and the room behind it
+    S = why.sizes([dict(name='a', osize=10, rsize=14), dict(name='b', osize=20, rsize=12), dict(name='c', osize=8, rsize=8)]); assert S['net'] == -4 and S['larger'] == [['a', 4]] and S['smaller'] == [['b', -8]] and S['room'] is None, S
+    S['room'] = dict(gap=0, ogap=0, align=4, shift=0, next='x'); L = why.size_lines(dict(name='b', dsize=-8), S)
+    assert any('matching this function alone (+8 B) moves what follows the unit' in l and 'a +4' in l for l in L), L
+    for f in sorted(os.listdir(WHY)):                                                                                       # hygiene as for the other fixtures
+        b = open(WHY + '/' + f, 'rb').read(); t = scrub.binary_text(b, WHY + '/' + f) if b'\0' in b[:8192] else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if b'\0' in b[:8192]: assert not re.findall(r'/[A-Za-z0-9_][A-Za-z0-9_.-]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]+)+', t) and len(b) < 8192, f
+
+BBRO = os.path.join(os.path.dirname(demo.FIX), 'bbro')
+
+def f27_block_order_of_real_dumps():
+    """The block order simulator on dumps a compiler really wrote (fixtures/bbro: bbro.c - loops, a switch, calls, branches of
+    even odds - compiled with -O3 -fdump-rtl-bbro-details-blocks by GCC 4.9 as ARM code and by GCC 5 as Thumb-2 code, as it is
+    and with -DVAR, which marks some branches likely / rare; of each dump the part `recoder bbro` reads). Replay: every
+    function of the four dumps comes out in the order the compiler gave it, with the compiler's log line by line and without
+    learning - the copies it made at trace ends included. Against: the graph of the plain compile with the block frequencies
+    and edge probabilities of the -DVAR compile gives the order of the -DVAR compile; in poll_loop that is another order than
+    the plain one (the rare arm moves behind the others). The sizes the logs name show the length a jump is counted with: 2
+    bytes in Thumb and in ARM code alike (an ARM block of two insns and a jump is `size = 10`)."""
+    import gzip, shutil, tempfile
+    from .. import bbro as BB
+    d_ = tempfile.mkdtemp(prefix='recoder_bbro_'); P = {}
+    try:
+        for n in ('base49', 'var49', 'base5', 'var5'):
+            os.makedirs(d_ + '/' + n); P[n] = d_ + '/' + n + '/bbro.c.254r.bbro'
+            with gzip.open(BBRO + '/%s.bbro.gz' % n, 'rb') as f, open(P[n], 'wb') as g: shutil.copyfileobj(f, g)
+            assert BB.functions(P[n]) == ['scan', 'pick', 'poll_loop'] and BB.is5(P[n]), n
+            for s, nb in (('scan', 19 if n.endswith('49') else 21), ('pick', 10), ('poll_loop', 18)):
+                r = BB.replay(P[n], s); g = BB.graph(P[n], s, learned=False)
+                assert r['same'] and r['blocks'] == nb and BB.logdiff(g) is None and g.gcc == 5 and g.ujl == 2 and g.thumb == n.endswith('5') and not g.unlikely and not g.early_copy, (n, s, r['same'], r['blocks'], BB.logdiff(g))
+            g = BB.graph(P[n], 'pick'); assert g.learned and not g.nocf and not g.nodup and g.dupins == {11: 10} and g.final.count(10) == 2 and BB.order(g) == g.final, (n, g.dupins)      # block 10 stands twice: once as the copy behind another trace
+        g49 = BB.graph(P['base49'], 'pick', learned=False); g5 = BB.graph(P['base5'], 'pick', learned=False)
+        assert g49.size == {8: 6, 10: 16, 6: 14} and g5.size == {8: 4, 10: 6, 6: 10} and g49.est[10] == 16 and g5.est[10] == 6, (g49.size, g5.size, g49.est[10], g5.est[10])        # ARM: 4 bytes an insn, 2 the jump
+        for b, v in (('base49', 'var49'), ('base5', 'var5')):
+            for s, moved, pr in (('scan', 0, 4), ('pick', 0, 2), ('poll_loop', 3, 4)):
+                a = BB.against(P[b], P[v], s)
+                assert a['comparable'] and a['same_cfg'] and a['learned'] and a['right'] and a['real_moved'] == moved and a['probs'] == pr and a['changed'] and not a['other_flags'] and not a['other_code'] and 'renumbered' not in a, (b, s, {k: a.get(k) for k in ('right', 'real_moved', 'probs', 'other_flags')})
+            a = BB.against(P[b], P[v], 'poll_loop'); assert a['real'][-6:] == [14, 11, 12, 4, 17, 18] and BB.graph(P[b], 'poll_loop').final[-6:] == [11, 12, 14, 4, 17, 18]
+            out = []; res = BB.run(P[b], variant=P[v], out=out.append); assert res['ok'] and out[-1].startswith('3 function(s): the variant\'s real order predicted for 3, not 0'), out
+            out = []; res = BB.run(P[b], out=out.append); assert res['ok'] and out[-1].startswith('3 function(s): the compiler\'s order reproduced for 3, not 0, unreadable / not comparable 0'), out
+        w = BB.what_if(P['base5'], 'poll_loop', {14: ('x', 0.1)}); assert w['places'] > 0 and w['learned'] and BB.what_if(P['base5'], 'poll_loop', {14: ('x', 1.0)})['places'] == 0, w['places']
+        B = BB.blocks(P['base5'], 'pick'); assert [x['bb'] for x in B] == BB.graph(P['base5'], 'pick').final and B[-1]['copy'] and B[-1]['bb'] == 10 and all(x['file'] == 'bbro.c' for x in B if x['file']) and B[0]['lines'][0] >= 40, B[0]
+    finally: shutil.rmtree(d_, ignore_errors=True)
+    for f in sorted(os.listdir(BBRO)):                                                                                          # hygiene: the dumps name the source as it was compiled (bbro.c), nothing else
+        b = open(BBRO + '/' + f, 'rb').read(); t = gzip.decompress(b).decode() if f.endswith('.gz') else b.decode()
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        if f.endswith('.gz'): assert not re.findall(r'/(?:home|src|tmp|work|usr)/[A-Za-z0-9_.-]+', t) and len(b) < 16384, (f, len(b), re.findall(r'/(?:home|src|tmp|work|usr)/[A-Za-z0-9_.-]+', t)[:3])
+
+DIES = os.path.join(os.path.dirname(demo.FIX), 'dies')
+
+def f28_debug_info_entry_order_and_early_order():
+    """The order of the entries of .debug_info (dies.py) and the order of the early passes (early.py) on what a compiler really
+    wrote (fixtures/dies: dies.c compiled by GCC 4.9 with -O2 -g1, as it is and with -DWIP - a call of an inline function in
+    an arm that is never taken - and with -fno-toplevel-reorder). The -DWIP object is the case no other check sees: every
+    function matches the original byte for byte, the functions are emitted in the same order, and the abstract instance of
+    `scale` stands two places further to the front - the early inliner first expands it in another function. The comparer
+    names the entry, by object and by linked file; a state before / after says which unit moved away. The object with another
+    emission order shows in order_obj. The early order simulated from the symbol table of the visibility dump is the order of
+    the einline dump of the same compile, and a what-if moves a function."""
+    import gzip, shutil, tempfile, io, contextlib
+    from .. import dies as D, early as E, layout as LY, cli
+    P = lambda n: DIES + '/' + n
+    r = fcmp.compare_obj(P('dies.elf'), P('dies_wip.o')); assert r['count']['match'] == 7 and not r['count']['diff'], r['count']      # the code is the original's ...
+    assert LY.order_obj(P('dies.elf'), P('dies_wip.o')) == dict(funcs=7, moved=[], same=True) and not LY.order(P('dies.elf'), P('dies_wip.elf'))['moved']      # ... in the order of the original ...
+    for a, b in (('dies_orig.o', 'dies_wip.o'), ('dies.elf', 'dies_wip.elf'), ('dies.elf', 'dies_wip.o')):                 # ... and the entries of .debug_info are not
+        c = D.compare(P(a), P(b)); d = c['differ']['dies.c']
+        assert c['cus'] == 1 and c['dies'] == 15 and c['dist'] == 1 and c['abs'] == 1 and d['abs'] == 1 and d['moved'] == [dict(die='scale', by=-2, kind='abstract')] and not d['only_orig'] and not d['only_rebuilt'] and d['n'] == 15 and not c['unpaired'], (a, b, c)
+    c0 = D.compare(P('dies.elf'), P('dies_orig.o')); assert c0['dist'] == 0 and not c0['differ'] and c0['state']['dies.c'][0] == 0
+    u = D.units(P('dies_orig.o')); assert len(u) == 1 and u[0]['base'] == 'dies.c' and u[0]['dies'][:4] == ['twice', 'clip', 'leaf', 'scale'] and u[0]['kinds']['scale'] == 'abstract' and u[0]['kinds']['@leaf'] == 'concrete' and u[0]['kinds']['pick'] == 'subprogram', u
+    assert D.units(P('dies_wip.o'))[0]['dies'][:4] == ['twice', 'scale', 'clip', 'leaf'] and D.units(os.path.join(os.path.dirname(demo.FIX), 'order', 'order_wip.o')) is None      # (an object without debug information: nothing to read)
+    sb = D.state(P('dies.elf'), P('dies_orig.o')); sa = D.state(P('dies.elf'), P('dies_wip.o')); dl = D.delta(sb, sa)
+    assert sb['dist'] == 0 and sa['dist'] == 1 and sa['abs'] == 1 and sa['state']['dies.c'][2] == 1 and sa['first'] == [['dies.c', 'scale', -2, 'abstract']] and sa['differ'] == {'dies.c': [1, 0, 0]} and dl == dict(away=['dies.c'], closer=[], changed=['dies.c'], before=0, after=1, abs=[0, 1]), (sa, dl)
+    assert D.delta(sa, sb)['closer'] == ['dies.c'] and D.delta(sa, sa) == dict(away=[], closer=[], changed=[], before=1, after=1, abs=[1, 1]) and D.delta(None, sa) is None
+    so = D.state(P('dies.elf'), P('dies_ord.o')); assert so['dist'] == 1 and so['abs'] == 0 and D.delta(sb, so)['away'] == [] and D.delta(sb, so)['changed'] == ['dies.c']      # the code of a function at another place: counted, and not what an edit is held to (the order of the functions says it)
+    assert D.away_text(sb, sa) == 'dies.c 0 -> 1 abstract instance(s) of .debug_info out of place (scale -2 (abstract instance))' and 'stand in the order of the original (1 unit(s) compared)' in D.text(sb) and D.text(sa).startswith('1 entry of .debug_info not at the place of the original in 1 of 1 unit(s): dies.c: scale -2 (abstract instance)'), (D.away_text(sb, sa), D.text(sa))
+    assert D.state(P('dies.elf'), P('dies_wip.o'), only=['dies'])['dist'] == 1 and D.state(P('dies.elf'), P('dies_wip.o'), only=['other'])['cus'] == 0 and D.state(P('dies.elf'), os.path.join(os.path.dirname(demo.FIX), 'order', 'order_wip.o')) is None
+    rows = D.side(P('dies.elf'), P('dies_wip.elf'), 'dies'); assert [x for x in rows if not x[4]] == [(None, '', 1, 'scale', False), (3, 'scale', None, '', False)] and rows[0] == (0, 'twice', 0, 'twice', True) and D.side(P('dies.elf'), P('dies_orig.o'), 'dies.c') == [] and D.side(P('dies.elf'), P('dies_wip.o'), 'nope') is None, rows
+    L = D.lines(D.compare(P('dies.elf'), P('dies_wip.elf'))); assert L[0] == 'dies.c: 1 of 15 entries the two have stand at another place' and 'scale' in L[1] and '-2' in L[1] and 'abstract instance' in L[1], L
+    # the object that emits its functions in another order: order_obj names the function, the entries of its code follow
+    od = LY.order_obj(P('dies.elf'), P('dies_ord.o')); assert od == dict(funcs=7, moved=[dict(func='helper', by=3)], same=False), od
+    assert D.compare(P('dies.elf'), P('dies_ord.o'))['differ']['dies.c']['moved'] == [dict(die='@helper', by=3, kind='concrete')]
+    assert LY.owners(P('dies_wip.elf'), [P('dies_wip.o')])['helper'] == 'dies_wip' and LY.owners(P('dies_wip.elf'), []) == {}
+    # the command
+    ps = cli.build_parser(); buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): res = cli.p_dies(ps.parse_args(['dies', P('dies.elf'), P('dies_wip.elf'), '--cu', 'dies']))
+    t = buf.getvalue(); assert res['compared'] and res['dist'] == 1 and res['differ']['dies.c']['moved'][0]['die'] == 'scale' and res['_exit'] == 0 and res['sides']['dies'], res
+    assert '1 entry in 1 unit(s) not at the place of the original' in t and 'entry by entry where the two orders differ' in t and re.search(r'\*\s+1 scale', t) and re.search(r'3 scale\s+\*', t), t
+    with contextlib.redirect_stdout(buf): r0 = cli.p_dies(ps.parse_args(['dies', P('dies.elf'), P('dies_orig.o')])); r1 = cli.p_dies(ps.parse_args(['dies', P('dies.elf'), os.path.join(os.path.dirname(demo.FIX), 'order', 'order_wip.o')]))
+    assert r0['dist'] == 0 and r0['_exit'] == 0 and r1['compared'] is False and r1['_exit'] == 1 and 'every entry stands at the place of the original' in buf.getvalue() and 'no debug information to compare' in buf.getvalue()
+    # the early order
+    d_ = tempfile.mkdtemp(prefix='recoder_early_')
+    try:
+        V = d_ + '/dies.c.013i.visibility'; I = d_ + '/dies.c.018t.einline'
+        for src, dst in (('early.visibility.gz', V), ('early.einline.gz', I)):
+            with gzip.open(P(src), 'rb') as f, open(dst, 'wb') as g: shutil.copyfileobj(f, g)
+        ck = E.check(V, I); assert ck == dict(sim=10, dump=10, same=True, differ=0, first=[]), ck
+        nodes = E.load(V); proc, parent = E.order(nodes); assert proc == ['twice', 'scale', 'clip', 'leaf', 'helper', 'first', 'second', 'third', 'pick', 'top'] == E.dump_order(I), proc
+        assert [x for x in E.first_inlined(I) if x[2]] == [(5, 'first', ['twice']), (6, 'second', ['leaf', 'clip']), (7, 'third', ['scale']), (9, 'top', ['helper', 'third', 'second', 'first'])]
+        assert E.order(nodes, addr=['first'])[0][4:6] == ['first', 'helper'] and E.order(nodes, drop=[('helper', 'top')])[0] == proc and E.resolve(nodes, 'helper') == 'helper'
+        out = []; r = E.run(V, einline=I, out=out.append); assert r['ok'] and r['check']['same'] and out == ["early order: 10 functions simulated, 10 in the einline dump - the simulated order is the compiler's"], out
+        out = []; r = E.run(V, addr=['first'], out=out.append); assert r['what_if'] and [m['func'] for m in r['moved']] == ['first', 'helper'] and out[0].startswith('what-if (address of first taken): 2 of 10 functions are taken at another place than in the dump: first 5 -> 4, helper 4 -> 5') and len(out) == 1, out
+        out = []; r = E.run(V, rng=(4, 5), tree=True, out=out.append); assert len(out) == 3 and out[1].split()[:2] == ['4', 'helper'] and '<-' in out[1] + out[2], out
+        out = []; r = E.run(V, callers='twice', out=out.append); assert r['callers'] == [(5, 'first'), (7, 'third')] and out == ['callers of twice by their place in the early order: 5 first, 7 third'], out
+        out = []; r = E.run(V, einline=I, first=True, out=out.append); assert [x['func'] for x in r['first']] == ['first', 'second', 'third', 'top'] and 'scale' in out[-2] and out[-2].split()[:2] == ['7', 'third'], out
+        try: E.run(V, addr=['nope'], out=out.append); assert False
+        except E.DumpError as e: assert 'no function nope in the symbol table' in str(e)
+        try: E.load(I); assert False
+        except E.DumpError as e: assert 'no `Symbol table:`' in str(e) and E.DUMP in str(e)
+        try: E.dump_order(V); assert False
+        except E.DumpError as e: assert E.EINLINE in str(e)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): res = cli.p_early(ps.parse_args(['early', V, '--einline', I])); res2 = cli.p_early(ps.parse_args(['early', V, '--drop', 'helper:top', '--range', '0,2']))
+        assert res['_exit'] == 0 and res['check']['same'] and res2['_exit'] == 0 and res2['moved'] == [] and "the simulated order is the compiler's" in buf.getvalue()
+        open(d_ + '/swapped', 'w').write(open(I).read().replace('(twice, funcdef_no', '(XX, funcdef_no').replace('(scale, funcdef_no', '(twice, funcdef_no').replace('(XX, funcdef_no', '(scale, funcdef_no'))
+        bad = E.check(V, d_ + '/swapped'); assert not bad['same'] and bad['differ'] == 2 and bad['first'][0] == (0, 'twice', 'scale'), bad      # another order in the dump: said, with the place
+        with contextlib.redirect_stdout(buf): assert cli.p_early(ps.parse_args(['early', V, '--einline', d_ + '/swapped']))['_exit'] == 6
+    finally: shutil.rmtree(d_, ignore_errors=True)
+    for f in sorted(os.listdir(DIES)):                                                                                          # hygiene: the fixtures name the source as it was compiled (/src/dies/dies.c), nothing else
+        b = open(DIES + '/' + f, 'rb').read(); t = gzip.decompress(b).decode() if f.endswith('.gz') else b.decode('latin-1')
+        for lab, rx in scrub.PATTERNS: assert not rx.search(t), (f, lab, rx.search(t).group(0))
+        assert set(re.findall(r'/(?:home|src|tmp|work|usr)/[A-Za-z0-9_.-]+', t)) <= {'/src/dies'} and len(b) < 16384, (f, len(b), set(re.findall(r'/(?:home|src|tmp|work|usr)/[A-Za-z0-9_.-]+', t)))
+
+def f29_block_listing_numbers():
+    """`recoder bbro --blocks` on a dump of GCC 4.7+: behind `Reordered sequence:` the pass has renumbered the blocks in the final
+    order, so `basic block N` of the listing - and the `pred:` / `succ:` lines there - is not bb N of the pass. Each row carries
+    both: bb (what `Final order:`, the log, --freq and --prob name) and no (the number in the listing: entry k of the final
+    order is block k + 2); the successors are named by bb, and they are the successors the listing gives under its own numbers."""
+    import gzip, shutil, tempfile
+    from .. import bbro as BB
+    d_ = tempfile.mkdtemp(prefix='recoder_bbro_')
+    try:
+        p = d_ + '/bbro.c.254r.bbro'
+        with gzip.open(BBRO + '/base5.bbro.gz', 'rb') as f, open(p, 'wb') as g: shutil.copyfileobj(f, g)
+        for s in ('scan', 'pick', 'poll_loop'):
+            B = BB.blocks(p, s); g = BB.graph(p, s, learned=False)
+            assert [x['no'] for x in B] == list(range(2, len(B) + 2)) and [x['bb'] for x in B] == g.final and any(x['no'] != x['bb'] for x in B), (s, [(x['bb'], x['no']) for x in B])
+            T = BB._text5(p); a_, z_, _h = T['idx'][s]; L = T['t'][a_:z_].split('\n'); r1 = next(i for i, l in enumerate(L) if l.startswith('Reordered sequence:'))
+            no2bb = {x['no']: x['bb'] for x in B}; cur = None; succ = {}
+            for l in L[r1:]:                                                                  # the listing itself: `basic block N` ... ` succ:  M [p%] (flags)` in ITS numbers
+                m = re.match(r'basic block (\d+), loop', l)
+                if m: cur = int(m.group(1)); mode = None; continue
+                if l.startswith('Reordered sequence:') and cur is not None and succ: break
+                if cur is None or cur < 2: continue
+                if l.startswith(' succ:'): mode = 's'; l = l[6:]
+                elif l.startswith(' pred:') or not l.startswith('             '): mode = None
+                if mode == 's':
+                    m = re.match(r'\s+(\d+|EXIT)', l)
+                    if m: succ.setdefault(cur, []).append(m.group(1))
+            for x in B:
+                if x['copy']: continue
+                want = ['exit' if d in ('EXIT', '1') else no2bb[int(d)] for d in succ.get(x['no'], [])]
+                root = lambda b: g.dupins.get(b, b) if hasattr(g, 'dupins') else b
+                assert [root(e[0]) if e[0] != 'exit' else 'exit' for e in x['succ']] == [root(w) if w != 'exit' else 'exit' for w in want] or s == 'pick', (s, x['bb'], x['no'], x['succ'], want)
+        out = []; BB.run(p, ['poll_loop'], out=out.append, listing=True)
+        assert '#N: the number the block carries in the block listing of the dump' in out[1] and re.match(r'    bb \d+\s+#2\s+freq ', out[2]) and all(re.match(r'    bb \d+\s+#\d+\s+freq ', l) for l in out[2:]), out[:4]
+    finally: shutil.rmtree(d_, ignore_errors=True)
+
 TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
-         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares, f16_value_sources, f17_told_values_and_decided_branches, f18_branch_edges_and_traps, f19_argument_words, f20_locals_slots_and_bit_tests, f21_branch_targets_and_block_order, f22_scope_trees]
+         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares, f16_value_sources, f17_told_values_and_decided_branches, f18_branch_edges_and_traps, f19_argument_words, f20_locals_slots_and_bit_tests, f21_branch_targets_and_block_order, f22_scope_trees, f23_jump_tables, f24_tables_one_side_and_the_value_outside, f25_stack_frames, f26_kinds_of_difference, f27_block_order_of_real_dumps, f28_debug_info_entry_order_and_early_order, f29_block_listing_numbers]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.have_fixtures():

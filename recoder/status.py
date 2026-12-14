@@ -59,6 +59,25 @@ def prepare(t):
     copy_aux(ST, t.get('aux', ()))
     return root
 
+def stale(t, root=None, src=None):
+    """Is the status build copy of unit t not of the current sources? -> None (it is: every source file of the unit is in the
+    copy with the same bytes), or what is not: `no build copy`, `<file> differs from the copy`, `<file> is not in the copy`.
+    Build directories and objects are left out (copy_skip of the configuration). An edit that was applied after the copy was
+    built - `recoder apply-patch` writes the sources, not the copy - shows here. (root / src: the two directories, when they
+    are not those of the unit.)"""
+    import fnmatch, filecmp
+    root = root or root_of(t); src = src or C.sources + '/' + t['dir']
+    if not os.path.isdir(root): return 'no build copy'
+    for d, ds, fs in os.walk(src):
+        ds[:] = sorted(x for x in ds if not any(fnmatch.fnmatch(x, p) for p in SKIP))
+        rel = os.path.relpath(d, src)
+        for f in sorted(fs):
+            if any(fnmatch.fnmatch(f, p) for p in SKIP) or f.endswith(('.o', '.pyc')): continue
+            a = os.path.join(d, f); b = os.path.join(root, rel, f); name = os.path.normpath(os.path.join(rel, f))
+            if not os.path.exists(b): return '%s is not in the copy' % name
+            if not filecmp.cmp(a, b, shallow=False): return '%s differs from the copy' % name
+    return None
+
 def copy_lock(t):
     """Lock of the build copy of unit t: the copy is deleted and rebuilt in place, so one process at a time rebuilds it (exclusive)
     and a process that reads its .o files keeps others from rebuilding meanwhile (shared, see use_copy)."""
@@ -162,13 +181,88 @@ def grade(t, origf, prodrel, root=None):
         if sc is not None and sc['total'] is None: sc = None
     funcs = [(x.get('cuname') or x.get('_cu') or '', x['name'], 'foreign' if x.get('foreign') else ('renum' if x['renum'] else x['grade']), x.get('osize'), x.get('rsize')) for x in rows]
     funcs += [('(target)', n, 'missing', None, None) for n in (ms if (t.get('objs') and not O.rel and not getattr(O, '_cu_dwarf', False)) else [])]
-    return dict(total=tot, cu=cu, unver=unver, bad=bad, funcs=funcs, scopes=sc)
+    return dict(total=tot, cu=cu, unver=unver, bad=bad, funcs=funcs, scopes=sc, num=unit_num(t, origf, res))
+
+def unit_num(t, origf, res):
+    """The `num` of a unit, as the apply path counts it (search.fullbuild: core._numgap per CU - the numbered symbols whose gap
+    differs from the original's, or for a target scored by function order the functions out of place in the object) -> {CU: num}
+    for the CUs of the search target of the same name and original; None when the unit is no such target. res = [(CU, object, ...)]."""
+    T = core.TARGETS.get(t['name'])
+    if not T or not t.get('objs') or os.path.basename(T['orig']) != os.path.basename(origf) or not core.feat(t['name'], 'numgap'): return None
+    out = {}
+    for name, o, _ in res:
+        if name not in T['cus']: continue
+        try: out[name] = core._numgap(t['name'], o, name)
+        except Exception: out[name] = None
+    return out
+
+def link_info(orig, prod, identical=False, objs=None):
+    """The linked file of a unit against the original (layout.py) -> dict(sha, orig_sha, size, identical, rows = the figures of
+    layout.compare without a build before (`.text`, LOAD segments, size of the file), sections = other loaded sections whose size
+    is not the original's, order = dict(funcs, moved (functions out of place), first[names with their shift], only_orig,
+    only_rebuilt), unwind = layout.unwind (ARM unwind tables, entry by entry) | None, m / o = {figure: value} of the rebuild / the
+    original - kept in the record so that the next status can say what moved away, dies = dies.state: the entries of
+    .debug_info that do not stand at the place of the original, per compilation unit - the abstract instances of inlined
+    functions among them, whose order no size and no function shows | None: no debug information). A file that is the original:
+    only the digests and the figures. objs: the objects the file was linked from - a function of order.first then carries
+    `cu`, the object that defines it (layout.owners: a local function that several units define under one name is told apart)."""
+    from . import layout, dies
+    O = layout.read(orig); R = layout.read(prod); c = layout.compare(O, None, R)
+    out = dict(sha=R['sha'], orig_sha=O['sha'], size=R['size'], identical=R['sha'] == O['sha'], rows=c['rows'], sections=c['sections'][:12], m=layout.measures(R), o=layout.measures(O), order=None, unwind=None, dies=None)
+    if out['identical'] or not R.get('elf') or not O.get('elf'): return out
+    try:
+        od = layout.order(orig, prod); out['order'] = dict(funcs=od['funcs'], moved=len(od['moved']), first=od['moved'][:8], only_orig=od['only_orig'], only_rebuilt=od['only_rebuilt'])
+        if od['moved'] and objs:
+            own = layout.owners(prod, objs)
+            for m in out['order']['first']:
+                if own.get(m['func']): m['cu'] = own[m['func']]
+    except Exception as e: out['order_error'] = repr(e)[:160]
+    try: out['dies'] = dies.state(orig, prod)
+    except Exception as e: out['dies_error'] = repr(e)[:160]
+    try:
+        u = layout.unwind(orig, prod)
+        if u is not None: out['unwind'] = dict(u, differ=u['differ'][:40])
+    except Exception as e: out['unwind_error'] = repr(e)[:160]
+    return out
+
+def _has_dwarf(path):
+    from . import dies
+    return bool(dies.units(path))
+
+def link_lines(rows):
+    """`status -v`: the linked file of each unit - SHA-256 next to the original's, the layout figures (`=`: the original's), the
+    order of its functions (each function out of place with the CU that defines it), the entries of .debug_info out of place,
+    the unwind tables, and the num of the unit as apply-patch counts it -> text lines."""
+    from . import layout, dies
+    L = []
+    for key, label, done, cur, prev, note in rows:
+        lk = cur.get('link')
+        if not lk: continue
+        if lk.get('error'): L.append('  %-20s not read: %s' % (label, lk['error'])); continue
+        head = '  %-20s sha256 %s' % (label, lk['sha'][:16])
+        if lk['identical']: L.append(head + ' = the original (IDENTICAL)   ' + layout.text(lk, base=False)); continue
+        L.append(head + ' (original %s)   %s' % (lk['orig_sha'][:16], layout.text(lk, base=False)))
+        pad = ' ' * 23
+        if lk.get('sections'): L.append(pad + 'other loaded sections: ' + ', '.join('%s %s (original %s)' % (s['name'], '-' if s['after'] is None else '%#x' % s['after'], '-' if s['orig'] is None else '%#x' % s['orig']) for s in lk['sections']))
+        od = lk.get('order'); x = ''
+        if od: x = 'order: %d functions both have, %s' % (od['funcs'], 'in the order of the original' if not od['moved'] else '%d out of place (%s%s)' % (od['moved'], ', '.join('%s%s %+d' % ('%s: ' % m['cu'] if m.get('cu') else '', m['func'][:40], m['by']) for m in od['first'][:5]), ' ...' if od['moved'] > 5 else '')) + \
+                   ('; only in the original %d, only in the rebuild %d' % (od['only_orig'], od['only_rebuilt']) if od['only_orig'] or od['only_rebuilt'] else '')
+        nm = cur.get('num')
+        if nm is not None:
+            parts = ['%s %s' % (cu, v) for cu, v in nm.items() if v]
+            x += ('   ' if x else '') + 'num %d over %d CU(s)%s' % (sum(v or 0 for v in nm.values()), len(nm), ' (%s)' % ', '.join(parts[:8]) + (' ...' if len(parts) > 8 else '') if parts else '')
+        if x: L.append(pad + x)
+        if lk.get('dies'): L.append(pad + 'dies: ' + dies.text(lk['dies']))
+        if lk.get('unwind'): L.append(pad + 'unwind: ' + layout.unwind_text(lk['unwind']))
+    return L
 
 SCHEMA = core.SCHEMA
 
 def last(con, key):
     r = con.execute('select at, built, sha_ok, total, cu, rsize from status where key=? order by id desc limit 1', (key,)).fetchone()
-    return None if not r else dict(at=r[0], built=r[1], sha_ok=r[2], total=json.loads(r[3] or '{}'), cu=json.loads(r[4] or '{}'), rsize=r[5])
+    if not r: return None
+    tot = json.loads(r[3] or '{}'); lk = tot.pop('link', None)        # (the layout figures of the linked file are kept with the totals and handed on apart: the totals stay the grade counts)
+    return dict(at=r[0], built=r[1], sha_ok=r[2], total=tot, cu=json.loads(r[4] or '{}'), rsize=r[5], link=lk)
 
 def worse(prev, cur):
     """List of the points that got worse than the previous record."""
@@ -188,10 +282,23 @@ def worse(prev, cur):
         ps, cs = p.get('scopes'), c.get('scopes')          # the scope trees of the debug information: entries that differ from the original, per kind
         for k, what in (('calls', 'inline call sites that differ (call line, order, nesting)'), ('blocks', 'lexical blocks that differ'), ('decls', 'declaration lines that differ'), ('extents', 'inline / block extents that differ')):
             if ps and cs and cs[k][1] > ps[k][1]: w.append('%s %d → %d' % (what, ps[k][1], cs[k][1]))
+        if isinstance(p.get('dies'), int) and isinstance(c.get('dies'), int) and c['dies'] > p['dies']:      # the entries of .debug_info (dies.py): more of them out of place than in the previous record
+            w.append('entries of .debug_info out of place (the order of the abstract instances of inlined functions, ...) %d → %d' % (p['dies'], c['dies']))
+    pl, cl = prev.get('link'), cur.get('link')             # the linked file: a figure (`.text`, a LOAD segment, the size) further from the original's than in the previous record
+    if p and c:
+        if pl and cl and cl.get('m') and cl.get('o') and pl.get('m') and not cur.get('sha_ok'):
+            for n, o in cl['o'].items():
+                a, b = cl['m'].get(n), pl['m'].get(n)
+                if a is not None and b is not None and abs(a - o) > abs(b - o):
+                    f = (lambda v: '%d' % v) if n == 'size' else (lambda v: '%#x' % v)
+                    w.append('link layout: %s %s → %s, further from the original (%s)' % (n, f(b), f(a), f(o)))
     return w
 
 def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
-    """Build the targets (all when empty) -> compare -> record. -> (rows, warnings)"""
+    """Build the targets (all when empty) -> compare -> record. -> (rows, warnings)
+    do_build=False (--no-build): the products of the copies as they stand are compared. A copy that is not of the current sources
+    (stale: a source file differs from the copy - an edit applied since it was built) is compared all the same, marked
+    (cur['stale'], the note of its row), warned about and not recorded."""
     con = db(); con.executescript(SCHEMA)
     ts = [t for t in TARGETS if not names or t['name'] in names or any(o[:-4] in names for o, _ in t['prod'] if t.get('split'))]
     B = {}
@@ -199,17 +306,26 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
         def one(t):
             r = build(t); print('  built %-18s %.0f s' % (t['name'], r['sec']), flush=True); return t['name'], r
         with ThreadPoolExecutor(J) as ex: B = dict(ex.map(one, ts))
-    rows = []; warns = []; recs = []
+    rows = []; warns = []; recs = []; old = {}
     for key, label, t, origf, prodrel, done in entries():
         if t not in ts: continue
         use_copy(t)                                       # nobody rebuilds this copy while it is compared
         root = root_of(t); prod = root + '/' + prodrel; orig = EB + '/' + origf
         cur = dict(built=int(os.path.exists(prod)), sha_ok=0, total={}, cu={}, rsize=None)
         note = ''
+        if not do_build:                                  # --no-build: the copy as it stands - is it of the current sources? (an edit applied since it was built is not in it)
+            if t['name'] not in old: old[t['name']] = stale(t)
+            if old[t['name']]: cur['stale'] = old[t['name']]; note = 'STALE COPY (%s): the figures are those of the copy, not of the current sources' % old[t['name']]
         if cur['built']:
             cur['sha_ok'] = int(sha(prod) == sha(orig)); cur['rsize'] = os.path.getsize(prod)
+            try:                                              # the linked file itself: digest, layout figures, order of the functions, unwind tables (layout.py)
+                cur['link'] = link_info(orig, prod, objs=objs_of(t, root) if t.get('objs') else None)
+            except Exception as e: cur['link'] = dict(error=repr(e)[:160])
             try:
-                g = grade(t, origf, prodrel, root); cur['total'] = g['total']; cur['cu'] = g['cu']; cur['bad'] = g['bad']; cur['unver'] = g['unver']; cur['funcs'] = g['funcs']
+                g = grade(t, origf, prodrel, root); cur['total'] = g['total']; cur['cu'] = g['cu']; cur['bad'] = g['bad']; cur['unver'] = g['unver']; cur['funcs'] = g['funcs']; cur['num'] = g.get('num')
+                ds = (cur.get('link') or {}).get('dies')    # (kept in the record with the grade counts: total['dies'] = entries of .debug_info out of place; a file that is the original has none)
+                if ds is not None: cur['total']['dies'] = ds['dist']
+                elif cur['sha_ok'] and _has_dwarf(orig): cur['total']['dies'] = 0
                 if g.get('scopes'):                         # (kept in the record with the grade counts: total['scopes'], and per CU where something differs)
                     cur['scopes'] = g['scopes']; cur['total']['scopes'] = g['scopes']['total']
                     for n_, T in g['scopes']['cu'].items():
@@ -221,9 +337,12 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
         prev = last(con, key); w = worse(prev, cur)
         if done and cur['built'] and not cur['sha_ok']: w.append('SHA differs although the target is marked done')
         if not cur['built'] and not w: w.append('build failed')
-        if record:
+        if cur.get('stale'): w.append('--no-build: the build copy is not of the current sources (%s) - the figures are those of the copy as it was built, e.g. before an edit that was applied since; nothing is recorded. Run `recoder status %s` without --no-build' % (cur['stale'], t['name']))
+        if record and not cur.get('stale'):
+            lk = cur.get('link') or {}                        # (the layout figures of the linked file go into the record with the totals - key `link`, taken out again by last(): the next status says which figure moved away from the original)
+            rec_total = dict(cur['total'], link=dict(m=lk['m'], o=lk['o'])) if (cur['total'] and lk.get('m')) else cur['total']
             recs.append((key, label, now(), cur['built'], cur['sha_ok'], os.path.getsize(orig), cur['rsize'], sha(prod) if cur['built'] else None,
-                         json.dumps(cur['total']), json.dumps(cur['cu'], ensure_ascii=False), B.get(t['name'], {}).get('sec'), note))
+                         json.dumps(rec_total), json.dumps(cur['cu'], ensure_ascii=False), B.get(t['name'], {}).get('sec'), note))
         rows.append((key, label, done, cur, prev, note))
         for x in w: warns.append((label, x))
     if _IN_USE[0] is not None: _IN_USE[0].release(); _IN_USE[0] = None
@@ -233,7 +352,7 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
 
 def table(rows, verbose=False):
     from . import scopes
-    L = ['%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s  %-16s %s' % ('target', 'state', 'SHA', 'match', 'align', 'diff', 'missing', 'renum', 'foreign', 'extra', 'calls', 'blk/d/x', 'prov confirmed/bytes/unverified', 'vs previous')]
+    L = ['%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s %4s  %-16s %s' % ('target', 'state', 'SHA', 'match', 'align', 'diff', 'missing', 'renum', 'foreign', 'extra', 'calls', 'blk/d/x', 'dies', 'prov confirmed/bytes/unverified', 'vs previous')]
     try: from . import prov
     except Exception: prov = None
     for key, label, done, cur, prev, note in rows:
@@ -242,13 +361,14 @@ def table(rows, verbose=False):
             dd = ['%s%+d' % (k, c.get(k, 0) - prev['total'].get(k, 0)) for k in ('match', 'align', 'diff', 'missing') if c.get(k, 0) != prev['total'].get(k, 0)]
             ps, cs = prev['total'].get('scopes'), c.get('scopes')
             if ps and cs: dd += ['%s%+d' % (k, cs[k][1] - ps[k][1]) for k in scopes.COUNTS if cs[k][1] != ps[k][1]]
+            if isinstance(prev['total'].get('dies'), int) and isinstance(c.get('dies'), int) and c['dies'] != prev['total']['dies']: dd.append('dies%+d' % (c['dies'] - prev['total']['dies']))
             if bool(prev['sha_ok']) != bool(cur['sha_ok']): dd.append('SHA changed')
             d = ' '.join(dd) or 'same'
         elif prev is None: d = '(first record)'
         elif prev is False: d = ''
-        L.append('%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s  %-16s %s%s' % ((label, 'done' if done else 'wip', ('same' if cur['sha_ok'] else 'DIFF') if cur['built'] else 'no-build',
+        L.append('%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s %4s  %-16s %s%s' % ((label, 'done' if done else 'wip', ('same' if cur['sha_ok'] else 'DIFF') if cur['built'] else 'no-build',
                  c.get('match', '-'), c.get('align', '-'), c.get('diff', '-'), c.get('missing', '-'), c.get('renum', '-'), c.get('foreign', '-'), c.get('extra', '-')) + scopes.cells(c.get('scopes')) +
-                 ((prov.short(key) if prov else '') or '-', d, ('  ' + note) if note else '')))
+                 (c['dies'] if isinstance(c.get('dies'), int) else '-', (prov.short(key) if prov else '') or '-', d, ('  ' + note) if note else '')))
         if verbose:
             for n, v in cur['cu'].items():
                 if any(v.get(k) for k in ('align', 'diff', 'missing', 'renum')) or v.get('scopes'):
@@ -256,6 +376,9 @@ def table(rows, verbose=False):
     if any(cur['total'].get('scopes') for key, label, done, cur, prev, note in rows):
         L.append('(calls F/N: functions whose inlined call sites differ from the original in the debug information - call line, order, nesting - / sites that do;'
                  ' blk/d/x: functions whose lexical blocks / declaration lines / inline extents differ. `status -v` and `cmp <unit> --calls` name them)')
+    if any(isinstance(cur['total'].get('dies'), int) for key, label, done, cur, prev, note in rows):
+        L.append('(dies: entries directly below the compilation units of .debug_info that do not stand at the place of the original - the abstract instances of inlined functions'
+                 ' are written in the order the compiler first inlines them, which no function and no size shows. `status -v` and `recoder dies <unit>` name them)')
     return '\n'.join(L)
 
 def scope_lines(rows, detail=3):

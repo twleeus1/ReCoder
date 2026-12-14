@@ -21,6 +21,8 @@ from the C sources next to them (ops.c, beh.c, un.c; build.sh says how), no comp
   - what is no argument and what is one (ts.c): the mode word of open() / openat() without O_CREAT, the words of system call
     wrappers (the request of ioctl, a left-over third word), and worlds in which both builds stop early - counted apart, the
     call a fault ended both runs in compared when it writes memory or goes through a pointer.
+  - a callee declared to return bool (bo.cpp): answered with 0 / 1 only, so that a test of the whole word and a test of the low
+    byte of its result are the same program.
 Nothing is written outside the scratch space. run(verbose, out) -> (passed, failed)."""
 import os, sys, json, struct
 from .. import emu, emulib, execcmp as X
@@ -654,6 +656,22 @@ def e21_argument_words_of_system_call_wrappers():
     assert X.ev_cmp(call('ioctl', [3, 0x5401, 7], 2), call('ioctl', [3, 0x5401, 8], 2)) == 'arity' and X.ev_cmp(call('ioctl', [3, 0x5401, 7], 2), call('ioctl', [3, 0x5402, 7], 2)) == 'diff'
     assert X.ev_cmp(call('ioctl', [3, 0x5401, 7], 2), call('ioctl', [3, 0x5401, 7], 2)) is None and X.ev_cmp(call('f', [3, 5], True), call('f', [3, 6], True)) == 'arity' and X.ev_cmp(call('f', [3, 5]), call('f', [3, 6])) == 'diff'
     return msgs
+
+@test
+def e22_a_callee_that_returns_bool():
+    """bo.cpp: the original tests the whole word a callee returned (`cmp r0, #0`), the restoration its low byte (`tst r0, #255`).
+    With the callee declared to return bool (bo.h, read by emulib.bool_results) it gets 0 or 1 in every world and the two are
+    the same program; without the declaration - or with bool_returns off - a world that answers with 256 tells them apart, and
+    for a callee that returns int the difference is one. A range given in the configuration (values) goes before the declaration."""
+    fn = '_Z4gatei'; cmpf = lambda f, **kw: X.compare_function(FX + '/bo_o_arm.o', FX + '/bo_r_arm.o', f, f, X.api_options(worlds=300, time=0, **kw))
+    a = cmpf(fn); assert not a['error'] and a['differ'] >= 1 and not a.get('bool_calls'), {k: a[k] for k in ('error', 'same', 'differ')}
+    b = cmpf(fn, bool_sources=[FX + '/bo.h']); assert not b['error'] and b['differ'] == 0 and b['same'] == 300 and b['bool_calls'] == ['_Z5readyi'], {k: b.get(k) for k in ('error', 'same', 'differ', 'bool_calls')}
+    assert any('bool results: _Z5readyi answered with 0 / 1 only' in l for l in X.fmt_result(b, v=True)) and not any('bool results' in l for l in X.fmt_result(b))
+    c = cmpf(fn, bool_sources=[FX + '/bo.h'], lib=dict(bool_returns=False)); assert c['differ'] >= 1 and not c.get('bool_calls'), c['differ']
+    d = cmpf('_Z10gate_leveli', bool_sources=[FX + '/bo.h']); assert d['differ'] >= 1 and not d.get('bool_calls'), d['differ']                # `int level(int)`: any value, and the builds do differ
+    e = cmpf(fn, bool_sources=[FX + '/bo.h'], lib=dict(values={'_Z5readyi': [0, 256]})); assert e['differ'] >= 1 and not e.get('bool_calls'), e['differ']
+    bl = emulib.bool_results(open(FX + '/bo.h').read()); assert bl == {'ready': {True}, 'level': {False}, 'note': {False}}, bl
+    return ['gate: %d world(s) differ without the declaration, 0 with `bool ready(int)` (0 / 1 only), %d with bool_returns off; gate_level (int): %d' % (a['differ'], c['differ'], d['differ'])]
 
 def run(verbose=False, out=print):
     if not emu.HAVE:

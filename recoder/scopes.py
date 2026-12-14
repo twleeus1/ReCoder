@@ -19,12 +19,14 @@ trees of two files and compares them function by function:
   extents   where the code of an inlined call or of a block begins and ends inside the function (kind extent) - compared only when
             the bytes of the function are the same and its tree agrees, since the offsets of a function that differs say nothing
 
-Where the bytes of a function are the same, the code of every entry sits at the same offset on both sides: the entries are then also
+Where the bytes of a function are the same, the code of every entry sits at the same offset on both sides: the entries are then
 paired by where their code begins (_pair) - the callee, the nesting and the offset of the first instruction - and that pairing says
-for each call site of the rebuild which call line the original has there (diff -> 'bysite'; lines() puts it in front of the reading
-by order, which pairs the n-th with the n-th and misreads a line where the order differs as well). sites() gives the whole table of a
-function - every entry of both sides, paired by offset (the same bytes) or by order (code that differs) - for `recoder cmp --sites`.
-The counts stay those of the reading by order.
+for each call site of the rebuild which call line the original has there (diff -> 'bysite'). The count of such a function is the
+count of that pairing: a site with another call line, a site at another place in the order of the entries and a site without a
+partner one each (a site whose code begins elsewhere on the other side is paired with what is left by order). The reading by order
+pairs the n-th with the n-th and misreads a line where the order differs as well, so it is kept for the functions whose code
+differs - there an offset is that of its own side. sites() gives the whole table of a function - every entry of both sides, paired
+by offset (the same bytes) or by order (code that differs) - for `recoder cmp --sites`.
 
 The functions are paired by the comparer (fcmp.compare_obj) and found in the debug information by address - in a relocatable object
 by the section and offset the relocation of DW_AT_low_pc points to - so clones (.isra, .constprop, .part), static functions of one
@@ -32,7 +34,7 @@ name and C++ functions without a linkage name (-g1) are told apart. A file witho
 The parsed tree of a file that does not change (the original) is kept in CACHE when the caller asks for it."""
 import os, sys, hashlib, pickle, difflib, collections
 
-VERSION = 3             # form of the trees and of the comparison (part of the cache key; search.evaluate scores a result of another version again)
+VERSION = 4             # form of the trees and of the comparison (part of the cache key; search.evaluate scores a result of another version again)
 CACHE = None            # directory for the parsed trees of the originals (set by core from the configuration; None: kept in the process only)
 KINDS = ('line', 'order', 'inline', 'block', 'decl', 'extent')
 COUNTS = ('calls', 'blocks', 'extents', 'decls')
@@ -252,6 +254,17 @@ def _pair(EA, EB, ka, kb):
         if j is not None: pa[i] = j; used.add(j)
     return pa, RA, RB
 
+def _pair_all(EA, EB, ka, kb):
+    """_pair, and the inlined call sites it leaves over - a site whose code begins elsewhere on the other side - paired among
+    themselves by their order (_read) -> ({index in EA: index in EB}, {the pairs made by order}, relative extents of EA, of EB)."""
+    pa, RA, RB = _pair(EA, EB, ka, kb); hit = set(pa.values()); rest = {}
+    la = [i for i, e in enumerate(EA) if e[2] == 'I' and i not in pa]; lb = [j for j, e in enumerate(EB) if e[2] == 'I' and j not in hit]
+    if la and lb:
+        _, p, _, _, mv, _, _ = _read([(EA[i][1], EA[i][3], EA[i][4]) for i in la], [(EB[j][1], EB[j][3], EB[j][4]) for j in lb])
+        rest = {la[x]: lb[y] for x, y in list(p.items()) + list(mv.items())}
+    pa = dict(pa); pa.update(rest)
+    return pa, rest, RA, RB
+
 def _stay(P):
     """A sequence of distinct numbers -> the set of positions of one longest increasing run (what keeps its place when the rest moves)."""
     import bisect
@@ -269,40 +282,45 @@ def _at(x): return '+0x%x' % x if x is not None else '+?'
 
 def _bysite(a, b, ka, kb):
     """The inlined call sites of a function whose bytes are the same, read by offset (_pair) -> None when no site pairs, else
-    dict(sites = [original, rebuilt], paired, line = paired sites with another call line, moved = paired sites at another place in
-    the order of the entries, only = [original, rebuilt] sites without a partner, head = one line, text = [a line per difference])."""
-    EA, EB = a['ents'], b['ents']; pa, RA, RB = _pair(EA, EB, ka, kb)
+    dict(sites = [original, rebuilt], paired = sites paired by where their code begins, rest = sites paired by their order because
+    their code begins elsewhere on the other side (what _pair leaves over, read as _read reads two sequences), line = paired sites
+    with another call line, moved = paired sites at another place in the order of the entries, only = [original, rebuilt] sites
+    without a partner, n = line + moved + only: the sites that differ - the count of the function -, head = one line,
+    text = [a line per difference])."""
+    EA, EB = a['ents'], b['ents']; pa, rest, RA, RB = _pair_all(EA, EB, ka, kb)
     ia = [i for i, e in enumerate(EA) if e[2] == 'I']; ib = [j for j, e in enumerate(EB) if e[2] == 'I']
-    P = [i for i in ia if i in pa]
-    if not P: return None
+    npair = sum(1 for i in ia if i in pa and i not in rest)
+    if not npair: return None
+    hit = set(pa.values()); P = [i for i in ia if i in pa]
     na = {i: k for k, i in enumerate(ia)}; nb = {j: k for k, j in enumerate(ib)}
     keep = _stay([nb[pa[i]] for i in P]); moved = [i for k, i in enumerate(P) if k not in keep]
-    nline = [i for i in P if EA[i][4] != EB[pa[i]][4]]; hit = set(pa.values())
+    nline = [i for i in P if EA[i][4] != EB[pa[i]][4]]
     oa = [i for i in ia if i not in pa]; ob = [j for j in ib if j not in hit]; T = []
+    at = lambda i: _at(_entry(RA[i])) if i not in rest else '%s | %s (paired by order: its code begins elsewhere)' % (_at(_entry(RA[i])), _at(_entry(RB[pa[i]])))
     for i in P:
-        j = pa[i]; at = _at(_entry(RA[i]))
-        if i in nline: T.append('call line   %s %s%s  original %s | rebuilt %s' % (EA[i][3], at, _where(EA, i), EA[i][4] or '?', EB[j][4] or '?'))
+        j = pa[i]
+        if i in nline: T.append('call line   %s %s%s  original %s | rebuilt %s' % (EA[i][3], at(i), _where(EA, i), EA[i][4] or '?', EB[j][4] or '?'))
     for i in moved:
-        j = pa[i]; T.append('call moved  %s %s @%s%s  original: call site %d of %d | rebuilt: %d of %d' % (EA[i][3], _at(_entry(RA[i])), EA[i][4] or '?', _where(EA, i), na[i] + 1, len(ia), nb[j] + 1, len(ib)))
+        j = pa[i]; T.append('call moved  %s %s @%s%s  original: call site %d of %d | rebuilt: %d of %d' % (EA[i][3], at(i), EA[i][4] or '?', _where(EA, i), na[i] + 1, len(ia), nb[j] + 1, len(ib)))
     T += ['- %s %s  (the original alone has a site that begins here)' % (_site(EA, i), _at(_entry(RA[i]))) for i in oa]
     T += ['+ %s %s  (the rebuild alone has a site that begins here)' % (_site(EB, j), _at(_entry(RB[j]))) for j in ob]
     what = []
     if nline: what.append('%d with another call line' % len(nline))
     if moved: what.append('%d at another place in the order of the entries' % len(moved))
     if oa or ob: what.append('%d of the original and %d of the rebuild without a partner' % (len(oa), len(ob)))
-    head = 'by offset   %d of %d call site(s) pair with the original by where their code begins (the bytes of the function are the same): %s' % (len(P), len(ia), ', '.join(what) or 'all as in the original')
-    if not nline and not oa and not ob: head += ' - every call line is the original\'s, only the order of the entries differs (the scope each call sits in: where its variables are declared)'
-    return dict(sites=[len(ia), len(ib)], paired=len(P), line=len(nline), moved=len(moved), only=[len(oa), len(ob)], head=head, text=T)
+    head = 'by offset   %d of %d call site(s) pair with the original by where their code begins (the bytes of the function are the same)%s: %s' % (
+        npair, len(ia), ', %d more by their order' % len(rest) if rest else '', ', '.join(what) or 'all as in the original')
+    if not nline and not oa and not ob and moved: head += ' - every call line is the original\'s, only the order of the entries differs (the scope each call sits in: where its variables are declared)'
+    return dict(sites=[len(ia), len(ib)], paired=npair, rest=len(rest), line=len(nline), moved=len(moved), only=[len(oa), len(ob)], n=len(nline) + len(moved) + len(oa) + len(ob), head=head, text=T)
 
 def lines(d, head=True):
-    """The lines that name the differences of one function (d = diff(...)). Where the call sites were paired by offset as well
-    (d['bysite']) that reading stands for the one by order when it pairs every site - else in front of it; its summary line comes
-    first (head) or after its lines (a list that is cut after a few lines then begins with the differences)."""
+    """The lines that name the differences of one function (d = diff(...)). Where the call sites were paired by offset
+    (d['bysite']: the bytes are the same) the summary line of that reading comes first (head) or after its lines (a list that is
+    cut after a few lines then begins with the differences)."""
     bs = d.get('bysite')
     if not bs: return list(d['detail'])
-    own = ([bs['head']] + bs['text']) if head else (bs['text'] + [bs['head']])
-    if bs['only'] == [0, 0]: return own + [l for l in d['detail'] if not l.startswith(('call line ', 'call moved ', 'call order ', '- ', '+ '))]
-    return own + ['by order    (the reading the count is taken from)'] + list(d['detail'])
+    n = len(bs['text'])                                      # (the detail of such a function begins with the lines of that reading)
+    return ([bs['head']] + list(d['detail'])) if head else (list(d['detail'][:n]) + [bs['head']] + list(d['detail'][n:]))
 
 def sites(a, b, ka, kb, exact=False):
     """The whole table of the entries of one function, original a against rebuild b
@@ -317,7 +335,7 @@ def sites(a, b, ka, kb, exact=False):
     RA = [_relx(e[6], ka) if ka is not None else None for e in EA]; RB = [_relx(e[6], kb) if kb is not None else None for e in EB]
     byoff = exact and ka is not None and kb is not None
     if byoff:
-        pa = _pair(EA, EB, ka, kb)[0]; P = [i for i in ia if i in pa]; keep = _stay([nb[pa[i]] for i in P]); moved = {i for k, i in enumerate(P) if k not in keep}
+        pa = _pair_all(EA, EB, ka, kb)[0]; P = [i for i in ia if i in pa]; keep = _stay([nb[pa[i]] for i in P]); moved = {i for k, i in enumerate(P) if k not in keep}
     else:                                                    # (the reading by order of diff() for the call sites; the k-th block inside the same entries with the k-th)
         _, p, _, _, mv, _, _ = _read([(EA[i][1], EA[i][3], EA[i][4]) for i in ia], [(EB[j][1], EB[j][3], EB[j][4]) for j in ib])
         pa = {ia[x]: ib[y] for x, y in list(p.items()) + list(mv.items())}; moved = {ia[x] for x in mv}; q = collections.defaultdict(list)
@@ -362,7 +380,7 @@ def fmt_sites(t):
     wc = max([len(x) for x in C] + [20]); AT = []
     for r in R:
         ao, ar = r['at']
-        AT.append(_at(ao if ao is not None else ar) if (t['by'] == 'offset' or ao is None or ar is None) else '%s | %s' % (_at(ao), _at(ar)))
+        AT.append(_at(ao if ao is not None else ar) if (ao is None or ar is None or (t['by'] == 'offset' and ao == ar)) else '%s | %s' % (_at(ao), _at(ar)))
     wa = max(len(x) for x in AT)
     L.append(('  %4s %4s  %-*s  %-*s  %-*s' % ('o#', 'r#', wa, 'at' if t['by'] == 'offset' else 'at: o | r', w, 'entry', wc, 'call line: original | rebuilt')).rstrip())
     for r, n, c, at in zip(R, N, C, AT):
@@ -390,7 +408,7 @@ def _read(A, B):
 def diff(a, b, ka=None, kb=None, exact=False):
     """Two records of one function (original a, rebuild b) -> None when their trees agree, else
     dict(calls, blocks, extents, decls (entries that differ, see the module text), kinds[...], detail[lines], dig (digest of the tree of b);
-         bysite (_bysite: the call sites paired by offset) where the bytes are the same and the call sites differ).
+         by = 'offset' and bysite (_bysite) where the bytes are the same and the call sites were paired - and counted - by offset).
     ka / kb = the keys the function was found under (for the extents); exact: the bytes of the function are the same."""
     EA, EB = a['ents'], b['ents']; C = collections.Counter
     ia = [i for i, e in enumerate(EA) if e[2] == 'I']; ib = [i for i, e in enumerate(EB) if e[2] == 'I']
@@ -398,7 +416,17 @@ def diff(a, b, ka=None, kb=None, exact=False):
     sa = [x[:2] for x in A]; sb = [x[:2] for x in B]
     out = dict(calls=0, blocks=0, extents=0, decls=0, kinds=[], detail=[]); K = out['kinds']; D = out['detail']
     line = lambda i, j: D.append('call line   %s%s  original %s | rebuilt %s' % (EA[i][3], _where(EA, i), EA[i][4] or '?', EB[j][4] or '?'))
-    if A != B:
+    bs = _bysite(a, b, ka, kb) if (A != B and exact and ka is not None and kb is not None) else None
+    if bs and bs['n']:
+        # the same bytes: every entry has its code at the same offset on both sides, so the sites are paired by where their code
+        # begins and counted as that pairing says - a site with another call line, a site at another place in the order of the
+        # entries and a site without a partner one each. (The reading by order pairs the n-th with the n-th: where the order
+        # differs as well it names lines that belong to other calls, and counts them.)
+        out['calls'] = bs['n']; out['by'] = 'offset'; out['bysite'] = bs; D += bs['text']
+        if bs['only'] != [0, 0]: K.append('inline')
+        if bs['moved']: K.append('order')
+        if bs['line']: K.append('line')
+    elif A != B:
         # the sites that stand at the same place (the same site, or the same callee with another line); of the rest, what both sides
         # have stands at another place (with the same line, or with another one as well); what is left only one side has
         # Read both ways - a site with another line may stand at its place, or only equal sites do (then the others have moved) -
@@ -419,9 +447,6 @@ def diff(a, b, ka=None, kb=None, exact=False):
             elif i in pa and A[i] != B[pa[i]]: line(ia[i], ib[pa[i]])
             elif i not in pa: D.append('- %s  (the original alone has it)' % _site(EA, ia[i]))
         D += ['+ %s  (the rebuild alone has it)' % _site(EB, ib[j]) for j in come]
-        if exact and ka is not None and kb is not None:      # (the same bytes: which call line the original has where each site of the rebuild begins)
-            bs = _bysite(a, b, ka, kb)
-            if bs: out['bysite'] = bs
     ba = C(' > '.join(_chain(EA, i)) for i, e in enumerate(EA) if e[2] == 'B'); bb = C(' > '.join(_chain(EB, i)) for i, e in enumerate(EB) if e[2] == 'B')
     shape = [(e[0], e[2]) for e in EA] == [(e[0], e[2]) for e in EB]
     if ba != bb:

@@ -92,6 +92,53 @@ def _nocomment(lines):
         s, inc = code_text(l, inc); out.append(s)
     return out
 
+_MTOK = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//.*|/\*.*?\*/|/\*.*''')
+_PPIF = re.compile(r'\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)')
+def code_mask(lines, pp=True, strings=False):
+    """The lines as the compiler reads them, every line as long as it was (a column of the mask is the column of the line):
+    strings and character constants blanked (their quotes stay), `//` and `/* */` comments blanked - a `/* */` comment over
+    several lines too -, '@N' pin lines blanked. pp: preprocessor lines (with their continuation lines) are blanked, and so is
+    what a `#if 0` leaves out (up to its `#else` / `#elif` / `#endif`; what the `#else` of an `#if 1` leaves out as well; nested
+    conditionals inside are skipped with it). Any other condition is not evaluated: both of its sides stay. strings: strings and
+    character constants are left as they are (only the comments go)."""
+    out = []; inc = False; cont = False; st = []                       # st: per open conditional [dead now, a branch was taken (#if 1 / the live side of #if 0 seen), dead from outside]
+    for l in lines:
+        if l.startswith('@') and not inc: out.append(' ' * len(l)); continue
+        if inc:
+            j = l.find('*/')
+            if j < 0: out.append(' ' * len(l)); continue
+            head = ' ' * (j + 2); rest = l[j + 2:]; inc = False
+        else: head = ''; rest = l
+        flag = [False]
+        def rp(m):
+            t = m.group(0)
+            if t[0] in '"\'': return t if strings else t[0] + ' ' * (len(t) - 2) + t[0]
+            if t[1] == '*' and not (len(t) >= 4 and t.endswith('*/')): flag[0] = True
+            return ' ' * len(t)
+        s = head + (_MTOK.sub(rp, rest) if ('/' in rest or '"' in rest or "'" in rest) else rest); inc = flag[0]
+        dead = bool(st and st[-1][0])
+        if pp and (cont or s.lstrip().startswith('#')):
+            if not cont:
+                m = _PPIF.match(s)
+                if m:
+                    w, arg = m.group(1), m.group(2).strip()
+                    if w in ('if', 'ifdef', 'ifndef'):
+                        zero = w == 'if' and re.fullmatch(r'\(?\s*0+\s*\)?', arg) is not None; one = w == 'if' and re.fullmatch(r'\(?\s*1\s*\)?', arg) is not None
+                        st.append([dead or zero, one, dead, zero or one])
+                    elif w in ('elif', 'else') and st:
+                        e = st[-1]
+                        if e[2]: pass                                    # (inside a dead region: stays dead)
+                        elif e[3]:                                       # the conditional began with a constant: its sides are known
+                            if e[1]: e[0] = True                         # a side was taken already: the rest is left out
+                            elif w == 'else' or re.fullmatch(r'\(?\s*1\s*\)?', arg): e[0] = False; e[1] = True
+                            elif re.fullmatch(r'\(?\s*0+\s*\)?', arg): e[0] = True
+                            else: e[0] = False; e[3] = False             # (a condition that is not evaluated: from here on both sides stay)
+                    elif w == 'endif' and st: st.pop()
+            cont = l.rstrip().endswith('\\'); out.append(' ' * len(l)); continue
+        cont = False
+        out.append(' ' * len(l) if dead else s)
+    return out
+
 def _head_name(text):
     """`... name(args) [const]` -> name (the identifier in front of the last bracket group), or None."""
     t = re.sub(r'\bconst\s*$', '', text.strip()).rstrip()

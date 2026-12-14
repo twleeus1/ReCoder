@@ -235,7 +235,7 @@ def x8_identical_finish():
     """status --all at the end: SHA identical, 14 of 14 functions match, nothing missing / extra / renumbered; the generated source differs from the original source only in names."""
     p = _p(); d = demo.cli(p, 'status', '--all'); r = _row(d)
     zero = dict(calls=[0, 0], blocks=[0, 0], extents=[0, 0], decls=[0, 0])                 # (the original has debug information: the scope trees - inlined call sites, blocks - agree as well)
-    assert r['sha_ok'] == 1 and r['total'] == dict(match=14, align=0, diff=0, missing=0, renum=0, foreign=0, extra=0, scopes=zero) and r['scopes'] == [] and d['result']['sha_ok'] == 1, r
+    assert r['sha_ok'] == 1 and r['total'] == dict(match=14, align=0, diff=0, missing=0, renum=0, foreign=0, extra=0, scopes=zero, dies=0) and r['scopes'] == [] and d['result']['sha_ok'] == 1, r      # (dies: the entries of .debug_info stand in the order of the original)
     h = lambda f: hashlib.sha256(open(f, 'rb').read()).hexdigest()
     built = p + '/.recoder/work/status/src/demo/_build/demo.elf'; assert h(built) == h(p + '/orig/demo.elf') == h(demo.fix('demo.elf'))
     d = demo.cli(p, 'lint', 'demo'); assert d['result']['findings'] == [], d['result']['findings']
@@ -275,7 +275,46 @@ def x3f_type_variants():
     d = demo.cli(p, 'lint', 'v11', 'demo'); assert any('demo is a target: the target comes first' in l for l in d['result'].get('text', []) + d.get('text', [])), d
     os.unlink(em); shutil.rmtree(keep); assert demo.src_state(p) == P['base']
 
-TESTS = [x1_env_verify, x2_status_baseline, x3_scan_todo_lint, x3b_candidate_semantic_state, x3c_candidate_line_rows, x3d_variants, x3e_variants_rows_keep_and_cmp_names, x3f_type_variants, x4_forced_regression_is_reverted, x5_run_finds_variants, x6_apply_variants, x7_patches_to_identical, x8_identical_finish]
+def x3g_why_and_isolate():
+    """why: the functions of the unit that differ come with the kind of their difference, shares, the first difference with its
+    line and the size balance of the unit. isolate: the function is compiled in a copy with the other bodies taken out and has
+    the bytes it has in the whole CU (else the next level is used and the reason said); its marked branches can be given a
+    probability alone; --grid sweeps the branches and says per branch where the function matches or is closest - and whether
+    the marked function is the reference at some probability (only then the row is read as a probability); two named branches
+    are paired whatever each does alone; --inlined lists the functions the function takes in; several functions give one line
+    each. The sources are not touched."""
+    from recoder import why as W, isolate as IS
+    p = _p()
+    d = demo.cli(p, 'why', 'demo'); r = d['result']; by = {x['name']: x for x in r['funcs']}
+    assert d['exit'] == 0 and r['unit'] == 'demo' and {'find_slot', 'kind_label', 'rate_limit'} <= set(by) and all(x['kind'] in W.KINDS for x in by.values()), (d['exit'], {n: x.get('kind') for n, x in by.items()})
+    assert by['gain_of']['kind'] == 'align' and by['kind_label']['kind'] == 'const' and by['rate_limit']['kind'] == 'const' and sorted(r['kinds']) == sorted({x['kind'] for x in by.values()}), {n: x['kind'] for n, x in by.items()}
+    f = by['find_slot']; assert f['kinds'] and abs(sum(k[1] for k in f['kinds']) - 1) < 0.02 and f['first']['at'] is not None and f['first'].get('line') and f['insns'][0] > 0 and f['cu'] == 'codec', f
+    assert r['sizes']['net'] == sum((x['rsize'] or 0) - (x['osize'] or 0) for x in by.values()) and 'room' in r['sizes'] and r['sizes']['larger'] and set(W.KINDS) <= set(r['hints']) and any('differ' in l for l in r['text']), r['sizes']
+    d1 = demo.cli(p, 'why', 'demo', 'find_slot'); t = '\n'.join(d1['result']['text'])
+    assert d1['exit'] == 0 and [x['name'] for x in d1['result']['funcs']] == ['find_slot'] and '  kind: ' in t and 'first difference: +0x' in t and '(line ' in t and '  try [' in t and 'size:' in t, t
+    d1 = demo.cli(p, 'why', 'orig/demo.elf', p + '/.recoder/work/status/src/demo/_build/codec.o', 'kind_label'); assert d1['exit'] == 0 and d1['result']['funcs'][0]['kind'] == 'const', d1['result']       # the file form
+    d1 = demo.cli(p, 'why', 'demo', 'no_such_function'); assert d1['exit'] == 1 and d1['result']['funcs'][0]['kind'] is None, d1['result']
+    d = demo.cli(p, 'isolate', 'demo', 'find_slot', '--grid', '--probs', '10,50,90', '-j', '4'); r = d['result']
+    assert d['exit'] == 0 and r['isolated'] is True and r['level'] in IS.LEVELS and r['levels'][-1]['ok'] and r['base']['grade'] == 'diff' and r['cu'] == 'codec' and r['full_build'] in (True, None), (d['exit'], r.get('levels'), r.get('why'))
+    assert r['marked']['mode'] in ('neutral', 'control') and r['probs'] == [10, 50, 90] == r['coarse'] and r['branches'] and all({'10', '50', '90'} <= set(b['cells']) and 'error' not in ''.join(map(str, b['cells'].values())) for b in r['branches']), (r['marked'], r.get('branches'))
+    assert all(b['marker'] in ('neutral', 'changes', 'unverified') and (b['marker'] == 'neutral') == bool(b['same']) and (b['marker'] == 'neutral' or (not b['match'] and 'with' in b)) for b in r['branches']), [(b['k'], b['marker'], b['same']) for b in r['branches']]
+    sm = r['summary']; assert sm['branches'] == len(r['branches']) and sm['trusted'] == sum(1 for b in r['branches'] if b['marker'] == 'neutral') and sm['trusted'] + len(sm['changes']) + len(sm['unverified']) == sm['branches'], sm
+    assert r['now'] == 'd%d bt%d' % (r['base']['d'], r['base']['bt']) and any('read as probability: %d of %d branch(es)' % (sm['trusted'], sm['branches']) in l for l in r['text']) and any('(now %s; d = instructions that differ' % r['now'] in l for l in r['text']), r['text'][-8:]
+    assert all(b['how'] in ('stmt', 'expr') for b in r['branches']) and 'statement' in r and (r['statement']['kind'] is not None or all(b['how'] == 'expr' for b in r['branches'])), (r.get('statement'), [b['how'] for b in r['branches']])
+    ks = [b['k'] for b in r['branches']][:2]
+    if len(ks) == 2:
+        d2 = demo.cli(p, 'isolate', 'demo', 'find_slot', '--grid', '--probs', '10,50,90', '--branch', '%d,%d' % tuple(ks), '--pairs', '--inlined', '-j', '4'); r2 = d2['result']
+        assert d2['exit'] == 0 and [b['k'] for b in r2['branches']] == ks and r2['pairs']['mode'] == 'named' and isinstance(r2.get('inlined'), list), (d2['exit'], r2.get('pairs'))
+        assert r2['pairs']['pairs'] in (0, 1) and (r2['pairs']['pairs'] == 0 or (r2['pairs']['rows'] and r2['pairs']['jobs'] >= 0 and {x['why'] for x in r2['pairs']['rows']} == {'named'})), r2['pairs']       # (0: the two are a condition and its operand)
+    assert all(isinstance(b['best'], int) and b['at'].startswith('L') for b in r['branches']) and r['dist_now'] == r['base']['dist'] > 0 and any(l.lstrip().startswith('#0 ') for l in r['text']), r['text'][-6:]
+    if r['level'] != 'unit': assert r['levels'][-1]['kept'] < r['levels'][-1]['functions'], r['levels']                    # bodies were taken out
+    d = demo.cli(p, 'isolate', 'demo', 'find_slot', 'rate_limit', '-j', '4'); r = d['result']
+    assert d['exit'] == 0 and [x['func'] for x in r['funcs']] == ['find_slot', 'rate_limit'] and all(x['isolated'] for x in r['funcs']) and sum(r['levels'].values()) == 2 and sum(r['marked'].values()) == 2, r
+    d = demo.cli(p, 'isolate', 'demo', '--all', '-j', '4'); assert d['exit'] == 0 and {'find_slot', 'rate_limit', 'kind_label'} <= {x['func'] for x in d['result']['funcs']}, d['result']
+    d = demo.cli(p, 'isolate', 'demo', 'no_such_function'); assert d['exit'] == 1, d
+    assert demo.src_state(p) == P['base'] and not [x for x in os.listdir(p + '/.recoder/work/search/work/demo') if x.startswith(('iso_', 'isow_', 'isoref_'))], os.listdir(p + '/.recoder/work/search/work/demo')
+
+TESTS = [x1_env_verify, x2_status_baseline, x3_scan_todo_lint, x3b_candidate_semantic_state, x3c_candidate_line_rows, x3d_variants, x3e_variants_rows_keep_and_cmp_names, x3f_type_variants, x3g_why_and_isolate, x4_forced_regression_is_reverted, x5_run_finds_variants, x6_apply_variants, x7_patches_to_identical, x8_identical_finish]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.example_dir():

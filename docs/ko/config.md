@@ -37,7 +37,7 @@
 | `image` | docker·wine: 이미지 이름 |
 | `exe`, `mount`, `volumes`, `env` | wine: 도구 경로 틀(`{tool}` 자리), 작업 폴더를 붙일 경로, 추가 볼륨, 환경 변수 |
 | `script` | script: `<script> <도구> <인자…>` 로 부를 래퍼 |
-| `caps` | `expect_prob`(`--param builtin-expect-probability` 지원 여부 — GCC 4.9 부터 있다), `expect_patch`(그 옵션이 없는 컴파일러의 본체 `cc1`·`cc1plus` 의 호스트 경로 목록: probe 가 작업 폴더에 `__builtin_expect` 적중률만 바꾼 진단용 사본을 만들어 `-B` 로 앞세운다 — 툴체인 폴더는 읽기만), `dumps`(덤프 옵션 이름: fnsplit·inline·ira·profile) |
+| `caps` | `expect_prob`(`--param builtin-expect-probability` 지원 여부 — GCC 4.9 부터 있다), `expect_patch`(컴파일러 본체 `cc1`·`cc1plus` 의 호스트 경로 목록 — 툴체인 폴더는 읽기만: 그 옵션이 없는 컴파일러에서는 probe 가 작업 폴더에 `__builtin_expect` 적중률만 바꾼 진단용 사본을 만들어 `-B` 로 앞세우고, **옵션이 있는 컴파일러에서도** `isolate` 의 문장 표시가 예측기 표 항목 하나("continue" 또는 "hot label")를 first match 로 바꾼 사본을 만드는 데 쓴다. Docker 이미지 안의 컴파일러면 본체를 호스트로 복사해 그 사본 경로를 적는다), `predict_marker`(문장 표시의 종류를 규칙 대신 지정: `"continue"` | `"label"` 또는 `{ c = …, cxx = … }`), `dumps`(덤프 옵션 이름: fnsplit·inline·ira·profile) |
 | `note` | 판정 근거에 붙는 설명 |
 
 ## [template.<이름>]
@@ -79,6 +79,7 @@
 | `nargs`, `format` | `{함수 = 인자 워드 수}`, `{함수 = 형식 문자열 인자 번호}` — 원형이 없는 바깥 호출용. `ioctl`·`fcntl` 은 기본이 3워드에 셋째는 "남은 값일 수 있음"(그 워드만 다르면 `arity`)이다 — 프로젝트의 호출이 모두 셋째 인자를 넘기면 `nargs = { ioctl = 3 }` 으로 전부 인자로 견준다 |
 | `values`, `strings`, `alloc` | 스텁 반환 범위 `{함수 = [값…]}`, 문자열을 돌려주는 함수 `{함수 = ["글", …]}`, 할당자 `{함수 = 크기 인자 번호}` |
 | `noreturn`, `nofill`, `pure`, `stub` | 돌아오지 않는 함수, 출력 인자를 채우지 않을 함수, 사건으로 치지 않을 함수, 모델 대신 스텁으로 답할 라이브러리 함수 |
+| `bool_returns`, `bool_protos` | `bool_returns = false`: 반환형이 bool 로 선언된 피호출에도 세계의 아무 값이나 준다(기본은 0/1 만 — 선언은 단위의 소스·`protos`·디버그 정보에서 읽는다). `bool_protos = [glob…]`: 그 선언을 더 읽을 파일(`{target}` 가능) |
 | `words` | 문자열 인자·`argv` 낱말에 더할 프로젝트 낱말 |
 | `models` | 선택 모델(`"cow-string"`: GCC 5 앞 libstdc++ 의 COW `std::string`) |
 | `stop_at` | `["이름[:N]", …]` — 그 함수의 N 번째 호출(기본 첫 번째)에서 실행을 정상 끝으로 끝냄(끝나지 않는 함수: `["sleep:1"]`). 보통 `[[exec.func]]` 에 둔다 |
@@ -119,9 +120,14 @@ hook = "tools/exec/key_event.py"      # args(E, world) 가 사건열(인자 목�
 * `[provenance]` — `keywords`(추정 표시 정규식), `noise`, `dead`, `placeholder`(자리표시 선언 접두어), `docs`(추정 기록 문서), `stop_names`, `skip`, `src_ext`, `subdirs`.
 * `[patterns.<패턴 이름>]` — 패턴별 옵션(예: `[patterns.ioctl_struct] helper_prefixes = ["drv_"]` — 호출되지 않아도 함께 바꿀 헬퍼 접두어).
 * `[knowledge] files` — 프로젝트 쪽 패턴 지식 TOML(패키지의 `knowledge/*.toml` 에 더하고, 같은 이름은 덮어쓴다). 항목: `name, kind, cause, evidence, gcc, arch, source`.
+  `[knowledge] why` — `recoder why` 의 종류별 힌트 파일(기본 `<프로젝트>/.recoder/knowledge/why.toml`): `[kind.<종류>]` `title`, `[[kind.<종류>.hint]]` `ref`·`text`·`when`(표시) — 패키지의 일반 힌트 앞에 나온다([commands.md](commands.md) "why 읽는 법").
   프로젝트의 사례(함수 이름·작업 기록)가 든 근거는 여기에 두고 공개 저장소에는 넣지 않는다.
 * `[tests]` — `dir`(프로젝트 테스트 모듈 `test_*.py` — 각 모듈은 `run(verbose, out) → (통과, 실패)` 와 선택 `TITLE`), `modules`(순서), `fixtures`, `pattern_examples`.
 * `[scrub] words` — `scrub-check` 의 기본 금지어 목록, `allow` — 프로젝트가 확인하고 허용한 낱말(패키지의 `knowledge/scrub_allow.toml` 에 더한다). `[skills] dir` — 스킬 문서 폴더.
+* `[wait] limit` — `recoder wait` 한 번의 상한(초). 넘으면 `--timeout` 과 무관하게 종료 코드 3 으로 끝난다(같은 wait 를 다시 부른다) — 전경 명령을 오래 두지 않는 호출자(에이전트 하네스)용.
+  환경 변수 `RECODER_WAIT_LIMIT` 가 있으면 그것이 먼저다. 없거나 0 이면 제한 없음.
+* `[wait] mine = true` — `recoder wait <낱말>`·`--any` 가 이 세션의 명령(환경의 `RECODER_CONTAINER_PREFIX` 가 같은 것)만 본다. 여러 작업자가 한 설정으로 저마다 다른 접두어를 쓰는 프로젝트용
+  (남의 `status`·`crossport` 까지 기다리지 않는다). 명령 줄 `--all` 이 전부를 보고, 환경 `RECODER_WAIT_MINE`(1/0)이 설정보다 먼저다. `--pid` 는 그대로.
 
 값을 어디서 얻나: `recoder env detect <원본>` 의 `path.source_root` → `mount`, `build.timestamps` → `date`, `flags.c.typed` / `flags.c++.typed` → 툴체인의 `c_flags` / `cxx_flags`,
 `cu.order`(또는 `link.order`) → `cus` 의 순서, `compiler.user`·`distro` → 툴체인 이미지(`recoder env dockerfile`). 적은 뒤 `recoder env verify <대상>` 으로 확인한다.

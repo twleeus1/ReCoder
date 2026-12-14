@@ -13,7 +13,12 @@ entry) and the values of the [vars] table (a [vars] value can be overridden per 
   [unit.<name>]       unit of the full build / SHA report (status)
   [families]  crossport groups          [[rule]]  rules for the skill documents
   [probe] [diag] [provenance] [tests] [scrub] [knowledge]
-  [exec] and [[exec.func]]   settings and per-function drivers of `recoder exec` (read by execcmp.options from the raw table)
+  [exec] and [[exec.func]]   settings and per-function drivers of `recoder exec` (read by execcmp.options from the raw table);
+              bool_returns = false: a call out whose callee is declared to return bool gets any value of the world, not 0 / 1 only;
+              bool_protos = [globs]: more files to read such declarations from (besides `protos` and the sources of the unit)
+  [wait]      limit = seconds one `recoder wait` takes at most (it then ends with exit code 3 and is called again; cli.wait_limit);
+              mine = true: `recoder wait <word>` / --any look at the commands of this session only - the ones with the same
+              RECODER_CONTAINER_PREFIX in their environment (cli.wait_mine; --all on the command line looks at every one)
 The keys are described in docs/ko/config.md (Korean) and README.md."""
 import os, re, fnmatch, tomllib
 
@@ -144,6 +149,7 @@ class Config:
         self.tests = ts
         sc = S(raw.get('scrub', {})); self.scrub_words = ab(sc['words']) if sc.get('words') else None; self.scrub = sc
         kn = S(raw.get('knowledge', {})); self.knowledge = [ab(x) for x in kn.get('files', [])]
+        self.why_hints = ab(kn['why']) if kn.get('why') else os.path.join(self.project, '.recoder', 'knowledge', 'why.toml')      # hints of `recoder why` per kind of difference (the numbered solutions of the project's notes)
         self.skills_dir = ab(S(raw.get('skills', {}).get('dir'))) if raw.get('skills', {}).get('dir') else None
         self.pattern_options = raw.get('patterns', {})     # [patterns.<name>] per-pattern options
         self.text = raw.get('text', {})                    # project-side descriptions for report texts (optional)

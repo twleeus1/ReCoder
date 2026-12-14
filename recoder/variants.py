@@ -3,8 +3,8 @@
 The pattern search (`recoder run`) makes its variants itself. This command takes the ones you wrote: a specification file lists
 variants, each a few text replacements in the sources of a target; every variant is applied to a copy, only the CUs it concerns are
 compiled (in parallel, results cached), and one table says per variant how far the watched functions are from the original
-(grade, diff line count d, branch targets bt, line rows), which other functions changed their grade or size, and which variants are the
-same code with the same line rows. Nothing is written to the sources; `--keep DIR` leaves each variant as a directory
+(grade, diff line count d, branch targets bt, line rows), which other functions changed their grade, size or place among the
+functions of the CU, and which variants are the same code with the same line rows. Nothing is written to the sources; `--keep DIR` leaves each variant as a directory
 `recoder apply-patch <target> DIR/<variant>` takes - the edited files, the compiled <CU>.o, the dump files its compiler options made
 and what the compiler said (<CU>.log) - and the current sources compiled the same way in DIR/_base/.
 
@@ -21,13 +21,71 @@ blocks, declaration lines, extents). The line table shows none of it: a closing 
 line of an inlined call and no row. `scopes +N` at the end of a line is the sum over the compiled CUs against the baseline, `--rows`
 names the entries, and a variant with the code and the rows of the baseline and another scope tree is `scopes-only`, not `no-change`.
 
-Verdicts: match (a watched function newly matches) - better (the watched functions are closer: d + bt + pool smaller) - mixed (closer,
-and the size of a watched function is further from the original's than before: `size gap A→B`) - suspect (closer, and the
+Where things stand: two more figures say how far a compiled CU is from the original in what no function holds. `order N` - the
+functions the object emits at another place among the others than they stand in the original (layout.order_obj; for a target
+whose `num` already is that count it is left out) - and `dies N` - the entries directly below the unit of .debug_info that stand
+at another place (dies.py): the abstract instance of every inlined function is written when the compiler first inlines it, so
+their order follows the order the early passes take the functions in, and an edit that changes that order (a call more, a
+function that becomes a leaf) changes the bytes of .debug_info and nothing else. A variant line says `order A→B` / `dies A→B`
+(names behind it) where it changes them against the baseline; with the code, the rows and the scope trees of the baseline and
+another order of the entries it is `dies-only`, not `no-change`, and is no `= <name>` of a variant with another order.
+`dies` counts every entry out of place; the verdict reads the abstract instances among themselves (the other entries follow the
+functions - `order` and the cells say that already).
+
+The other functions of the compiled CUs: an edit in one function of a large CU can change another one - its place among the others
+(the compiler emits the functions in another order), or its code (the inlining budget of the unit). `num A→B` at the end of a line
+says that the num of the CUs - the measure of `recoder status` and of apply: how far the numbered symbols, or for a target scored by
+function order the order of the functions, are from the original's - is another one than in the baseline, `(order: f +1)` names the
+functions the variant emits at another place among the others than the baseline does (places further back +, to the front -), and
+`LOST MATCH: f` in front of the cells names a function of the CU that matched in the baseline and does not any more (watched or
+not; `also changed:` lists the rest - another grade or size).
+
+Stack frame: a watched function that differs shows `frame A/B` - the bytes its prologue takes from sp for locals (`sub sp`), original /
+rebuild, one figure when they agree - and `slots N/M`: N of the M sp offsets of the original that the alignment of the two
+instruction sequences pairs with another offset in the rebuild (frames.py; a slot that only moved with a larger frame does not
+count). `frame` differs: the rebuild has a local or temporary more or fewer. `frame` the same and `slots` large: the same locals in
+another order - the order of the declarations, of the case bodies of a switch, of the branches of an if. In the line of a variant
+a figure it changes reads `404→412` / `slots 40→28/140`; `--rows` names the slots (`sp+32 → sp+56`). Not part of the verdict.
+
+Link check: a variant judged match / better / mixed / suspect (`--link all`: every variant that compiles, `--link none`: none) is
+also built whole in a copy - every CU and the link, what `recoder verify` does - next to the current sources, and its linked file
+is compared with the original's and the baseline's (layout.py): the size of `.text`, filesz / memsz of each LOAD segment and
+where the later ones begin, the size of the file. The (base) line then ends in `link:` with the figures of the current sources
+(`=` behind a figure: the original's) and the SHA-256 of the linked file. The figures are taken apart - per function its code,
+its unwind entry, its line program; per section what the functions leave of it (layout.decompose) - and a variant is held to
+the parts it alters: one that moves such a part away from the original says `LINK AWAY: .text padding 320 -> 324 (original 316),
+.text 0x148a4 -> 0x148ac (original 0x148a4)` in front of its cells and is `mixed`, not better or match - a function that
+comes 4 bytes closer to its original size can push `.text` 8 bytes away from it (the padding in front of an aligned function
+behind it), and the cells of the functions do not show it. A figure that ends further from the original only by functions the
+variant does not alter (one function reaches the original, others still differ the other way) is not held against it: `link:
+<figure> ... further, by parts the change does not alter`. `link =`: the figures of the baseline; `link: <figure> ... closer`:
+it moved towards the original. The builds run up to -j at a time, each in a verify copy of its own, and are cached per source
+text. `num` in a line is the num of the compiled CUs alone; `num(all CUs) A→B` behind the link figures that of the whole target
+- what `recoder apply-patch` and `recoder status -v` print.
+
+Linked files: the builds of the link check leave nothing behind - the output directory goes with the verify copy. `--keep DIR
+--keep-linked` leaves the linked file of every variant that is built whole (the link check, --full), and of the current sources,
+in DIR/<name>/<product> (`_base` for the current sources) and lists the paths below the table: the files `recoder exec <unit>
+--rebuilt <file> <function...>` runs, before anything is applied. `--exec [WORLDS]` runs that comparison itself - the watched
+functions of each linked file against the original in the emulator - and ends the line of a variant in `exec: no difference
+in N function(s), W worlds` or `EXEC DIFFERS: f K of W worlds (not in the baseline: f)`; it is not part of the verdict.
+
+Verdicts: match (a watched function newly matches) - better (the watched functions are closer: d + bt + pool smaller) - mixed (closer
+or a new match, and it costs something: the size of a watched function is further from the original's than before - `size gap
+A→B` -, the functions of a CU are emitted in an order further from the original's - `num A→B` -, the linked file is further from
+the original's - `LINK AWAY` -, or a function of the CU that
+matched does not any more - `LOST MATCH`) - suspect (closer, and the
 sign-sensitive instructions of a watched function - signed / unsigned conditions, asr / lsr, sxt / uxt, the conversions and the
 signed / unsigned run-time helpers; signs.py - are further from the original's than before: `sign A→B` with the counts. Fewer
 differing lines because a `< 0` check is gone or two bodies became one is another program, not an improvement) - same - illusory -
-worse - rows-only - scopes-only (the code and the rows of the baseline, another scope tree in the debug information) - no-change -
+worse - rows-only - scopes-only (the code and the rows of the baseline, another scope tree in the debug information) - dies-only
+(code, rows and scope trees of the baseline, the entries of .debug_info in another order: `dies A→B`) - no-change -
 error (the compiler rejects it; a worker that died) - bad (an edit does not fit).
+A variant whose watched functions are as far from the original as in the baseline is judged by where things stand: `better`
+when num, `order` or the abstract instances of `dies` come closer to the original and none moves away, `worse` when one moves
+away (`mixed`: both), `same` when they stay; a variant that is closer in its functions and moves `order` or them away is `mixed`. The link check also
+compares the order of the functions and of the entries of .debug_info of the linked file (`order A→B`, `dies A→B` behind
+`link:`; further from the original: LINK AWAY), and builds a `dies-only` variant that comes closer.
 The (base) line names, per watched function, the sign-sensitive instructions the original has more / fewer of (`sign N`): a pair
 that moved in opposite directions says that a declaration has the other signedness there.
 
@@ -36,6 +94,10 @@ from the sources: every declaration of an integer type in the functions (return 
 for-declarations, casts) gets the other types of its width, one site at a time. `--kinds ret,param,local,cast` narrows the sites,
 `--to width|sign|both|all` the alternatives, `--alias NAME=TYPE` names a typedef of the project, `--with NAME[,NAME]` makes
 variants part of BASE and sweeps on top of them, `--emit FILE` writes the variants as a specification file to edit by hand.
+`--combine line` adds every combination of the types of the variables one source line declares (each variant of a line replaces
+the whole line, so they cannot be put together from `--emit`), `--combine K` every combination of two .. K sites; `--callees [N]`
+takes the return type and the parameters of the functions the named ones call (defined in the same file or a header, N levels
+deep) into the sweep - the watched functions stay the named ones.
 
 Specification: a Python file (run as it is: build the list with loops and the helpers below) or a JSON file, with these names.
 In a Python file they are read in upper case exactly as written here - any other name (`base`, `file`, `funcs`, a loop variable) is
@@ -66,7 +128,7 @@ Helpers for specification files (`from recoder.variants import grid, insert_each
                                             -> {'<anchor label><line label>': [(anchor, anchor + line)]}
   types(target, functions, kinds=, to=)     the type variants of `--types` as {name: edits}, to join with your own"""
 import os, re, sys, json, shutil, locale, itertools, runpy, difflib
-from . import core, search, guards, signs
+from . import core, search, guards, signs, frames
 
 _ENC = locale.getpreferredencoding(False) or 'utf-8'      # the encoding recoder reads and writes sources in (open() without one)
 
@@ -161,7 +223,7 @@ def _edit(e, file, where):
     if not (d['count'] == 'all' or (isinstance(d['count'], int) and d['count'] >= 1)): raise SpecError("%s: count is a number or 'all': %r" % (where, d['count']))
     return d
 
-def with_types(t, spec, funcs=(), kinds=None, to='both', alias=None, take=()):
+def with_types(t, spec, funcs=(), kinds=None, to='both', alias=None, take=(), combine=None, callees=0, limit=None):
     """`--types` / `--with`: add the type variants of the functions `funcs` (typesweep.sweep) to a specification, and make the
     variants named in `take` part of its BASE. The type variants are made from the sources with BASE applied, and made again after
     each variant taken into BASE (the lines around it have changed); a variant of the specification itself keeps its name over one
@@ -172,7 +234,7 @@ def with_types(t, spec, funcs=(), kinds=None, to='both', alias=None, take=()):
         if not funcs: return None
         B0, err = apply_edits(F0, spec['base'], enc)
         if err: raise SpecError('BASE: ' + err)
-        try: return typesweep.sweep(t, list(funcs), F=B0, kinds=kinds or typesweep.KINDS, to=to, alias=alias)
+        try: return typesweep.sweep(t, list(funcs), F=B0, kinds=kinds or typesweep.KINDS, to=to, alias=alias, combine=combine, callees=callees, limit=limit or typesweep.LIMIT)
         except typesweep.SweepError as e: raise SpecError(str(e))
     sw = gen()
     for n in take:
@@ -183,7 +245,7 @@ def with_types(t, spec, funcs=(), kinds=None, to='both', alias=None, take=()):
     spec['variants'] = hand + [(n, e, '') for n, e, m in (sw['variants'] if sw else ()) if n not in have]
     if sw:
         spec['meta'] = {n: m for n, e, m in sw['variants'] if n not in have}; spec['notes'] = list(spec.get('notes') or []) + sw['notes']
-        spec['notes'].append('type variants (%s): %s' % (sw['model'], '; '.join('%s %s:%d-%d %d site(s), %d variant(s)' % (v['name'], v['file'], v['first'], v['last'], v['sites'], v['variants']) for v in sw['funcs'].values())))
+        spec['notes'].append('type variants (%s): %s' % (sw['model'], '; '.join('%s%s %s:%d-%d %d site(s), %d variant(s)' % (v['name'], ' (called by %s)' % v['callee_of'] if v.get('callee_of') else '', v['file'], v['first'], v['last'], v['sites'], v['variants']) for v in sw['funcs'].values())))
     return sw
 
 # ---------------------------------------------------------------- applying edits (byte for byte)
@@ -258,7 +320,7 @@ def cus_for(t, F0, mods, given=()):
 
 # ---------------------------------------------------------------- the run
 RANK = dict(match=0, better=1, mixed=2, suspect=3, same=4, illusory=5, worse=6)
-RANK.update({'rows-only': 7, 'scopes-only': 7, 'no-change': 8, 'error': 9, 'bad': 10})
+RANK.update({'rows-only': 7, 'scopes-only': 7, 'dies-only': 7, 'no-change': 8, 'error': 9, 'bad': 10})
 
 BASE_DIR = '_base'      # the directory of --keep that holds the current sources compiled (no variant can have the name)
 BASE_ROW = '_BASE'      # ... and the one that holds BASE alone; the line of the table is `(BASE)`
@@ -285,20 +347,39 @@ def _cell(r, fn):
     ss = (r.get('signs') or {}).get(fn)             # [multiset of the original, of the rebuild] of the sign-sensitive instructions (signs.py)
     if ss and ss[0] is not None and ss[1] is not None:
         c['sign'] = 0 if ok else signs.dist(ss[0], ss[1]); c['signs'] = {} if ok else signs.delta(ss[0], ss[1]); c['_sg'] = ss
+    fr = (r.get('frames') or {}).get(fn)            # the stack frame against the original's (frames.py): [original, rebuild] bytes of the `sub sp`, of the pushes, and the slots that pair with another offset
+    if fr and not ok: c['frame'] = fr['frame']; c['push'] = fr['push']; c['slots'] = fr['slots']; c['slots_of'] = fr['of']; c['slot_pairs'] = fr['pairs']; c['slots_unpaired'] = fr['unpaired']
     return c
 
-def verdict(code_same, rows_moved, dcu, newmatch, ddist, sign_away=False, size_away=False, scopes_moved=False):
+def verdict(code_same, rows_moved, dcu, newmatch, ddist, sign_away=False, size_away=False, scopes_moved=False, num_away=False, lost=False, link_away=False,
+            dies_moved=False, place_closer=False, place_away=False):
     """The verdict of a variant that compiles. code_same: every loaded byte is that of the baseline (rows_moved: a line row is not;
     scopes_moved: the rows are and a scope tree of the debug information is not - the call line of an inlined call, a lexical block);
     dcu: matches of the CUs against the baseline; newmatch: a watched function newly matches; ddist: the distance (d + bt + pool) of
     the watched functions against the baseline; sign_away / size_away: a watched function that still differs has its
-    sign-sensitive instructions / its size further from the original's than in the baseline."""
-    if code_same: return 'rows-only' if rows_moved else ('scopes-only' if scopes_moved else 'no-change')
+    sign-sensitive instructions / its size further from the original's than in the baseline; num_away: the functions of a CU
+    are emitted in an order further from the original's (`num`: what the linker lays out - an edit in one function can move another
+    one of the CU); lost: a function of the CU that matched in the baseline does not any more; link_away: the linked file of the
+    whole target is further from the original's than that of the baseline - the size of `.text`, a LOAD segment, the size of the
+    file (the link check, layout.compare). A variant that is closer and pays with any of them is `mixed`, a new match too.
+    Where things stand: dies_moved - the entries of .debug_info of a CU stand in another order than in the baseline (the abstract
+    instances of inlined functions: with the code, the rows and the scope trees of the baseline that alone is `dies-only`, not
+    `no-change` - the linked file is another one); place_away / place_closer - the order the functions are emitted in (order),
+    their numbered symbols (num) or the entries of .debug_info (dies) end further from / closer to the original's. A variant
+    whose watched functions are as far as in the baseline is `better` when only that comes closer, `worse` when it moves away
+    (`mixed`: both), `same` when it stays; a variant that is closer in its functions and pays with it is `mixed`."""
+    if code_same: return 'rows-only' if rows_moved else ('scopes-only' if scopes_moved else ('dies-only' if dies_moved else 'no-change'))
     if dcu < 0: return 'worse'
-    if newmatch: return 'match'
+    away = num_away or place_away
+    if newmatch: return 'mixed' if (away or lost or link_away) else 'match'
     if dcu > 0 and ddist >= 0: return 'illusory'            # more matches in the CU, none of them a watched function and those no closer: the functions behind the edit fell into place (alignment)
-    if ddist < 0: return 'suspect' if sign_away else ('mixed' if size_away else 'better')      # closer in differing lines - and further in what the lines do, or in size?
-    return 'worse' if ddist > 0 else 'same'
+    if ddist < 0: return 'suspect' if sign_away else ('mixed' if (size_away or away or lost or link_away) else 'better')      # closer in differing lines - and further in what the lines do, in size, in the order of the functions, in the linked file, or at the price of a match?
+    if ddist > 0: return 'worse'
+    if away: return 'mixed' if place_closer else 'worse'    # the watched functions as far as before: what the variant does to where things stand (the order of the functions, num, the entries of .debug_info)
+    if place_closer: return 'mixed' if (lost or link_away) else 'better'
+    return 'same'
+
+LINK_JUDGES = ('match', 'better', 'mixed', 'suspect')          # the verdicts whose variants the link check builds by default (--link auto): what one would apply
 
 def _gap(c):
     """How far the size of a function is from the original's."""
@@ -317,6 +398,38 @@ def _rowchg(b, r, link):
     if sb is None or sr is None: return None
     return sorted(link[f] for f, v in sb.items() if link.get(f) in sr and sr[link[f]][2] != v[2])
 
+def _orderchg(b, r, link, cu):
+    """The functions of a CU that the candidate r emits at another place among the others than the baseline b does (code_state
+    order; the functions both have, the candidate's symbols) -> [dict(func, cu, by = places further back (+) or to the front (-))]
+    for the fewest functions that have to move to turn one order into the other; None when a result carries no order."""
+    ob, orr = (b.get('code') or {}).get('order'), (r.get('code') or {}).get('order')
+    if ob is None or orr is None: return None
+    have = set(orr); A = [link[f] for f in ob if link.get(f) in have]; inb = set(A); Bq = [f for f in orr if f in inb]
+    if A == Bq: return []
+    from . import scopes
+    pos = {f: k for k, f in enumerate(Bq)}; keep = scopes._stay([pos[f] for f in A])
+    return [dict(func=f, cu=cu, by=pos[f] - k) for k, f in enumerate(A) if k not in keep]
+
+def _place(R, CUS):
+    """Where the things of the compiled CUs stand against the original, summed (search.place_state of each result) -> dict(
+    ord = functions emitted at another place among the others (None: a result does not carry it, or num counts just that),
+    ord_first = their names, dies = entries of .debug_info out of place (None: no debug information), dies_first = their names,
+    dies_abs = the abstract instances among them, compared among themselves - what a variant is judged by: the other entries
+    follow the functions, which `order` and the cells already say)."""
+    from . import dies as D
+    out = dict(ord=None, ord_first=[], dies=None, dies_first=[], dies_abs=None)
+    if CUS and all(R[cu].get('ordgap') is not None for cu in CUS):
+        out['ord'] = sum(R[cu]['ordgap'][0] for cu in CUS); out['ord_first'] = [x for cu in CUS for x in R[cu]['ordgap'][1]][:6]
+    if CUS and all(R[cu].get('dies') is not None for cu in CUS):
+        out['dies'] = sum(R[cu]['dies']['dist'] for cu in CUS); out['dies_first'] = [D.first_text([f], 1, cu=len(CUS) > 1) for cu in CUS for f in R[cu]['dies'].get('first') or ()][:6]
+        out['dies_abs'] = sum(R[cu]['dies'].get('abs', R[cu]['dies']['dist']) for cu in CUS)
+    return out
+
+def _dies_dig(r):
+    """The order of the entries of .debug_info of a compiled CU, as a digest (None: the result does not carry it)."""
+    d = r.get('dies')
+    return None if not d else sorted((k, v[1]) for k, v in (d.get('state') or {}).items())
+
 def _scopechg(b, r, link):
     """The functions of a CU (symbols of the candidate r) whose scope tree is another one than in the baseline b: another count of
     entries that differ from the original, or the same count in another tree. None when the results carry no trees."""
@@ -325,13 +438,132 @@ def _scopechg(b, r, link):
     back = {v: k for k, v in link.items()}
     return sorted(f for f in set(sr) | {link[x] for x in sb if x in link} if sb.get(back.get(f, f)) != sr.get(f))
 
-def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=print, dump=None, taken=()):
+def linked_path(t, keep, name):
+    """Where the linked file of a variant (or of `_base`) is left below the directory keep."""
+    return '%s/%s/%s' % (keep, name, os.path.basename(core.product(t)))
+
+def link_check(t, live, baserow, link='auto', J=1, notes=None, progress=None, bfull=None, keep=None):
+    """The link check of a run: the variants of `live` (rows that carry their verdict, `_vargs` and `_mods`) that look like
+    progress (link 'auto': LINK_JUDGES) - or all that compiled ('all') - are built whole in a copy, next to the current sources,
+    and the linked files compared with the original's (layout.compare): r['link'] = dict(rows, away[], closer[], changed[], equal,
+    size, identical, sha, num (over all CUs), dnum, text) or dict(error); baserow['link'] = the figures of the current sources,
+    baserow['num_all'] their num over all CUs. A variant whose linked file moves away from the original is judged again with
+    link_away (match / better -> mixed; r['judge_unlinked'] = what it was) and carries r['link_away'] = the figures.
+    A variant the full build of --full already built is read from that build. Nothing is built when no variant qualifies.
+    keep: a directory - the linked file of every variant that is built, and of the current sources, is left there as
+    <keep>/<variant>/<product> (linked_path; `_base` for the current sources) and named in r['link']['kept'] /
+    baserow['link']['kept']: the files `recoder exec <unit> --rebuilt <file> <function...>` runs. A result of the cache is
+    taken only while its file is there, else the variant is built again for it."""
+    from . import layout
+    notes = notes if notes is not None else []
+    if link not in ('auto', 'all'): return
+    cand = [r for r in live if '_mods' in r and r.get('judge') not in (None, 'error', 'bad') and (link == 'all' or r['judge'] in LINK_JUDGES or (r['judge'] == 'dies-only' and ((r.get('ddies') or 0) < 0 or (r.get('dabs') or 0) < 0)))]      # (dies-only and closer: the linked file may be the original now)
+    if not cand: return
+    todo = [r for r in cand if not (r.get('_full') and 'layout' in r['_full'])]
+    say = progress or (lambda s: None); t0 = __import__('time').time(); done = [0]
+    say('  [variants] link check: %d variant(s) judged %s%s, each built whole in a copy and its linked file compared with the original (.text, LOAD segments, size) ...' % (
+        len(cand), ' / '.join(sorted({r['judge'] for r in cand}, key=lambda k: RANK.get(k, 9))), ' and the current sources' if bfull is None else ''))
+    def tick(i):
+        done[0] += 1; el = __import__('time').time() - t0; n = len(todo) + (bfull is None)
+        if done[0] < n: say('  [variants] link check: %d/%d build(s), %d s elapsed, about %d s left' % (done[0], n, el, el / done[0] * (n - done[0])))
+    try:
+        if keep: L = search.link_states(t, ([{}] if bfull is None else []) + [r['_mods'] for r in todo], J, tick, keep=([linked_path(t, keep, BASE_DIR)] if bfull is None else []) + [linked_path(t, keep, r.get('dir') or r['name']) for r in todo])
+        else: L = search.link_states(t, ([{}] if bfull is None else []) + [r['_mods'] for r in todo], J, tick)
+    except Exception as e:
+        notes.append('link check: failed (%r) - no variant was checked against the linked original' % (e,)); return
+    lb = L[0] if bfull is None else bfull; res = dict(zip([id(r) for r in todo], L[(bfull is None):]))
+    ke = sorted({x['keep_error'] for x in [lb] + list(L) + [r['_full'] for r in cand if r.get('_full')] if x.get('keep_error')})
+    if ke: notes.append('linked files: not all could be left in %s (%s)' % (keep, '; '.join(ke)[:300]))
+    if 'error' in lb or not (lb.get('layout') or {}).get('elf'):
+        notes.append('link check: the current sources do not build to a linked ELF file in a copy (%s) - no variant was checked against the linked original' % (lb.get('error') or lb.get('layout_error') or 'no ELF product')[-200:]); return
+    O = layout.read(core.orig(t))
+    if 'detail' not in O:                                         # (its parts - per function, per section: what a variant is held to, layout.judge)
+        try: O = dict(O, **{k: v for k, v in layout.full(core.orig(t)).items() if k == 'detail'})
+        except Exception: pass
+    c0 = layout.compare(O, None, lb['layout'])
+    baserow['link'] = dict(rows=c0['rows'], equal=c0['equal'], size=lb['size'], identical=lb.get('identical'), sha=lb['layout'].get('sha'), orig_sha=O.get('sha'), place=_link_place(None, lb))
+    if lb.get('kept'): baserow['link']['kept'] = lb['kept']
+    baserow['num_all'] = lb.get('numgap')
+    for r in cand:
+        lv = r['_full'] if id(r) not in res else res[id(r)]
+        if 'error' in lv or not (lv.get('layout') or {}).get('elf'): r['link'] = dict(error=(lv.get('error') or lv.get('layout_error') or 'no ELF product')[-300:]); continue
+        c = layout.compare(O, lb['layout'], lv['layout'])
+        r['link'] = dict(rows=c['rows'], away=c['away'], held=c['held'], explained=c['explained'], breakdown=layout.breakdown(c, 'variant'), closer=c['closer'], changed=c['changed'], equal=c['equal'], size=lv['size'],
+                         identical=bool(lv.get('identical')), sha=lv['layout'].get('sha'), num=lv.get('numgap'), dnum=(lv.get('numgap') or 0) - (lb.get('numgap') or 0), text=layout.held_text(c),
+                         place=_link_place(lb, lv))
+        if lv.get('kept'): r['link']['kept'] = lv['kept']
+        pa = _place_away(r['link']['place'])                      # the order of the functions / of the abstract instances of the linked file ends further from the original's
+        if (c['held'] or pa) and not lv.get('identical'):         # (held to the parts it alters - a sum that ends further only by parts it does not alter is no regression)
+            r['link_away'] = list(c['held']) + ['%s of the linked file' % ('the order of the functions' if k == 'order' else 'the abstract instances of .debug_info') for k in pa]
+            j0 = r['judge']; r['judge'] = verdict(*r['_vargs'], link_away=True, **(r.get('_vkw') or {}))
+            if r['judge'] != j0: r['judge_unlinked'] = j0
+
+def _link_place(lb, lv):
+    """Where things stand in the linked file of a variant lv against that of the baseline lb (link results; lb None: lv is the
+    baseline) -> {'order': [before, after, names], 'dies': [before, after, names]} - the functions that stand at another place
+    among the others than in the original, the entries of .debug_info that do (behind the names: the abstract instances among
+    themselves, before and after - what counts as further from the original); a figure the results do not carry is left out."""
+    from . import dies
+    out = {}
+    o = lv.get('order'); d = lv.get('dies')
+    if o is not None: out['order'] = [((lb.get('order') or {}).get('moved') if lb is not None else None), o['moved'], ['%s %+d' % (m['func'][:32], m['by']) for m in o.get('first') or ()][:4]]
+    if d is not None:
+        bd = (lb.get('dies') or {}) if lb is not None else {}
+        out['dies'] = [bd.get('dist') if lb is not None else None, d['dist'], [dies.first_text([f], 1) for f in (d.get('first') or ())[:4]], bd.get('abs', bd.get('dist')) if lb is not None else None, d.get('abs', d['dist'])]
+    return out
+
+def _place_away(pl):
+    """The figures of _link_place that end further from the original: the functions out of place, the abstract instances."""
+    out = []
+    for k, v in (pl or {}).items():
+        b, a = (v[3], v[4]) if (k == 'dies' and len(v) > 4) else (v[0], v[1])
+        if b is not None and a > b: out.append(k)
+    return out
+
+def _place_text(pl, base=False):
+    """_link_place as text: ` order 5→0` / ` dies 0→3 (main.c: memcpy -12, ...)`; base: the figures of the baseline alone."""
+    s = ''
+    for k in ('order', 'dies'):
+        v = (pl or {}).get(k)
+        if not v: continue
+        if base:
+            if v[1]: s += '  %s %d (%s%s)' % (k, v[1], ', '.join(v[2][:3]), ' ...' if v[1] > len(v[2][:3]) else '')
+        elif v[0] is not None and v[0] != v[1]: s += '  %s %d→%d%s' % (k, v[0], v[1], ' (%s%s)' % (', '.join(v[2][:3]), ' ...' if v[1] > len(v[2][:3]) else '') if v[1] else '')
+    return s
+
+def _link_tail(r):
+    """What the link check says of a variant, for its line -> (text in front of the cells, text behind them)."""
+    from . import layout
+    lk = r.get('link')
+    if not lk: return '', ''
+    if 'error' in lk: return '', '   link: not built (%s)' % ' '.join(lk['error'].split())[-100:]
+    nm = '  num(all CUs) %d→%d' % (lk['num'] - lk['dnum'], lk['num']) if lk.get('dnum') else ''
+    if lk.get('identical'): return '', '   link: IDENTICAL to the original'
+    pa = _place_away(lk.get('place'))
+    nm += _place_text({k: v for k, v in (lk.get('place') or {}).items() if k not in pa})      # (the order of the functions / of the entries of .debug_info of the linked file, where the variant changes it; what ends further is said in front)
+    held = lk.get('held', lk['away'])                             # (what the variant is held to: the parts it alters - layout.judge; a record of before: the figures that end further)
+    also = lambda x: x['name'] in lk['changed'] and not (x['away'] and x['name'] in held)
+    if held or pa:
+        cells = '  '.join(layout.cell(x) for x in lk['rows'] if also(x))
+        return '   LINK AWAY: %s' % ', '.join(x for x in (lk['text'] if held else '', ' '.join(_place_text({k: lk['place'][k]}).strip() for k in pa)) if x), ('   link also: ' + cells + nm) if cells else ('   link also:' + nm if nm else '')
+    if lk['changed']: return '', '   link: ' + '  '.join(layout.cell(x) for x in lk['rows'] if x['name'] in lk['changed']) + nm
+    return '', '   link = (the figures of the baseline)' + nm
+
+def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=print, dump=None, taken=(), link='auto', progress=None, keep_linked=None):
     """-> dict(target, cus, watched, base{...}, variants[{name, judge, ...}], counts{judge: n}, jobs, kept, dump, notes[],
     with_base = the line of BASE alone (a variant record, name '(BASE)') when the specification has a BASE)
     only = the variants to run; taken = the variants `--with` made part of BASE (with_types): they are no variants of the
     specification any more, so one that only names as well is answered by the line (BASE) - with nothing else in only, that line
-    alone is the result."""
+    alone is the result.
+    link: 'auto' (the variants judged match / better / mixed / suspect), 'all' (every variant that compiles) or 'none' - the
+    variants whose linked file is compared with the original's and the baseline's (the link check: the whole target built in a
+    copy, search.link_states; a variant that moves a part it alters - of a function, of a section - away from the original is
+    `mixed`, and says LINK AWAY). progress: where the lines about the link check go (a function of one string).
+    keep_linked: a directory (--keep-linked: that of --keep) - the linked file of every variant the link check or --full
+    builds, and of the current sources, is left there as <directory>/<variant>/<product> (`_base`: the current sources);
+    the result names them: linked = {variant | '(base)' | '(BASE)': path}."""
     F0 = read_sources(t); enc = spec.get('encoding'); nm = guards.src_namer(t); dump = (dump if dump is not None else spec.get('dump') or '').strip()
+    link_mode = link                                  # (`link` is the symbol pairing of a CU further down)
     B0, err = apply_edits(F0, spec['base'], enc)
     if err: raise SpecError('BASE: ' + err)
     rows = []; edited = set(); allmods = {}; meta = spec.get('meta') or {}; notes = list(spec.get('notes') or []); brow = None
@@ -364,6 +596,7 @@ def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=p
     base = core.base_dir(t)
     # the functions to watch: the ones asked for, else the ones the edits touch - as the symbols of the baseline compile of each CU
     want = [core.base_name(x) for x in (list(funcs) or list(spec.get('funcs') or []))]
+    named = [] if want else [core.base_name(x) for x in spec.get('watch_named') or ()]      # (--types --callees: the functions named, where they have a symbol - else what the edits touch, as without it)
     b0 = dict(zip(CUS, [r for _, r in search.pool([(t, cu, {}, (), '', base, 'code') for cu in CUS], J)]))
     for cu, r in b0.items():
         if 'error' in r: raise SpecError('the baseline of CU %s does not compile: %s' % (cu, r['error']))
@@ -372,6 +605,9 @@ def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=p
         syms = sorted(b0[cu]['funcs'])
         if want: watch[cu] = tuple(s for s in syms if s in want or core.base_name(s) in want or nm(s) in want)
         else: watch[cu] = tuple(s for s in syms if nm(s) in edited or core.base_name(s) in edited)
+    if named:
+        wn = {cu: tuple(s for s in sorted(b0[cu]['funcs']) if s in named or core.base_name(s) in named or nm(s) in named) for cu in CUS}
+        if any(wn.values()): watch = wn
     if want:
         got = {core.base_name(s) for c in watch.values() for s in c} | {nm(s) for c in watch.values() for s in c} | {s for c in watch.values() for s in c}
         missing = [w for w in want if w not in got]
@@ -394,7 +630,9 @@ def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=p
     for s, c in basecell.items():                           # what the difference to the original's sign-sensitive instructions suggests
         h = signs.hint(*basesg[s]) if (c and basesg[s] and c.get('sign')) else ''
         if h: c['sign_hint'] = h
-    baserow = dict(cu={cu: [B[cu]['match'], B[cu]['total']] for cu in CUS}, funcs=basecell, line=sum(B[cu].get('line', 0) for cu in CUS), rowdist=sum(_rowdist(B[cu]) for cu in CUS))
+    baserow = dict(cu={cu: [B[cu]['match'], B[cu]['total']] for cu in CUS}, funcs=basecell, line=sum(B[cu].get('line', 0) for cu in CUS), rowdist=sum(_rowdist(B[cu]) for cu in CUS),
+                   num=sum(B[cu].get('numgap') or 0 for cu in CUS))            # (num: how far the numbered symbols / the order of the functions of the CUs are from the original's - core._numgap)
+    baserow.update(_place(B, CUS))                           # (ord: functions the CUs emit at another place among the others than the original has them; dies: entries of .debug_info out of place - search.place_state)
     if all(B[cu].get('scopes') is not None for cu in CUS) and CUS: baserow['scopedist'] = sum(search.scope_dist(B[cu]) for cu in CUS)      # (entries of the scope trees that differ from the original, over the CUs)
     on = sorted({n for cu in CUS for n in B[cu].get('optnote', ())})
     if on: baserow['optnote'] = on
@@ -409,6 +647,11 @@ def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=p
         if on: r['optnote'] = on
         r['cu'] = {cu: [R[cu]['match'], R[cu]['total']] for cu in CUS}; r['dcu'] = sum(R[cu]['match'] - B[cu]['match'] for cu in CUS)
         r['line'] = sum(R[cu].get('line', 0) for cu in CUS); r['rowdist'] = sum(_rowdist(R[cu]) for cu in CUS)
+        r['num'] = sum(R[cu].get('numgap') or 0 for cu in CUS); r['dnum'] = r['num'] - baserow['num']; order = []
+        r.update(_place(R, CUS)); r['dord'] = (r['ord'] - baserow['ord']) if (r.get('ord') is not None and baserow.get('ord') is not None) else 0
+        r['ddies'] = (r['dies'] - baserow['dies']) if (r.get('dies') is not None and baserow.get('dies') is not None) else 0
+        r['dabs'] = (r['dies_abs'] - baserow['dies_abs']) if (r.get('dies_abs') is not None and baserow.get('dies_abs') is not None) else 0
+        r['dieschg'] = [cu for cu in CUS if _dies_dig(B[cu]) != _dies_dig(R[cu])] if (r.get('dies') is not None and baserow.get('dies') is not None) else None
         cells = {}; other = []; code_same = True; moved = 0; rowchg = []; scopechg = []
         for cu in CUS:
             link = search.relink(B[cu]['funcs'], R[cu]['funcs']); cb, cr = (B[cu].get('code') or {}), (R[cu].get('code') or {})
@@ -419,6 +662,9 @@ def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=p
             sch = _scopechg(B[cu], R[cu], link)
             if sch is None: scopechg = None
             elif scopechg is not None: scopechg += sch
+            och = _orderchg(B[cu], R[cu], link, cu)
+            if och is None: order = None
+            elif order is not None: order += och
             for s in watch[cu]:
                 k = link.get(s); c = cells[s] = _cell(R[cu], k) if k else None
                 if c is None: continue
@@ -438,12 +684,13 @@ def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=p
                 if v[2] != w[2] or v[1] != w[1]: other.append(dict(func=s, cu=cu, before=v[2], after=w[2], rsize=[v[1], w[1]]))      # another grade or another size: its code changed
                 elif (cb.get('funcs') or {}).get(s) != (cr.get('funcs') or {}).get(k): moved += 1               # other bytes, the same grade and size: mostly a function that only moved (padding, a branch to a neighbour)
             other += [dict(func=k, cu=cu, before=None, after=R[cu]['funcs'][k][2]) for k in sorted(set(R[cu]['funcs']) - set(link.values()))]
-        r['funcs'] = cells; r['other'] = other; r['moved'] = moved; r['rowchg'] = rowchg; r['scopechg'] = scopechg
+        r['funcs'] = cells; r['other'] = other; r['moved'] = moved; r['rowchg'] = rowchg; r['scopechg'] = scopechg; r['order'] = order
         if 'scopedist' in baserow and all(R[cu].get('scopes') is not None for cu in CUS): r['scopedist'] = sum(search.scope_dist(R[cu]) for cu in CUS); r['dscopes'] = r['scopedist'] - baserow['scopedist']
         # the same variant = the same code and, function by function, the same row list (lines, discriminators, statement flags, offsets); without row lists the lines that have code
         dig = '|'.join(str((R[cu].get('code') or {}).get('all')) for cu in CUS) + '|' + '|'.join('%s:%s' % (cu, sorted((f, v[2]) for f, v in R[cu]['rowsig'].items()) if R[cu].get('rowsig') is not None
                                                                                                    else sorted((R[cu].get('rows') or {}).items())) for cu in CUS) + '|%d' % r['line']
         dig += '|' + '|'.join(repr(sorted((R[cu].get('scopes') or {}).items())) for cu in CUS)             # (... and the same scope trees)
+        dig += '|' + '|'.join(repr(_dies_dig(R[cu])) for cu in CUS)                                        # (... and the entries of .debug_info in the same order: the order of the abstract instances of inlined functions)
         if dig in seen: r['same_as'] = seen[dig]
         else: seen[dig] = r['name']
         dist = lambda C: sum((c or {}).get('dist') or 0 for c in C.values()) + sum(10 ** 6 for c in C.values() if c is None or c.get('dist') is None)
@@ -457,14 +704,35 @@ def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=p
         r['sign_away'] = [s for s in diffs if cells[s].get('sign') is not None and basecell[s].get('sign') is not None and cells[s]['sign'] > basecell[s]['sign']]
         r['size_away'] = [s for s in diffs if _gap(cells[s]) > _gap(basecell[s])]
         rows_moved = bool(r['drows'] or r['dline'] or rowchg or any((cells[s] or {}).get('rows') != (basecell[s] or {}).get('rows') for s in cells))
-        r['judge'] = verdict(code_same, rows_moved, r['dcu'], bool(newm), r['ddist'], bool(r['sign_away']), bool(r['size_away']), bool(scopechg))
+        r['_vargs'] = (code_same, rows_moved, r['dcu'], bool(newm), r['ddist'], bool(r['sign_away']), bool(r['size_away']), bool(scopechg), r['dnum'] > 0, bool(r['lostmatch']))
+        r['_vkw'] = dict(dies_moved=bool(r['dieschg']), place_closer=r['dnum'] < 0 or r['dord'] < 0 or r['dabs'] < 0, place_away=r['dord'] > 0 or r['dabs'] > 0)      # (the entries of .debug_info: by the abstract instances - the others follow the functions)
+        r['judge'] = verdict(*r['_vargs'], **r['_vkw']); r['_mods'] = mods
         if full == 'all' or (full == 'best' and r['judge'] in ('match', 'better')):
-            v = search.verify_copy(t, mods)
+            v = search.verify_copy(t, mods, keep=linked_path(t, keep_linked, r.get('dir') or r['name'])) if keep_linked else search.verify_copy(t, mods); r['_full'] = v
             r['full'] = dict(error=v['error'][:300]) if 'error' in v else {k: v.get(k) for k in ('match', 'line', 'numgap', 'size', 'identical')}
+    bfull = None
+    if full != 'none' and any('full' in r for r in rows):
+        bfull = v = search.verify_copy(t, keep=linked_path(t, keep_linked, BASE_DIR)) if keep_linked else search.verify_copy(t)
+        baserow['full'] = dict(error=v['error'][:300]) if 'error' in v else {k: v.get(k) for k in ('match', 'line', 'numgap', 'size', 'identical')}
+    if keep_linked: link_check(t, live, baserow, link_mode, J, notes, progress, bfull, keep=keep_linked)
+    else: link_check(t, live, baserow, link_mode, J, notes, progress, bfull)
+    linked = {}
+    if keep_linked:                                       # where the linked files were left: of the link check, else of the full build
+        kb = (baserow.get('link') or {}).get('kept') or (bfull or {}).get('kept')
+        if kb: linked['(base)'] = kb
+        for r in live:
+            k = (r.get('link') or {}).get('kept') or (r.get('_full') or {}).get('kept')
+            if k: linked[r['name']] = k; r['linked'] = k
+        if not linked: notes.append('linked files: none was left in %s - the link check builds the variants judged match / better / mixed / suspect (`--link all`: every variant that compiles; `--full all`: the full build of each)%s' % (
+            keep_linked, '; --link none switches it off' if link_mode == 'none' else ''))
+    for r in live:
+        for k in ('_vargs', '_vkw', '_mods', '_full'): r.pop(k, None)
+    ncu = len(core.TARGETS[t]['cus'])
+    if CUS and ncu > len(CUS) and (baserow.get('num') or baserow.get('num_all') or any(r.get('dnum') for r in live)):
+        notes.append('num: here the num of the compiled CU(s) %s alone%s - `apply-patch` and `status -v` count all %d CUs of the target%s' % (
+            ' '.join(CUS), ' (%d)' % baserow['num'], ncu, ' (%d now)' % baserow['num_all'] if baserow.get('num_all') is not None else ''))
     counts = {}
     for r in rows: counts[r['judge']] = counts.get(r['judge'], 0) + 1
-    if full != 'none' and any('full' in r for r in rows):
-        v = search.verify_copy(t); baserow['full'] = dict(error=v['error'][:300]) if 'error' in v else {k: v.get(k) for k in ('match', 'line', 'numgap', 'size', 'identical')}
     if spec['base']:
         fl = sorted({file_name(F0, e['file']) or e['file'] for e in spec['base']})
         notes.insert(0, 'BASE: %d edit(s) in %s are applied before every variant - the line (base) is the current sources without them, the line (BASE) those edits alone' % (len(spec['base']), ', '.join(fl)))
@@ -474,6 +742,7 @@ def run(t, spec, funcs=(), cus=(), J=8, keep=None, only=None, full='none', out=p
         notes.append('type variants: none of the %d swaps within one signedness (int <-> long) changes the code here - a compiler before GCC 4.9 treats the two as one type throughout; `--to sign` leaves them out' % len(wd))
     out = dict(target=t, cus=CUS, watched=[s for cu in CUS for s in watch[cu]], base=baserow, variants=rows, counts=counts, jobs=len(jobs), kept=keep,
                kept_base='%s/%s' % (keep, BASE_DIR) if keep and CUS else None, dump=dump, notes=notes)
+    if keep_linked: out['linked'] = linked
     if brow is not None: out['with_base'] = brow
     return out
 
@@ -486,6 +755,8 @@ def _fmt_cell(c, b=None):
         s += ' %s/%s' % (c['osize'], c['rsize'])
     if c['rows']: s += ' rows %d' % c['rows']
     if c.get('scopes'): s += ' scopes %d' % c['scopes']
+    if c.get('frame') is not None and not core.is_ok(c['state']):      # (the frame of a function that differs: `frame 444/404` original / rebuild, `slots N/M` - frames.brief; against the baseline `404→412`)
+        s += ' ' + frames.brief(_frame_of(c), _frame_of(b) if (b is not None and b.get('frame') is not None) else None)
     if b is None and c.get('sign'): s += ' sign %d' % c['sign']
     if b is not None and not core.is_ok(c['state']) and c.get('dist') is not None and b.get('dist') is not None and c['dist'] != b['dist']: s += ' (%+d)' % (c['dist'] - b['dist'])
     if b is not None and not core.is_ok(c['state']):
@@ -494,6 +765,17 @@ def _fmt_cell(c, b=None):
             dl = c.get('sign_delta') or {}
             s += ' sign %d→%d' % (b['sign'], c['sign']) + (' [%s]' % ', '.join('%s %d→%d (original %d)' % (k, v[0], v[1], v[2]) for k, v in list(dl.items())[:4]) + (' +%d' % (len(dl) - 4) if len(dl) > 4 else '') if dl else '')
     return s
+
+def _frame_of(c):
+    """The frame figures of a cell as frames.brief / frames.lines read them."""
+    return dict(frame=c['frame'], push=c.get('push') or [0, 0], slots=c.get('slots') or 0, of=c.get('slots_of') or 0, pairs=c.get('slot_pairs') or [], unpaired=c.get('slots_unpaired') or [0, 0])
+
+def _frame_lines(short, s, c, b=None):
+    """--rows: the slots of one watched function that pair with another offset in the rebuild (original → rebuild); for a variant
+    only when they are other ones than the baseline's (cell b)."""
+    if not c or c.get('frame') is None or not (c.get('slots') or any(c.get('slots_unpaired') or ())): return []
+    if b is not None and b.get('slot_pairs') == c.get('slot_pairs') and b.get('slots_unpaired') == c.get('slots_unpaired'): return []
+    return ['      %s slots %d/%d (original → rebuild): %s' % (short(s), c['slots'], c.get('slots_of') or 0, '; '.join(frames.lines(_frame_of(c))))]
 
 def _sign_lines(short, s, c):
     """Below the (base) line: the sign-sensitive instructions of a watched function that the original has more / fewer of."""
@@ -532,9 +814,17 @@ def table(res, sort=False, quiet=False, rows=False):
     L = ['variants of %s: %d - CU %s - watched: %s' % (t, len(res['variants']), ' '.join(res['cus']) or '-', ' '.join(short(s) for s in W) or none)]
     wn = max([len(r['name']) for r in res['variants']] + [8])
     cu = lambda d: ' '.join('%d/%d' % tuple(v) for v in d.values())
-    L.append('  %-*s %-9s cu %s   %s%s' % (wn, '(base)', '', cu(B['cu']), ' | '.join('%s %s' % (short(s), _fmt_cell(B['funcs'][s])) for s in W),
-                                            '   [full build: %s]' % _fmt_full(B['full']) if 'full' in B else ''))
-    if rows: L += [x for s in W for x in _row_lines(short, s, B['funcs'][s], True) + _scope_lines(short, s, B['funcs'][s])]
+    lkb = ''
+    if B.get('link'):                                        # the linked file of the current sources against the original's (`=` behind a figure: the original's), at the end of the line
+        from . import layout
+        lk = B['link']
+        lkb = '   link: %s   sha256 %s (original %s)%s' % ('IDENTICAL to the original' if lk.get('identical') else layout.text(lk, base=False), (lk.get('sha') or '?')[:16], (lk.get('orig_sha') or '?')[:16],
+                                                           ('   num over all CUs %d' % B['num_all'] if B.get('num_all') else '') + _place_text(lk.get('place'), base=True))
+    place0 = ('   order %d (%s%s)' % (B['ord'], ', '.join(_short_move(short, x) for x in B.get('ord_first', [])[:3]), ' ...' if B['ord'] > 3 else '') if B.get('ord') else '') + \
+             ('   dies %d (%s%s)' % (B['dies'], ', '.join(B.get('dies_first', [])[:3]), ' ...' if B['dies'] > 3 else '') if B.get('dies') else '')      # (against the original: functions emitted at another place among the others, entries of .debug_info out of place)
+    L.append('  %-*s %-9s cu %s   %s%s%s%s%s%s' % (wn, '(base)', '', cu(B['cu']), ' | '.join('%s %s' % (short(s), _fmt_cell(B['funcs'][s])) for s in W), '   num %d' % B['num'] if B.get('num') else '', place0, lkb,
+                                                  '   [full build: %s]' % _fmt_full(B['full']) if 'full' in B else '', '   ' + _fmt_exec(B['exec']) if B.get('exec') else ''))
+    if rows: L += [x for s in W for x in _row_lines(short, s, B['funcs'][s], True) + _scope_lines(short, s, B['funcs'][s]) + _frame_lines(short, s, B['funcs'][s])]
     L += [x for s in W for x in _sign_lines(short, s, B['funcs'][s])]
     for n in B.get('optnote') or (): L.append('  ! the compiler about its options: %s' % n)
     for n in res.get('notes') or (): L.append('  note: %s' % n)
@@ -542,12 +832,19 @@ def table(res, sort=False, quiet=False, rows=False):
     for r in ([res['with_base']] if res.get('with_base') else []) + list(order):
         if quiet and r['judge'] in ('no-change', 'same') and not r.get('full') and r is not res.get('with_base'): continue
         if r['judge'] in ('bad', 'error'): L.append('  %-*s %-9s %s' % (wn, r['name'], r['judge'], r['why'])); continue
-        named = False
-        if r.get('same_as'): tail = '= %s' % r['same_as']
-        elif r['judge'] == 'no-change': tail = 'the code and the line rows are those of the baseline%s' % (', the debug scopes too' if r.get('scopechg') is not None else '')
+        named = False; lfront, lback = _link_tail(r)                       # (the link check: LINK AWAY in front of the cells, like a lost match - it is the price of what they gain)
+        if r.get('same_as'): tail = '= %s%s%s' % (r['same_as'], lfront, lback)
+        elif r['judge'] == 'no-change': tail = 'the code and the line rows are those of the baseline%s%s%s%s' % (', the debug scopes too' if r.get('scopechg') is not None else '', ', the order of the entries of .debug_info too' if r.get('dieschg') is not None else '', lfront, lback)
+        elif r['judge'] == 'dies-only': tail = 'the code, the line rows and the debug scopes are those of the baseline - the entries of .debug_info stand in another order (the abstract instances of inlined functions: the order the compiler first inlines them in)%s%s%s' % (_place_tail(r, B, short), lfront, lback)
         else:
             named = rows
-            tail = 'cu %s%s   %s' % (cu(r['cu']), ' (%+d)' % r['dcu'] if r['dcu'] else '', ' | '.join('%s %s' % (short(s), _fmt_cell(r['funcs'][s], B['funcs'][s])) for s in W))
+            lost = [short(f) for f in r.get('lostmatch') or ()]            # (said in front: a function of the CU that matched and does not any more - the price of whatever the cells gain)
+            tail = 'cu %s%s%s%s   %s' % (cu(r['cu']), ' (%+d)' % r['dcu'] if r['dcu'] else '', '   LOST MATCH: %s' % ', '.join(lost) if lost else '', lfront, ' | '.join('%s %s' % (short(s), _fmt_cell(r['funcs'][s], B['funcs'][s])) for s in W))
+            od = r.get('order') or []
+            if r.get('dnum') or od:                        # the order the functions of the CU are emitted in (what the linker lays out): against the original (num), against the baseline (order)
+                tail += '   num %d→%d' % (B.get('num') or 0, r.get('num') or 0) if r.get('dnum') else '   num %d' % (r.get('num') or 0)
+                if od: tail += ' (order: %s%s)' % (', '.join('%s %+d' % (short(x['func']), x['by']) for x in od[:3]), ' +%d more' % (len(od) - 3) if len(od) > 3 else '')
+            tail += _place_tail(r, B, short)                 # ... and against the original: functions emitted at another place among the others (order), entries of .debug_info out of place (dies)
             ch = r.get('rowchg') or []
             if r['drows'] or r['dline'] or (ch and r['judge'] == 'rows-only'):
                 tail += '   rows %+d line %+d' % (r['drows'], r['dline'])
@@ -557,19 +854,57 @@ def table(res, sort=False, quiet=False, rows=False):
                 tail += '   scopes %+d' % (r.get('dscopes') or 0)
                 if sch and r['judge'] in ('rows-only', 'scopes-only'): tail += ' (debug scopes changed in %s%s)' % (', '.join(short(s) for s in sch[:3]), ' +%d' % (len(sch) - 3) if len(sch) > 3 else '')
             if r['other']:
-                ch = ['%s %s' % (short(x['func']), x['after'] if x['before'] == x['after'] else '%s->%s' % (x['before'] or '-', x['after'] or '-')) for x in r['other'][:4]]
+                oth = sorted(r['other'], key=lambda x: not (x['before'] and core.is_ok(x['before']) and not (x['after'] and core.is_ok(x['after']))))      # (the lost matches first: the list is cut)
+                ch = ['%s %s' % (short(x['func']), x['after'] if x['before'] == x['after'] else '%s->%s' % (x['before'] or '-', x['after'] or '-')) for x in oth[:4]]
                 tail += '   also changed: ' + ', '.join(ch) + (' (+%d)' % (len(r['other']) - 4) if len(r['other']) > 4 else '')
             if r.get('moved'): tail += '   (%d more with other bytes, the same grade and size)' % r['moved']
             if r.get('file_scope') and not r.get('edited'): tail += '   (file-scope edit)'
+            tail += lback
         for n in r.get('optnote') or (): tail += '   ! compiler: %s' % n
         if r.get('types') and r['judge'] in ('match', 'better', 'mixed', 'suspect'): tail += '   {%s}' % _fmt_types(r['types'])
         if 'full' in r: tail += '   [full build: %s]' % _fmt_full(r['full'])
+        if r.get('exec'): tail += '   ' + _fmt_exec(r['exec'])              # (--exec: the watched functions run in the linked file of the variant against the original)
         L.append('  %-*s %-9s %s' % (wn, r['name'], r['judge'], tail))
-        if named: L += [x for s in W for x in _row_lines(short, s, r['funcs'][s]) + _scope_lines(short, s, r['funcs'][s], B['funcs'][s])]
+        if named: L += [x for s in W for x in _row_lines(short, s, r['funcs'][s]) + _scope_lines(short, s, r['funcs'][s], B['funcs'][s]) + _frame_lines(short, s, r['funcs'][s], B['funcs'][s])]
+    lk = res.get('linked') or {}
+    if lk:                                                   # (--keep-linked: the linked files, for `recoder exec`)
+        L.append('linked files kept (run functions of one against the original: recoder exec %s --rebuilt <file> <function...>):' % res.get('exec_unit', '<build unit>'))
+        wl = max(len(k) for k in lk)
+        L += ['  %-*s %s' % (wl, k, p) for k, p in lk.items()]
     c = res['counts']; order = sorted(c, key=lambda k: RANK.get(k, 9))
     L.append('%s  (%d job(s)%s)' % (' / '.join('%s %d' % (k, c[k]) for k in order) or 'no variants', res['jobs'],
                                     ', variants kept in %s%s' % (res['kept'], ' (the current sources: %s/)' % BASE_DIR if res.get('kept_base') else '') if res.get('kept') else ''))
     return L
+
+def _short_move(short, x):
+    """`symbol +by` of an order figure with the name of the function as the source has it."""
+    n, _, by = x.rpartition(' ')
+    return '%s %s' % (short(n), by) if n else x
+
+def _place_tail(r, B, short):
+    """What a variant does to where things stand against the original, for its line: `   order 5→0` - the functions the
+    compiled CUs emit at another place among the others than the original has them - and `   dies 0→2 (memcpy -12, ...)` -
+    the entries of .debug_info out of place (the abstract instances of inlined functions); a figure that stays is said
+    only when the order itself is another one (`dies 2 (another order: ...)`)."""
+    s = ''
+    if r.get('ord') is not None and B.get('ord') is not None and r.get('dord'):
+        s += '   order %d→%d%s' % (B['ord'], r['ord'], ' (%s%s)' % (', '.join(_short_move(short, x) for x in r.get('ord_first', [])[:3]), ' ...' if r['ord'] > 3 else '') if r['ord'] else '')
+    if r.get('dies') is not None and B.get('dies') is not None and (r.get('ddies') or r.get('dieschg')):
+        nm = ' (%s%s)' % (', '.join(r.get('dies_first', [])[:3]), ' ...' if r['dies'] > 3 else '') if r['dies'] else ''
+        s += '   dies %d→%d%s' % (B['dies'], r['dies'], nm) if r.get('ddies') else '   dies %d, in another order than the baseline%s' % (r['dies'], nm)
+    return s
+
+def _fmt_exec(x):
+    """What `--exec` found for one linked file -> 'exec: ...' (the functions that differ with their worlds, or that none does)."""
+    if x.get('error'): return 'exec: not run (%s)' % ' '.join(str(x['error']).split())[:120]
+    fs = x.get('funcs') or []; d = [f for f in fs if f['verdict'] == 'DIFFERS']; nc = [f for f in fs if f['verdict'] not in ('DIFFERS', 'no difference')]
+    w = max([f.get('worlds') or 0 for f in fs] + [0])
+    if d: s = 'EXEC DIFFERS: ' + ', '.join('%s %d of %d worlds' % (f['name'][:32], f['differ'], f['worlds']) for f in d[:4]) + (' +%d' % (len(d) - 4) if len(d) > 4 else '') + \
+              ('' if x.get('new') is None else ' (not in the baseline: %s)' % ', '.join(n[:32] for n in x['new'][:4]) if x['new'] else ' (as the baseline)')
+    else: s = 'exec: no difference in %d function(s), %d worlds' % (len(fs) - len(nc), w)
+    if nc: s += '; not compared: ' + ', '.join('%s (%s)' % (f['name'][:32], f['verdict']) for f in nc[:4])
+    if any(f.get('weak') for f in fs): s += ' [weak coverage: %s]' % ', '.join(f['name'][:32] for f in fs if f.get('weak'))[:120]
+    return s
 
 def _fmt_full(f):
     if 'error' in f: return 'error %s' % f['error'][:80]

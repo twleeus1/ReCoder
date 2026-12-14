@@ -101,7 +101,7 @@ from .fcmp import u16, u32, sx, M32, norm
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from capstone import arm_const as AC
 
-VERSION = 11           # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
+VERSION = 12           # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
                        # 3: path facts (call always followed by, call condition); stack arguments are the contiguous slots the function does not read back;
                        #    Thumb-2 word switch tables (adr + ldr.w pc) and the length of tbb / tbh tables
                        # 4: lr as a value register in compares / index operands; a block with unknown predecessors inherits a register only when
@@ -129,6 +129,8 @@ VERSION = 11           # 2: stack arguments of stm sp,{...,lr}; per-edge state f
                        # 11: argument width - a value narrowed on its way into an argument register on one side only (awid, grade B); the
                        #    stack words a function reads above its frame without the limit of STKARGS (_stackwords: the size of a structure
                        #    passed by value, for `recoder exec`)
+                       # 12: `call always followed by` of a destructor one side calls and the other has inlined (the inlined body of ~string
+                       #    leaves a call of _M_destroy on a path of its own, and every site of the first call can reach one) is grade C (finl)
 CAP = 6                      # size limit of a value set (beyond it: 'unknown')
 OPDEPTH = 6                  # how far back a computed value is followed for what it is computed from
 FILL = 12                    # a block that stores the same small constant to this many bytes or more is an inlined memset / aggregate initialisation (a pseudo call for the path facts)
@@ -407,10 +409,11 @@ def rodesc(X, sec, addr):
 
 # ================================================================ fact sets
 class Facts:
-    __slots__ = ('val', 'flt', 'call', 'cref', 'off', 'arg', 'ret', 'store', 'ncode', 'seq', 'guard', 'ckey', 'nparts', 'amb', 'after', 'asrc', 'aloc', 'awid', 'rsrc', 'rk', 'rleft')
+    __slots__ = ('val', 'flt', 'call', 'cref', 'off', 'arg', 'ret', 'store', 'ncode', 'seq', 'guard', 'ckey', 'nparts', 'amb', 'after', 'mayafter', 'asrc', 'aloc', 'awid', 'rsrc', 'rk', 'rleft')
     def __init__(self):
         self.val = set(); self.flt = set(); self.call = collections.Counter(); self.cref = {}; self.off = set(); self.arg = set(); self.ret = set(); self.store = set(); self.ncode = 0; self.seq = []
         self.after = set()                                  # (call X, call E): after every X site an E call follows on every path out of the function
+        self.mayafter = set()                               # (call X, target M) for the calls M an inlined body leaves (INLINED): every X site can reach an M call
         self.amb = set()                                    # call targets with a site whose constant argument has several values (merged tails): compared by target only
         self.guard = set(); self.ckey = set(); self.nparts = 0      # guard: (call, constant arguments|None, flag source, constant, operands exchanged, condition); ckey: (call, constant arguments) of every call site
         self.asrc = set()                                   # value sources of call arguments: (call target, constant arguments of the site, argument word, source)
@@ -421,11 +424,11 @@ class Facts:
     def copy(self):
         f = Facts(); f.val = set(self.val); f.flt = set(self.flt); f.call = collections.Counter(self.call); f.cref = dict(self.cref); f.off = set(self.off)
         f.arg = set(self.arg); f.ret = set(self.ret); f.store = set(self.store); f.ncode = self.ncode; f.seq = list(self.seq)
-        f.guard = set(self.guard); f.ckey = set(self.ckey); f.nparts = self.nparts; f.amb = set(self.amb); f.after = set(self.after)
+        f.guard = set(self.guard); f.ckey = set(self.ckey); f.nparts = self.nparts; f.amb = set(self.amb); f.after = set(self.after); f.mayafter = set(self.mayafter)
         f.asrc = set(self.asrc); f.aloc = set(self.aloc); f.awid = set(self.awid); f.rsrc = set(self.rsrc); f.rk = {k: set(v) for k, v in self.rk.items()}; f.rleft = set(self.rleft); return f
     def merge(self, g, n=1, ret=False):
         self.val |= g.val; self.flt |= g.flt; self.off |= g.off; self.arg |= g.arg; self.store |= g.store; self.seq = self.seq + [(o + (1 << 24), n, f) for o, n, f in g.seq]
-        self.guard |= g.guard; self.ckey |= g.ckey; self.amb |= g.amb; self.after |= g.after; self.asrc |= g.asrc; self.aloc |= g.aloc; self.awid |= g.awid
+        self.guard |= g.guard; self.ckey |= g.ckey; self.amb |= g.amb; self.after |= g.after; self.mayafter |= g.mayafter; self.asrc |= g.asrc; self.aloc |= g.aloc; self.awid |= g.awid
         if ret:
             self.ret |= g.ret; self.rsrc |= g.rsrc; self.rleft |= g.rleft
             for k, v in g.rk.items(): self.rk.setdefault(k, set()).update(v)
@@ -1001,6 +1004,13 @@ class Fn:
         xs = {}                                             # key -> its sites (block, position among the sites of the block)
         for i in range(nb):
             for q, (n, cb, sg, cc) in enumerate(bs[i]): xs.setdefault((cb, None), []).append((i, q)); xs.setdefault((cb, sg), []).append((i, q))
+        for mk in set(INLINED.values()):                    # the call an inlined body leaves: which calls can reach one (after them the inlined function may run)
+            mb = {}
+            for i, q in xs.get((mk, None), ()): mb[i] = max(q, mb.get(i, -1))
+            if not mb: continue
+            can = back(list(mb))                            # blocks from which a block with such a call is reached (those blocks themselves too)
+            for xk, ss in xs.items():
+                if xk[0] != mk and all(q < mb.get(i, -1) or any(j in can for j in succ[i]) for i, q in ss): F.mayafter.add((xk, mk))
         for key in keys:
             kc, ks = key
             hit = lambda cb, sg: cb == kc and (ks is None or sg == ks)
@@ -2795,11 +2805,15 @@ def _novalue(L, name, reg, depth=0):
     return r
 
 # ================================================================ comparison
-CATS = ('str', 'call', 'flt', 'glob', 'line', 'num', 'cnt', 'arg', 'asrc', 'awid', 'rundef', 'rsrc', 'goff', 'rb', 'follow', 'flip', 'path', 'small', 'fint', 'pathv', 'off', 'ret', 'store', 'ord', 'inl', 'smid')
+CATS = ('str', 'call', 'flt', 'glob', 'line', 'num', 'cnt', 'arg', 'asrc', 'awid', 'rundef', 'rsrc', 'goff', 'rb', 'follow', 'flip', 'path', 'small', 'fint', 'pathv', 'finl', 'off', 'ret', 'store', 'ord', 'inl', 'smid')
+# A function that one side may call and the other inline, and the call its inlined body still makes on a path of its own: the
+# destructor of a std::string of the counted representation (GCC before 5: _M_dispose inlined, _M_destroy called when the count
+# of references falls to zero) - the complete-object and the base-object destructor.
+INLINED = {'_ZNSsD1Ev': '_ZNSs4_Rep10_M_destroyERKSaIcE', '_ZNSsD2Ev': '_ZNSs4_Rep10_M_destroyERKSaIcE'}
 CATNAME = dict(str='string', call='call target', flt='float constant', glob='global / function address', line='log line number', num='integer constant', cnt='call count', arg='call argument',
                asrc='argument source', awid='argument width', rundef='return value undefined', rsrc='return value source', fint='float constant as integer',
-               goff='global offset', rb='read-only data', follow='call always followed by', flip='call condition reversed', path='call condition', pathv='call condition (no constant)', small='small constant', off='field offset', ret='return constant', store='constant store', ord='order of global stores', inl='only in expanded body', smid='address inside a string')
-GRADE = dict(str='A', call='A', flt='A', glob='A', line='A', num='B', cnt='B', arg='B', asrc='B', awid='B', rundef='B', rsrc='B', goff='B', rb='B', follow='B', flip='B', path='C', pathv='C', small='C', fint='C', off='C', ret='C', store='C', ord='C', inl='C', smid='C')
+               goff='global offset', rb='read-only data', follow='call always followed by', finl='call always followed by (inlined on the other side)', flip='call condition reversed', path='call condition', pathv='call condition (no constant)', small='small constant', off='field offset', ret='return constant', store='constant store', ord='order of global stores', inl='only in expanded body', smid='address inside a string')
+GRADE = dict(str='A', call='A', flt='A', glob='A', line='A', num='B', cnt='B', arg='B', asrc='B', awid='B', rundef='B', rsrc='B', goff='B', rb='B', follow='B', flip='B', finl='C', path='C', pathv='C', small='C', fint='C', off='C', ret='C', store='C', ord='C', inl='C', smid='C')
 
 def _alts(d):
     """Candidate readings of a fact value (a value of a linked file that may be an address or an integer, data that may be a short string or an address table)."""
@@ -2850,7 +2864,7 @@ def _path(F, other, linepos={}):
     asrc = {(nm, ssig(cbase(nm), sg), p_, d) for nm, sg, p_, d in F.asrc if linepos.get(cbase(nm)) != p_}
     aloc = {(nm, ssig(cbase(nm), sg), p_, d) for nm, sg, p_, d in F.aloc if linepos.get(cbase(nm)) != p_}
     awid = {(nm, ssig(cbase(nm), sg), p_, d) for nm, sg, p_, d in F.awid if linepos.get(cbase(nm)) != p_}
-    return out, {(cb, ssig(cb, sg)) for cb, sg in F.ckey}, {((x[0], ssig(*x)), (e[0], ssig(*e))) for x, e in F.after}, asrc, aloc, awid
+    return out, {(cb, ssig(cb, sg)) for cb, sg in F.ckey}, {((x[0], ssig(*x)), (e[0], ssig(*e))) for x, e in F.after}, asrc, aloc, awid, {((x[0], ssig(*x)), m) for x, m in F.mayafter}
 
 def _overlap(ka, kb):
     """Call keys (target, arguments) of both sides that may not name the same sites on the two sides: a key that only one side has and that
@@ -2896,7 +2910,7 @@ def _split(F, other, linepos):
     calls = collections.Counter()
     for n, v in F.call.items(): calls[cbase(n)] += v
     c['call'] = set(calls); c['cnt'] = calls
-    p, c['pkey'], c['follow'], c['asrc'], c['aloc'], c['awid'] = _path(F, other, linepos)
+    p, c['pkey'], c['follow'], c['asrc'], c['aloc'], c['awid'], c['mfol'] = _path(F, other, linepos)
     c['rsrc'] = F.rsrc; c['rk'] = F.rk
     c['path'] = {q for q in p if q[2][1] is not None}; c['pathv'] = {q for q in p if q[2][1] is None}
     return c
@@ -2909,7 +2923,7 @@ def _diff(a, b):
             x = sorted((n, a[k][n], b[k][n]) for n in set(a[k]) & set(b[k]) if a[k][n] != b[k][n])
             if x: out[k] = (x, [])
             continue
-        if k in ('inl', 'smid', 'flip', 'rundef', 'fint'): continue
+        if k in ('inl', 'smid', 'flip', 'rundef', 'fint', 'finl'): continue
         if k == 'awid':
             x, y = _argwid(a, b)
             if x or y: out[k] = (x, y)
@@ -2935,7 +2949,15 @@ def _diff(a, b):
                 def lean(only):                             # a pair that a more general differing pair covers (the target as a whole instead of target + arguments) is left out
                     g = lambda q: [((q[0][0], a_), (q[1][0], b_)) for a_ in {q[0][1], None} for b_ in {q[1][1], None} if (a_, b_) != (q[0][1], q[1][1])]
                     return {q for q in only if not any(h in only for h in g(q))}
-                if x != y: out[k] = (sorted(lean(x - y), key=repr), sorted(lean(y - x), key=repr))
+                if x != y:
+                    # `E always follows X` on one side only, E a function whose inlined body leaves a call of its own (INLINED: the
+                    # destructor of a counted std::string -> _M_destroy when the last reference goes), and on the other side every X
+                    # site can reach such a call: there E is inlined behind X - the same destructor, as a call here and as its body
+                    # there. No finding of its own (grade C, `finl`); how many are inlined is what the call counts say.
+                    inl = lambda only, oth: {q for q in only if q[1][0] in INLINED and (q[0], INLINED[q[1][0]]) in oth.get('mfol', ())}
+                    xo, yo = lean(x - y), lean(y - x); io, ir = inl(xo, b), inl(yo, a); xo -= io; yo -= ir
+                    if xo or yo: out[k] = (sorted(xo, key=repr), sorted(yo, key=repr))
+                    if io or ir: out['finl'] = (sorted(io, key=repr), sorted(ir, key=repr))
                 continue
             x = {q for q in a[k] if ok(q)}; y = {q for q in b[k] if ok(q)}
             if k == 'path':                             # a call that one side decides by a switch table and the other by compares: the compare constants are not comparable
@@ -3170,12 +3192,12 @@ def compare_units(O, oi, R, ri, linepos, depth=2, reg=None):
         if not did: break
         d = _diff(_split(Fo2, Fr2, linepos), _split(Fr2, Fo2, linepos)); Fo, Fr = Fo2, Fr2; notes += did
     if notes or nopath:                                 # likewise after expanding an inlined body (conditions inside the body are relative to its own entry, and so are its arguments and what it returns)
-        for k in ('path', 'pathv', 'follow', 'flip', 'asrc', 'awid', 'rsrc'): d.pop(k, None)
+        for k in ('path', 'pathv', 'follow', 'finl', 'flip', 'asrc', 'awid', 'rsrc'): d.pop(k, None)
     _undef(d, Fo, Fr, O)
     if notes:                                           # one-sided item that came from the expanded body -> inl
         so = _split(Eo, Fr, linepos); sr = _split(Er, Fo, linepos); inl_o = []; inl_r = []
         for k in list(d):
-            if k in ('cnt', 'ord', 'inl', 'smid', 'follow', 'flip', 'path', 'pathv', 'asrc', 'awid', 'rsrc', 'rundef', 'fint'): continue
+            if k in ('cnt', 'ord', 'inl', 'smid', 'follow', 'finl', 'flip', 'path', 'pathv', 'asrc', 'awid', 'rsrc', 'rundef', 'fint'): continue
             a, b = d[k]
             ea = [x for x in a if x in so[k]]; eb = [x for x in b if x in sr[k]]
             if not ea and not eb: continue
@@ -3216,7 +3238,7 @@ def _fmt_item(k, x):
     if k == 'inl': return x[:70]
     if k == 'rb': return bytes(x).hex()
     if k == 'arg': return '%s(arg%d=%s)' % (x[0], x[1], _fmt_desc(x[2]))
-    if k == 'follow': return '%s after %s' % (_fmt_key(x[1]), _fmt_key(x[0]))
+    if k in ('follow', 'finl'): return '%s after %s' % (_fmt_key(x[1]), _fmt_key(x[0]))
     if k in ('path', 'pathv', 'flip'):
         if x[2][0] == 'switch': return '%s by switch' % x[0]
         rel, K = x[2]; wide = rel.endswith(WIDE)
@@ -3360,17 +3382,8 @@ def dump(O, si, L=None):
 # ================================================================ per target (uses the build copy of status - the source tree is read only)
 def _stale(t):
     """Does the status build copy differ from the current sources (True when the sources changed or products are missing)."""
-    import fnmatch, filecmp; from . import status
-    root = status.root_of(t); src = status.C.sources + '/' + t['dir']
-    if not os.path.isdir(root) or not status.objs_of(t): return True
-    for d, ds, fs in os.walk(src):
-        ds[:] = [x for x in ds if not any(fnmatch.fnmatch(x, p) for p in status.SKIP)]
-        rel = os.path.relpath(d, src)
-        for f in fs:
-            if any(fnmatch.fnmatch(f, p) for p in status.SKIP) or f.endswith(('.o', '.pyc')): continue
-            a = os.path.join(d, f); b = os.path.join(root, rel, f)
-            if not os.path.exists(b) or not filecmp.cmp(a, b, shallow=False): return True
-    return False
+    from . import status
+    return not os.path.isdir(status.root_of(t)) or not status.objs_of(t) or status.stale(t) is not None
 
 def target_objs(name, build=None, log=print):
     """Target (status name) -> (path of the original, [.o], status target). build=None: rebuild only when the copy is stale, True: always, False: never."""

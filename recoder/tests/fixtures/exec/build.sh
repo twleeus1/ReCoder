@@ -45,3 +45,6 @@ $CC_EL -O2 -marm -march=armv5t $F -c ts.c -o ts_o_arm.o
 $CC_EL -O2 -marm -march=armv5t $F -DREBUILT -c ts.c -o ts_r_arm.o
 $CC_HF -O2 -mthumb $F -c ts.c -o ts_o_thumb.o
 $CC_HF -O2 -mthumb $F -DREBUILT -c ts.c -o ts_r_thumb.o
+# bo.cpp (e22: a callee declared to return bool - the original tests the whole word, the restoration the low byte)
+$CXX_EL -O2 -marm -march=armv5t -fomit-frame-pointer -fno-exceptions -w -c bo.cpp -o bo_o_arm.o
+$CXX_EL -O2 -marm -march=armv5t -fomit-frame-pointer -fno-exceptions -w -DREBUILT -c bo.cpp -o bo_r_arm.o

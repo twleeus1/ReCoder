@@ -15,8 +15,19 @@ DUMPS_DEFAULT = dict(fnsplit='-fdump-tree-fnsplit-details', inline='-fdump-ipa-i
                      profile='-fdump-tree-profile_estimate-details-lineno')
 
 EXPECT_OPT = re.compile(r'--param[ =]builtin-expect-probability=(\d+)')
+MARKED_OPT = re.compile(r'--recoder-marked-probability=(\d+)')      # (no option of any compiler: `recoder isolate` - the hit rate of `__builtin_expect(c, non-zero)` alone, carried out by a copy of the compiler proper: tools/expectpatch find_split)
+PREDICT_OPT = re.compile(r'--recoder-predict=(continue|hot_label):(\d+)')     # (no option of any compiler: `recoder isolate`, the statement marker - a predictor of the table made a first match with a hit rate in 1/10000, carried out by a copy of the compiler proper: tools/expectpatch patched_predict)
 EXPECT_DIR = '.recoder-expect'          # directory inside the work copy that holds the diagnostic copy of the compiler proper
 _EXPECT_OK = {}                         # (path, mtime, size) of the compilers proper whose predictor table was found -> its hit rate
+
+_PROPER = {}
+def _proper(src):
+    """The bytes of a compiler proper (read once per process and state of the file)."""
+    st = os.stat(src); k = (src, st.st_mtime_ns, st.st_size)
+    if k not in _PROPER:
+        _PROPER.clear()
+        with open(src, 'rb') as f: _PROPER[k] = f.read()
+    return _PROPER[k]
 
 class Toolchain:
     kind = 'abstract'
@@ -55,18 +66,91 @@ class Toolchain:
         f = self.expect_source(T, cu) if self.expect_mode(T, cu)[0] == 'patch' else None
         return next((v / 100.0 for k, v in _EXPECT_OK.items() if k[0] == f), None)
 
-    def expect(self, T, w, cu, extra):
-        """The extra options as the compiler gets them: with caps.expect_patch (and no caps.expect_prob) `--param builtin-expect-probability=N`
-        becomes `-B<EXPECT_DIR>/`, after the copy of the compiler proper with hit rate N was written there (relative to the work directory, where
-        every plug-in runs the compiler - the toolchain itself is not touched). Everything else is passed on as it is."""
-        m = EXPECT_OPT.search(extra or '')
-        if not m or self.caps.get('expect_prob') or not self.caps.get('expect_patch'): return extra
+    def marked_mode(self, T, cu):
+        """Can this toolchain give `__builtin_expect(c, non-zero)` a hit rate of its own (MARKED_OPT) -> (True, None) | (False, why not):
+        caps.expect_patch names the compiler proper and its code has the two call sites tools/expectpatch.find_split reads."""
         from ..tools import expectpatch
-        src = self.expect_source(T, cu)
-        if not src: raise expectpatch.ExpectPatchError('caps.expect_patch names no %s' % ('cc1plus' if self.is_cxx(T['cus'][cu]) else 'cc1'))
-        os.makedirs(w + '/' + EXPECT_DIR, exist_ok=True)
-        expectpatch.write(src, '%s/%s/%s' % (w, EXPECT_DIR, os.path.basename(src)), int(m.group(1)))
-        return EXPECT_OPT.sub(lambda _: '-B%s/' % EXPECT_DIR, extra)
+        f = self.expect_source(T, cu) if self.caps.get('expect_patch') else None
+        if not f: return False, 'no caps.expect_patch for this compiler (the compiler proper is not at hand to make a copy of)'
+        try:
+            st = os.stat(f); k = ('split', f, st.st_mtime_ns, st.st_size)
+            if k not in _EXPECT_OK:
+                with open(f, 'rb') as h: _EXPECT_OK[k] = expectpatch.find_split(h.read())
+            return True, None
+        except (OSError, expectpatch.ExpectPatchError) as e: return False, '%s: %s' % (os.path.basename(f), e)
+
+    def predict_mode(self, T, cu):
+        """Can this toolchain give the way into a block that holds a statement marker a probability of its own (PREDICT_OPT), and
+        with which statement -> (kind, None) | (None, why not). caps.expect_patch must name the compiler proper.
+          'continue'  `do { continue; } while (0);` - the table entry "continue" is 50 % and combined (it says nothing as the
+                      compiler stands). C; C++ where the table has no "hot label" (GCC 4.6: its C++ front end notes the
+                      predictor, those of 4.9 / 5 do not)
+          'label'     a label with the attribute hot - the table has the entry "hot label". C++ of such a compiler
+        caps.predict_marker = "continue" | "label" (or {c = ..., cxx = ...}) says it for a compiler this rule is wrong for.
+        Also -> self.predictors(T, cu): {predictor name: index in the table}."""
+        from ..tools import expectpatch
+        f = self.expect_source(T, cu) if self.caps.get('expect_patch') else None
+        if not f: return None, 'no caps.expect_patch for this compiler (the compiler proper is not at hand to make a copy of)'
+        try:
+            st = os.stat(f); k = ('table', f, st.st_mtime_ns, st.st_size)
+            if k not in _EXPECT_OK:
+                with open(f, 'rb') as h: _EXPECT_OK[k] = expectpatch.table(h.read())
+            tab = {x[1]: x for x in _EXPECT_OK[k]}
+        except (OSError, expectpatch.ExpectPatchError) as e: return None, '%s: %s' % (os.path.basename(f), e)
+        cxx = self.is_cxx(T['cus'][cu]); want = self.caps.get('predict_marker')
+        if isinstance(want, dict): want = want.get('cxx' if cxx else 'c')
+        kind = want or ('label' if (cxx and expectpatch.HOT_LABEL in tab) else 'continue')
+        if kind == 'label':
+            if expectpatch.HOT_LABEL not in tab: return None, '%s: the predictor table has no entry "hot label" (labels with the attribute hot are GCC 4.8 and later)' % os.path.basename(f)
+            return 'label', None
+        c = tab.get(expectpatch.CONTINUE)
+        if c is None: return None, '%s: the predictor table has no entry "continue"' % os.path.basename(f)
+        if c[2] != expectpatch.BASE // 2 or c[3]: return None, '%s: the predictor "continue" is not 50 %% and combined in this compiler (hit rate %d, flags %d) - the statement would not be neutral' % (os.path.basename(f), c[2], c[3])
+        return 'continue', None
+
+    def predictors(self, T, cu):
+        """{name of a predictor (without ` (on trees)`): (its index in the table of the compiler proper, is it a first match)}; {} when the table is not at hand."""
+        from ..tools import expectpatch
+        f = self.expect_source(T, cu) if self.caps.get('expect_patch') else None
+        try:
+            st = os.stat(f); k = ('table', f, st.st_mtime_ns, st.st_size)
+            if k not in _EXPECT_OK:
+                with open(f, 'rb') as h: _EXPECT_OK[k] = expectpatch.table(h.read())
+            out = {}
+            for i, n, h, fl, o in _EXPECT_OK[k]: out.setdefault(n.replace(' (on trees)', ''), (i, bool(fl)))
+            return out
+        except (OSError, TypeError, expectpatch.ExpectPatchError): return {}
+
+    def expect(self, T, w, cu, extra):
+        """The extra options as the compiler gets them. Three of them are carried out by a copy of the compiler proper written to
+        <EXPECT_DIR> of the work directory (relative to it, where every plug-in runs the compiler - the toolchain itself is not
+        touched) and put first with `-B<EXPECT_DIR>/`:
+          --recoder-predict=<entry>:H       the statement marker: the predictor `continue` / `hot_label` a first match with the hit rate H / 10000 (PREDICT_OPT)
+          --recoder-marked-probability=N    the hit rate of the non-zero expectation alone (MARKED_OPT)
+          --param builtin-expect-probability=N   with caps.expect_patch and no caps.expect_prob: the hit rate of __builtin_expect
+        One copy carries every one of them that is asked for. Everything else is passed on as it is."""
+        extra = extra or ''
+        mp = PREDICT_OPT.search(extra); ms = MARKED_OPT.search(extra); m = EXPECT_OPT.search(extra)
+        if m and (self.caps.get('expect_prob') or not self.caps.get('expect_patch')): m = None       # (the compiler takes the option itself, or there is nothing to make a copy of: passed on)
+        if not (mp or ms or m): return extra
+        from ..tools import expectpatch
+        src = self.expect_source(T, cu) if self.caps.get('expect_patch') else None
+        if not src:
+            if mp or ms: raise expectpatch.ExpectPatchError('%s needs caps.expect_patch (the compiler proper to make a copy of)' % ('--recoder-predict' if mp else '--recoder-marked-probability'))
+            raise expectpatch.ExpectPatchError('caps.expect_patch names no %s' % ('cc1plus' if self.is_cxx(T['cus'][cu]) else 'cc1'))
+        b = _proper(src)
+        if ms: b = expectpatch.patched_split(b, int(ms.group(1)))
+        elif m: b = expectpatch.patched(b, int(m.group(1)))
+        if mp: b = expectpatch.patched_predict(b, int(mp.group(2)), mp.group(1).replace('_', ' '))
+        os.makedirs(w + '/' + EXPECT_DIR, exist_ok=True); dst = '%s/%s/%s' % (w, EXPECT_DIR, os.path.basename(src)); tmp = '%s.tmp%d' % (dst, os.getpid())
+        with open(tmp, 'wb') as f: f.write(b)
+        os.chmod(tmp, 0o755); os.replace(tmp, dst)
+        done = [False]
+        def once(_):
+            if done[0]: return ''
+            done[0] = True; return '-B%s/' % EXPECT_DIR
+        for rx in (PREDICT_OPT, MARKED_OPT) + ((EXPECT_OPT,) if m else ()): extra = rx.sub(once, extra)
+        return ' '.join(extra.split())
 
     # ---- shared: assemble the compile command
     def is_cxx(self, f): return f.endswith(('.cpp', '.cc', '.cxx'))

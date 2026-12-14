@@ -33,4 +33,4 @@ exec = ["capstone>=5.0", "pyelftools>=0.30"]
 packages = ["recoder", "recoder.toolchain", "recoder.tools", "recoder.tests", "recoder.mcp"]
 
 [tool.setuptools.package-data]
-recoder = ["db/*.sql", "knowledge/*.toml", "tests/fixtures/demo/*", "tests/fixtures/paths/*", "tests/fixtures/regs/*", "tests/fixtures/cand/*", "tests/fixtures/wide/*", "tests/fixtures/vsrc/*", "tests/fixtures/edges/*", "tests/fixtures/argw/*", "tests/fixtures/slots/*", "tests/fixtures/exec/*", "tests/fixtures/order/*", "tests/fixtures/scopes/*"]
+recoder = ["db/*.sql", "knowledge/*.toml", "tests/fixtures/demo/*", "tests/fixtures/paths/*", "tests/fixtures/regs/*", "tests/fixtures/cand/*", "tests/fixtures/wide/*", "tests/fixtures/vsrc/*", "tests/fixtures/edges/*", "tests/fixtures/argw/*", "tests/fixtures/slots/*", "tests/fixtures/exec/*", "tests/fixtures/order/*", "tests/fixtures/scopes/*", "tests/fixtures/cases/*", "tests/fixtures/frames/*", "tests/fixtures/why/*", "tests/fixtures/bbro/*", "tests/fixtures/dies/*"]

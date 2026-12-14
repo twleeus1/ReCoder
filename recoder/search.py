@@ -61,7 +61,9 @@ def evaluate(job):
     table that differ, per function whose code matches) - what line_judge reads - and, where the target has line tables, the rows of
     every function as the apply path counts them (core._linestate sig): res['rowsig'] = {function: [rows, rows by which its row
     multiset - line, discriminator, `!` - differs from the original's, digest of the row list]} and for the wanted functions
-    res['rowbag'] = {function: dict(bag = the multiset, missing / surplus = the rows the original has more of / fewer of, by name)}.
+    res['rowbag'] = {function: dict(bag = the multiset, missing / surplus = the rows the original has more of / fewer of, by name)},
+    and where the things of the CU stand against the original (place_state): res['ordgap'] = [functions emitted at another place
+    among the others, their names], res['dies'] = the entries of .debug_info out of place (dies.state).
     Each is cached under a key of its own.
     Where the original has debug information for functions every result carries the scope trees too (core.scope_state): res['scopes'] =
     {function: [calls, blocks, extents, decls, kinds, digest]} for the functions whose inlined call sites (DW_AT_call_line), lexical
@@ -114,11 +116,17 @@ def evaluate(job):
                 except Exception as ex: r['lint_error'] = repr(ex)[:200]
             if cod:
                 r['code'] = core.code_state(o); r['linedist'] = s['linedist']; r.update(row_state(s, fns))
+                r.update(place_state(t, o, cu))                              # where things stand against the original: the order of the functions, of the entries of .debug_info
                 try:
                     from . import signs
                     sg = signs.state(core.orig(t), o, s.get('fpick') or {})           # the sign-sensitive instructions of the wanted functions, original and rebuild
                     if sg is not None: r['signs'] = sg
                 except Exception as ex: r['signs_error'] = repr(ex)[:200]
+                try:
+                    from . import frames
+                    fr = frames.state(core.orig(t), o, s.get('fpick') or {})         # the stack frame of the wanted functions against the original's: size, slots that pair with another offset
+                    if fr is not None: r['frames'] = fr
+                except Exception as ex: r['frames_error'] = repr(ex)[:200]
             if said: r['optnote'] = said
             fcmp.forget(o); core._scopes.forget(o)           # (the object goes with the work copy: a worker does not keep hundreds of them loaded)
     if not os.environ.get('RECODER_KEEP'): shutil.rmtree(w, ignore_errors=True)
@@ -130,6 +138,26 @@ def evaluate(job):
             except Exception: pass
             time.sleep(0.5)
     return h, r
+
+def place_state(t, o, cu):
+    """Where the things of a compiled CU stand against the original, beyond what its functions hold -> dict(
+    ordgap = [functions the object emits at another place among the others than they stand in the original (layout.order_obj),
+              the first of them as `name +by`] - None for a target whose num already is that count (numgap = 'order'),
+    dies = dies.state of the object against the unit of the original with its name: the entries directly below the unit of
+           .debug_info that stand at another place - the abstract instances of inlined functions come in the order the compiler
+           first inlines them, which changes with the order the early passes take the functions in - None without debug
+           information). What an edit in one function does to these shows in no function's bytes."""
+    out = dict(ordgap=None, dies=None)
+    if core.feat(t, 'numgap') != 'order':
+        try:
+            from . import layout
+            od = layout.order_obj(core.orig(t), o); out['ordgap'] = [len(od['moved']), ['%s %+d' % (m['func'], m['by']) for m in od['moved'][:6]]]
+        except Exception: pass
+    try:
+        from . import dies
+        out['dies'] = dies.state(core.orig(t), o)
+    except Exception: pass
+    return out
 
 def row_state(s, fns=()):
     """The rows of every function of a scored CU (core.score with rowsig=True) as a compile result keeps them -> dict(rowsig = {function:
@@ -194,12 +222,13 @@ def option_notes(said, n=2):
 POOL_ROUNDS = 3         # how often the jobs a dead worker left behind are given to a new, smaller pool before each runs alone
 class PoolError(RuntimeError): pass
 
-def pool(jobs, J, fn=None, out=None):
+def pool(jobs, J, fn=None, out=None, tick=None):
     """Run the jobs in J worker processes -> their results in the order of the jobs. A worker that dies (killed for memory, a crash of
     the interpreter) breaks the whole pool of the standard library: the jobs that have no result yet are then run again in a new
     pool with half the workers (POOL_ROUNDS times), at last one by one, each in a process of its own - so one job that kills its
     worker costs its own result only: (None, dict(error='worker died ...')) for the compile jobs of evaluate. Results that were
-    finished are kept (and cached by evaluate), nothing is compiled twice. An exception a job raises is passed on as it is."""
+    finished are kept (and cached by evaluate), nothing is compiled twice. An exception a job raises is passed on as it is.
+    tick(index of the job, its result): called in this process each time a job is finished (progress lines)."""
     if not jobs: return []
     fn = fn or evaluate; say = out or (lambda s: print(s, file=sys.stderr))
     core.toolchain.containers.ensure()                   # (before the workers are made: they name their containers in the session of this process, which removes what is left of it)
@@ -215,7 +244,10 @@ def pool(jobs, J, fn=None, out=None):
                     for f in as_completed(futs):
                         i = futs[f]
                         try: res[i] = f.result(); done.add(i)
-                        except BrokenProcessPool: pass
+                        except BrokenProcessPool: continue
+                        if tick:
+                            try: tick(i, res[i])
+                            except Exception: pass
             except BrokenProcessPool: pass
             dead = [i for i in batch if i not in done]
             if alone:
@@ -632,12 +664,38 @@ def resolve(t, f):
     return r[0][0] if r else f
 
 # ---------------------------------------------------------------- full-build check and adoption
-def fullbuild(t, root, lint=False):
+def keep_linked(lib, keep):
+    """Copy the linked file of a full build to `keep` (the output directory of the build goes with its copy) -> None, or why not."""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(keep)), exist_ok=True); tmp = '%s.%d.tmp' % (keep, os.getpid())
+        shutil.copyfile(lib, tmp); shutil.copymode(lib, tmp); os.replace(tmp, keep); return None
+    except OSError as e: return repr(e)[:200]
+
+def kept_linked_is(keep, res):
+    """Is the file at `keep` the linked file the link result res was read from (its SHA-256)?"""
+    sha = ((res or {}).get('layout') or {}).get('sha')
+    try:
+        if not sha or not os.path.isfile(keep): return False
+        h = hashlib.sha256()
+        with open(keep, 'rb') as f:
+            for blk in iter(lambda: f.read(1 << 20), b''): h.update(blk)
+        return h.hexdigest() == sha
+    except OSError: return False
+
+def fullbuild(t, root, lint=False, score=True, keep=None):
     """Run the build script in root (the target directory or a copy; build settings of the target) -> matches per CU, link size, IDENTICAL.
     With lint=True the semantic state per function (audit.state_of: grade + lint A/B items) is put into res['lint'] (for the apply gate audit.gate)
     and the line rows per CU that differ from the original into res['rows'] ({CU: dict(rows, funcs)} - rows_lost), with the scope trees of
     the debug information that differ ({CU: dict(..., scopes, scoped)} - scopes_state). Where the original has debug information for
-    functions res['scopes'] = {'calls': [functions, entries], 'blocks': ..., 'extents': ..., 'decls': ...} counts them over the target."""
+    functions res['scopes'] = {'calls': [functions, entries], 'blocks': ..., 'extents': ..., 'decls': ...} counts them over the target.
+    res['layout'] = what the linker laid out (layout.read of the product: its SHA-256, the size of `.text`, the LOAD segments, the
+    loaded sections) - what the apply path holds an edit to (layout.compare) - and res['num'] = {CU: num} (the parts of numgap).
+    res['order'] = the functions of the linked file that stand at another place among the others than in the original (link_order),
+    res['dies'] = the entries of its .debug_info that do (link_dies: dies.state - the abstract instances of inlined functions, whose
+    order no size shows); None where the two cannot be compared.
+    score=False: the link check alone - size, identical, layout, num / numgap; no function is compared (`recoder variants`).
+    keep: a path the linked file is copied to before the output directory is removed (res['kept'] = the path; res['keep_error']
+    when it could not be written) - the file `recoder exec <unit> --rebuilt <path> <function...>` runs."""
     bd = core.C.build_dir; out = root + '/' + bd; shutil.rmtree(out, ignore_errors=True)
     B = TARGETS[t]['build']; env = core.build_env()
     fm = dict(root=root, out=bd if B['out'] == 'rel' else out)            # out='rel': a toolchain whose wrapper mounts only the current directory -> relative path
@@ -648,6 +706,24 @@ def fullbuild(t, root, lint=False):
     lib = out + '/' + core.product(t)
     if not os.path.exists(lib): return dict(error=(r.stdout + r.stderr)[-400:])
     res = dict(size=os.path.getsize(lib), identical=open(lib, 'rb').read() == open(core.orig(t), 'rb').read(), cu={})
+    if keep:
+        e = keep_linked(lib, keep)
+        if e is None: res['kept'] = keep
+        else: res['keep_error'] = e
+    try:
+        from . import layout; res['layout'] = dict(layout.read(lib), **layout.detail(lib))      # (with its parts - per function, per section -, of which those are kept that are not the original's)
+        try: layout.slim(res['layout'], layout.full(core.orig(t)))
+        except Exception: pass
+    except Exception as e: res['layout_error'] = repr(e)[:200]
+    res['order'] = link_order(t, lib); res['dies'] = link_dies(t, lib)
+    if not score:
+        res['num'] = {}
+        for cu in TARGETS[t]['cus']:
+            o = out + '/%s.o' % cu
+            try: res['num'][cu] = core._numgap(t, o, cu) if os.path.exists(o) else None
+            except Exception: res['num'][cu] = None
+        res['numgap'] = sum(v or 0 for v in res['num'].values())
+        shutil.rmtree(out, ignore_errors=True); return res
     tot = 0; lines = 0; num = 0; rows = {}; sct = None
     for cu in TARGETS[t]['cus']:
         o = out + '/%s.o' % cu
@@ -658,10 +734,10 @@ def fullbuild(t, root, lint=False):
             rows[cu].update(scopes=s['scopes'], scoped=s['scoped'])
             sct = core._scopes.add(sct, {k: [sum(1 for v in s['scopes'].values() if v[i]), sum(v[i] for v in s['scopes'].values())] for i, k in enumerate(core._scopes.COUNTS)})
         if lint and 'rowsig' in s:                    # (rows_state: the rows of every function, and whether its code is the same)
-            rows[cu]['sig'] = s['rowsig']; rows[cu]['linebad'] = list(s['linebad'])
+            rows[cu]['sig'] = s['rowsig']; rows[cu]['linebad'] = list(s['linebad']); rows[cu]['linedist'] = dict(s.get('linedist') or {})      # (linebad / linedist: the functions `line` counts, and how many rows of each differ - cli._line_funcs)
             try: rows[cu]['code'] = core.code_state(o)['funcs']
             except Exception: rows[cu]['code'] = {}
-    res['match'] = tot; res['line'] = lines; res['numgap'] = num
+    res['match'] = tot; res['line'] = lines; res['numgap'] = num; res['num'] = {cu: v[2] for cu, v in res['cu'].items()}
     if sct is not None: res['scopes'] = sct
     if lint: res['rows'] = rows                      # (for the apply path - rows_lost; left out of the plain result that `verify` prints)
     if lint:
@@ -671,13 +747,31 @@ def fullbuild(t, root, lint=False):
     shutil.rmtree(out, ignore_errors=True)
     return res
 
-def verify_copy(t, F=None, lint=False):
-    """Copy the target directory to a work directory (replacing src when asked) and run the full build."""
+def link_order(t, lib):
+    """The order of the functions of a linked file of target t against the original's (layout.order) -> dict(funcs, moved = how
+    many stand at another place among the others, first = [dict(func, by)] the first of them) - None when it cannot be read."""
+    try:
+        from . import layout
+        od = layout.order(core.orig(t), lib); return dict(funcs=od['funcs'], moved=len(od['moved']), first=od['moved'][:6])
+    except Exception: return None
+
+def link_dies(t, lib):
+    """The entries of .debug_info of a linked file of target t against the original's (dies.state) - None without debug information."""
+    try:
+        from . import dies
+        return dies.state(core.orig(t), lib)
+    except Exception: return None
+
+def verify_copy(t, F=None, lint=False, slot=0, score=True, keep=None):
+    """Copy the target directory to a work directory (replacing src when asked) and run the full build.
+    slot: which verify copy (0: the one every command shares; link checks that run side by side take one each - verify_1, ...);
+    score=False: the link check alone (fullbuild); keep: a path the linked file is left at (fullbuild)."""
     from . import status
-    V = SP + '/verify'; status.link_project_dirs(V)
+    sfx = '_%d' % slot if slot else ''
+    V = SP + '/verify' + sfx; status.link_project_dirs(V)
     root = '%s/%s/%s' % (V, core.C.sources_rel, t)
-    others = status.aux_owners(TARGETS[t].get('aux', ()), {TARGETS[x].get('dir', x): x for x in TARGETS}, TARGETS[t].get('dir', t), SP + '/locks/verify-%s.lock')
-    with core.lock('%s/locks/verify-%s.lock' % (SP, t)), core.shared(others):           # the verify copy of a target is one directory: one build at a time (and the copies its aux files sit in stay)
+    others = status.aux_owners(TARGETS[t].get('aux', ()), {TARGETS[x].get('dir', x): x for x in TARGETS}, TARGETS[t].get('dir', t), SP + '/locks/verify' + sfx + '-%s.lock')
+    with core.lock('%s/locks/verify%s-%s.lock' % (SP, sfx, t)), core.shared(others):           # the verify copy of a target is one directory: one build at a time (and the copies its aux files sit in stay)
         shutil.rmtree(root, ignore_errors=True)
         if TARGETS[t].get('bakskip'): shutil.copytree(core.tdir(t), root, symlinks=True, ignore=shutil.ignore_patterns(*TARGETS[t]['bakskip']))
         else: subprocess.run(['cp', '-a', core.tdir(t), root], check=True)
@@ -686,7 +780,67 @@ def verify_copy(t, F=None, lint=False):
             for f, s in F.items():
                 with open(core.srcroot(t, root) + '/' + f, 'w', errors='surrogateescape', newline='') as fh: fh.write(s)
         status.copy_aux(V, TARGETS[t].get('aux', ()))
-        return fullbuild(t, root, lint=lint)
+        return fullbuild(t, root, lint=lint, score=score, keep=keep)
+
+LINK_KEYS = ('size', 'identical', 'layout', 'num', 'numgap', 'order', 'dies')
+def link_key(t, mods):
+    """Cache key of the link check of the current sources with the files of mods replaced."""
+    from . import layout
+    return jhash(t, '(link)', mods, 'link%d|%s' % (layout.VERSION, os.path.basename(core.base_dir(t))))
+
+def link_states(t, jobs, J=1, tick=None, keep=None):
+    """The link check (verify_copy with score=False: the whole target built in a copy, the linked file read - layout.read) for each
+    {file: text} of jobs ({} = the current sources) -> [dict(size, identical, layout, num, numgap, cached) | dict(error)].
+    A result is kept in the cache of the DB under the sources it was built from, so a set of variants that is run again links
+    nothing twice. Up to J builds run side by side, each in a verify copy of its own. tick(index): a job is through.
+    keep: per job a path its linked file is left at, or None (`recoder variants --keep-linked`) - the result then carries
+    kept = the path (keep_error when it could not be written). A cached result is taken only when the file at that path is the
+    linked file it was read from (its SHA-256); else the job is built again, for the file."""
+    import queue, threading
+    from concurrent.futures import ThreadPoolExecutor
+    con = core.db(); keys = [link_key(t, m) for m in jobs]; res = [None] * len(jobs); todo = []
+    keep = list(keep) if keep else [None] * len(jobs); first = {}
+    for i, h in enumerate(keys):
+        j = first.setdefault(h, i)
+        if keep[i] and not keep[j]: keep[j] = keep[i]         # (the same sources twice: built once, the file copied)
+    for i, h in enumerate(keys):
+        c = con.execute('select result from cache where hash=?', (h,)).fetchone()
+        if c and not (keep[i] and not kept_linked_is(keep[i], json.loads(c[0]))):
+            res[i] = dict(json.loads(c[0]), cached=True)
+            if keep[i]: res[i]['kept'] = keep[i]
+            if tick: tick(i)
+        elif first[h] != i: pass                              # (the same sources twice: built once)
+        else: todo.append(i)
+    if todo:
+        n = max(1, min(J, len(todo))); slots = queue.Queue(); made = {}
+        for k in range(n): slots.put(k + 1)                   # (slot 0 is the copy apply / verify use)
+        def one(i):
+            s = slots.get()
+            try: v = verify_copy(t, jobs[i] or None, slot=s, score=False, keep=keep[i]) if keep[i] else verify_copy(t, jobs[i] or None, slot=s, score=False)
+            except Exception as e: v = dict(error='link check failed: %r' % (e,))
+            finally: slots.put(s)
+            return i, v
+        core.toolchain.containers.ensure()
+        with ThreadPoolExecutor(n) as ex:
+            for i, v in ex.map(one, todo):
+                res[i] = v if 'error' in v else {k: v.get(k) for k in LINK_KEYS}; made[i] = {k: v[k] for k in ('kept', 'keep_error') if k in v}
+                if tick: tick(i)
+        for i in todo:                                        # (written here: the connection belongs to this thread)
+            if 'error' in res[i]: continue
+            for _ in range(5):
+                try: con.execute('insert or replace into cache values(?,?)', (keys[i], json.dumps(res[i]))); con.commit(); break
+                except Exception:
+                    try: con.rollback()
+                    except Exception: pass
+                    time.sleep(0.5)
+            res[i].update(made.get(i) or {})                  # (where the file was left: of this run, not of the cache)
+    for i, h in enumerate(keys):
+        if res[i] is None:
+            res[i] = dict(res[first[h]]); src = res[i].pop('kept', None); res[i].pop('keep_error', None)
+            if keep[i] and src:
+                e = keep_linked(src, keep[i]) if os.path.abspath(src) != os.path.abspath(keep[i]) else None
+                res[i].update(kept=keep[i]) if e is None else res[i].update(keep_error=e)
+    return res
 
 def rows_lost(b, v):
     """Line rows of the original that a full build v loses against the full build b (fullbuild results) -> (number, text naming them per
