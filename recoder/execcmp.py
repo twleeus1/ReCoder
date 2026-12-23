@@ -1250,12 +1250,25 @@ def compare_function(orig, rebuilt, osym, rsym, opts):
         if rg and x - rg[-1][1] <= 4: rg[-1][1] = x
         else: rg.append([x, x])
     res['uncovered'] = ['+0x%x' % (p_ - f0) if p_ == q_ else '+0x%x-0x%x' % (p_ - f0, q_ - f0) for p_, q_ in rg][:60]
+    try:                                                      # the instructions no world reached, of both builds, as offsets from the start of the function: what `apply-patch --exec` holds the instructions an edit changes against
+        ur = {}
+        for k_, S_, sy in (('orig', O, osym), ('rebuilt', R, rsym)):
+            b0 = S_.img.funcs[sy][0]; g = []
+            for x in sorted(X.own[k_ == 'rebuilt'] - cov[k_ == 'rebuilt']):
+                if g and x - g[-1][1] <= 4: g[-1][1] = x
+                else: g.append([x, x])
+            ur[k_] = [[p_ - b0, q_ - b0] for p_, q_ in g][:2000]
+        res['unreached'] = ur
+    except Exception: pass
     res['cov'] = dict(orig=[len(cov[0] & X.own[0]), X.total[0]], rebuilt=[len(cov[1] & X.own[1]), X.total[1]]); res['open_calls'] = dict(sorted(opens.items(), key=lambda kv: -kv[1])[:8])
     if bools: res['bool_calls'] = sorted(bools)           # (the calls out answered with 0 / 1 only: their callee is declared to return bool)
     wk = int(opts.get('weak') or 0)                         # under this share of the instructions reached, 'no difference' says little
     res['weak_below'] = wk; res['weak'] = bool(not res['differ'] and min(100 * res['cov'][k_][0] // max(res['cov'][k_][1], 1) for k_ in ('orig', 'rebuilt')) < wk)
     res['sec'] = round(time.time() - t0, 2)
-    if tmax and n < N: res['notes'].append('stopped after %d of %d worlds (time limit %d s)' % (n, N, tmax))
+    res['asked'] = N
+    if tmax and n < N:                                    # (the only bound that ends a run before its worlds: seconds per function - no bound of the coverage, of the cut worlds or of the corpus does)
+        res['limit'] = dict(kind='time', sec=tmax, worlds=n, asked=N)
+        res['notes'].append('stopped after %d of %d worlds: the time limit of %d s per function was reached (--time S or `time` of [exec]; 0 = no limit)' % (n, N, tmax))
     return res
 
 def api_options(**kw):
@@ -1333,8 +1346,9 @@ def fmt_result(r, show=2, v=False):
     if r.get('error'): return ['%-40s not run: %s' % (r['name'][:40], r['error'])]
     cv = r['cov']; pc = lambda x: '%d/%d (%d%%)' % (x[0], x[1], 100 * x[0] // max(x[1], 1))
     verdict = 'DIFFERS' if r['differ'] else ('no difference' if r['same'] else 'not compared')
-    L.append('%-40s %-13s worlds %d: same %d, differ %d, uninit %d, cut %d, arity %d   coverage original %s rebuilt %s%s   %.1fs' % (
-        r['name'][:40], verdict, r['worlds'], r['same'], r['differ'], r['uninit'], r['cut'], r['arity'], pc(cv['orig']), pc(cv['rebuilt']), '  WEAK' if r.get('weak') else '', r.get('sec', 0)))
+    lim = r.get('limit') or {}
+    L.append('%-40s %-13s worlds %d%s: same %d, differ %d, uninit %d, cut %d, arity %d   coverage original %s rebuilt %s%s   %.1fs' % (
+        r['name'][:40], verdict, r['worlds'], ' of %d (time limit %d s)' % (lim['asked'], lim['sec']) if lim else '', r['same'], r['differ'], r['uninit'], r['cut'], r['arity'], pc(cv['orig']), pc(cv['rebuilt']), '  WEAK' if r.get('weak') else '', r.get('sec', 0)))
     if r.get('ignored'): L.append('    ignored: ' + ', '.join('%s \u00d7%d' % kv for kv in sorted(r['ignored'].items())) + '   (%s; --strict compares it)' % '; '.join(IGNORED.get(k_, k_) for k_ in sorted(r['ignored'])))
     if v: L.append('    %s -> %s   arguments: %s   returns: %s   %s' % (r['func'], r['rebuilt'], r.get('args'), r.get('ret'), r.get('abi')))
     dv = r.get('driver') or {}

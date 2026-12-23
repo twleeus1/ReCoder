@@ -1140,6 +1140,37 @@ def _causes(R, out):
                 txt = 'alignment only (start %%8: original %d, rebuilt %d)%s - no size difference in preceding functions (check the section start and the function order)' % (mo, mr, took)
             r['note'] = (r['note'] + ' ' if r['note'] else '') + txt
 
+def changed_offsets(A, B):
+    """The instructions of body B that are not those of body A -> (offsets in B - from the start of the function - of the items
+    that only B has or that differ from their partner in A, as body_diff aligns and compares the two: relocation targets and
+    pool contents count, where a branch inside the function goes does not; offsets in B at which items stood that only A
+    has). What an edit changes in the code of a function, read from the build before and the build after."""
+    def seq(X): return [i for i in X.keep if not (X.items[i][2] == 'D' and X.items[i][0] in X.ref)]
+    sa, sb = seq(A), seq(B)
+    L = A.o if not A.o.rel else (B.o if not B.o.rel else None)
+    ka, kb = [_skey(A, i, L) for i in sa], [_skey(B, i, L) for i in sb]
+    offs = set(); gone = set(); pairs = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ka, kb, autojunk=False).get_opcodes():
+        if op == 'equal': pairs += zip(sa[i1:i2], sb[j1:j2]); continue
+        offs.update(B.items[i][0] for i in sb[j1:j2])
+        if i2 - i1 > j2 - j1: gone.add(B.items[sb[j2]][0] if j2 < len(sb) else B.size)
+    P = Pair(A, B); P.setmap(pairs)
+    for x, y in pairs:
+        if P.eq(x, y, True): offs.add(B.items[y][0])
+    return sorted(offs), sorted(gone)
+
+def changed_in(before, after, name):
+    """changed_offsets for the function `name` (a symbol; clone numbers aside) of two files - linked files or objects: the
+    build before an edit and the build after it -> dict(changed = [offsets in the function of the file after], gone = [offsets
+    where instructions of the file before stood], size = [before, after]); None when one of the files does not have it."""
+    X = load(before); Y = load(after)
+    def sym(O):
+        return next((i for n, i in O.func_syms() if n == name), None) or next((i for n, i in O.func_syms() if nclone(n) == nclone(name)), None)
+    a, b = sym(X), sym(Y)
+    if a is None or b is None: return None
+    ch, gone = changed_offsets(X.body(a), Y.body(b))
+    return dict(changed=ch, gone=gone, size=[X.syms[a][3], Y.syms[b][3]])
+
 def difflines(orig, obj, names, picked=None):
     """Per function (original size, rebuilt size, distance) - the distance is what a search minimises: the normalised diff line count
     d plus the branch targets that differ (bt) plus, with equal instructions, the literal loads that use another pool slot (body_diff).

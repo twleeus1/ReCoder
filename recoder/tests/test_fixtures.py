@@ -15,7 +15,7 @@ from .. import fcmp, lint, srctext, guards, scrub
 from .. import patterns as PT
 from . import demo
 
-TITLE = 'public fixture tests (comparer grades · diff line counts and branch targets · lint findings · lint path facts · lint value tracking · lint 64-bit compares · lint value sources · lint branch edges and traps · lint argument words · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene · scope trees of the debug information · block order of real bbro dumps · entry order of .debug_info and early order)'
+TITLE = 'public fixture tests (comparer grades · diff line counts and branch targets · lint findings · lint path facts · lint value tracking · lint 64-bit compares · lint value sources · lint branch edges and traps · lint argument words · candidate semantic check · pattern variants · env detect · strict rules · fixture hygiene · scope trees of the debug information · block order of real bbro dumps · entry order of .debug_info and early order · who points at an abstract instance · scopes in why)'
 ELF = demo.fix('demo.elf')
 
 def _grades(o):
@@ -831,7 +831,7 @@ def f28_debug_info_entry_order_and_early_order():
     the einline dump of the same compile, and a what-if moves a function."""
     import gzip, shutil, tempfile, io, contextlib
     from .. import dies as D, early as E, layout as LY, cli
-    P = lambda n: DIES + '/' + n
+    P = lambda n: DIES + '/' + n; has = lambda d, want: all(d.get(k) == v for k, v in want.items())      # (a result carries more keys than are named here)
     r = fcmp.compare_obj(P('dies.elf'), P('dies_wip.o')); assert r['count']['match'] == 7 and not r['count']['diff'], r['count']      # the code is the original's ...
     assert LY.order_obj(P('dies.elf'), P('dies_wip.o')) == dict(funcs=7, moved=[], same=True) and not LY.order(P('dies.elf'), P('dies_wip.elf'))['moved']      # ... in the order of the original ...
     for a, b in (('dies_orig.o', 'dies_wip.o'), ('dies.elf', 'dies_wip.elf'), ('dies.elf', 'dies_wip.o')):                 # ... and the entries of .debug_info are not
@@ -841,8 +841,8 @@ def f28_debug_info_entry_order_and_early_order():
     u = D.units(P('dies_orig.o')); assert len(u) == 1 and u[0]['base'] == 'dies.c' and u[0]['dies'][:4] == ['twice', 'clip', 'leaf', 'scale'] and u[0]['kinds']['scale'] == 'abstract' and u[0]['kinds']['@leaf'] == 'concrete' and u[0]['kinds']['pick'] == 'subprogram', u
     assert D.units(P('dies_wip.o'))[0]['dies'][:4] == ['twice', 'scale', 'clip', 'leaf'] and D.units(os.path.join(os.path.dirname(demo.FIX), 'order', 'order_wip.o')) is None      # (an object without debug information: nothing to read)
     sb = D.state(P('dies.elf'), P('dies_orig.o')); sa = D.state(P('dies.elf'), P('dies_wip.o')); dl = D.delta(sb, sa)
-    assert sb['dist'] == 0 and sa['dist'] == 1 and sa['abs'] == 1 and sa['state']['dies.c'][2] == 1 and sa['first'] == [['dies.c', 'scale', -2, 'abstract']] and sa['differ'] == {'dies.c': [1, 0, 0]} and dl == dict(away=['dies.c'], closer=[], changed=['dies.c'], before=0, after=1, abs=[0, 1]), (sa, dl)
-    assert D.delta(sa, sb)['closer'] == ['dies.c'] and D.delta(sa, sa) == dict(away=[], closer=[], changed=[], before=1, after=1, abs=[1, 1]) and D.delta(None, sa) is None
+    assert sb['dist'] == 0 and sa['dist'] == 1 and sa['abs'] == 1 and sa['state']['dies.c'][2] == 1 and sa['first'] == [['dies.c', 'scale', -2, 'abstract']] and sa['differ'] == {'dies.c': [1, 0, 0]} and has(dl, dict(away=['dies.c'], closer=[], changed=['dies.c'], before=0, after=1, abs=[0, 1], attrs=[0, 0], attrs_away=[])), (sa, dl)
+    assert D.delta(sa, sb)['closer'] == ['dies.c'] and has(D.delta(sa, sa), dict(away=[], closer=[], changed=[], before=1, after=1, abs=[1, 1])) and D.delta(None, sa) is None
     so = D.state(P('dies.elf'), P('dies_ord.o')); assert so['dist'] == 1 and so['abs'] == 0 and D.delta(sb, so)['away'] == [] and D.delta(sb, so)['changed'] == ['dies.c']      # the code of a function at another place: counted, and not what an edit is held to (the order of the functions says it)
     assert D.away_text(sb, sa) == 'dies.c 0 -> 1 abstract instance(s) of .debug_info out of place (scale -2 (abstract instance))' and 'stand in the order of the original (1 unit(s) compared)' in D.text(sb) and D.text(sa).startswith('1 entry of .debug_info not at the place of the original in 1 of 1 unit(s): dies.c: scale -2 (abstract instance)'), (D.away_text(sb, sa), D.text(sa))
     assert D.state(P('dies.elf'), P('dies_wip.o'), only=['dies'])['dist'] == 1 and D.state(P('dies.elf'), P('dies_wip.o'), only=['other'])['cus'] == 0 and D.state(P('dies.elf'), os.path.join(os.path.dirname(demo.FIX), 'order', 'order_wip.o')) is None
@@ -927,8 +927,139 @@ def f29_block_listing_numbers():
         assert '#N: the number the block carries in the block listing of the dump' in out[1] and re.match(r'    bb \d+\s+#2\s+freq ', out[2]) and all(re.match(r'    bb \d+\s+#\d+\s+freq ', l) for l in out[2:]), out[:4]
     finally: shutil.rmtree(d_, ignore_errors=True)
 
+def f30_who_points_at_an_abstract_instance_and_scopes_in_why():
+    """`recoder dies --origins`: `f#2 only in the rebuild` said that the rebuild has a second abstract instance of a function,
+    not where it comes from - who points at each entry (DW_AT_abstract_origin) does: the functions a call of it was inlined
+    into, with the call lines, and its own out-of-line code (dies.origins, origin_lines; fixtures/dies). And `recoder why`
+    names the scope trees that differ for the object it looks at - also of a function whose bytes are the original's, which
+    is no row of `why` (cli._why_scopes; fixtures/scopes)."""
+    import io, contextlib
+    from .. import dies as D, cli
+    P = lambda n: DIES + '/' + n
+    o = D.origins(P('dies_wip.o'), 'dies.c', ['scale', 'leaf'])
+    assert list(o) == ['scale', 'leaf'] and o['scale']['at'] == 1 and o['scale']['decl'] == 'dies.c:11' and o['scale']['kind'] == 'abstract' and o['scale']['inline'] == 3, o
+    assert o['scale']['uses'] == [dict(owner='@third', how='inlined', call='dies.c:31', depth=0), dict(owner='top', how='inlined', call='dies.c:31', depth=1)], o['scale']['uses']      # inlined into third, and with third into top
+    assert o['leaf']['uses'][0] == dict(owner='@leaf', how='code', call='', depth=0) and [u['owner'] for u in o['leaf']['uses']] == ['@leaf', '@second', 'top'], o['leaf']['uses']      # a function that also has code of its own
+    assert D.origins(P('dies_orig.o'), 'dies', ['scale'])['scale']['at'] == 3 and D.origins(P('dies.elf'), 'dies.c')['twice']['uses'] and set(D.origins(P('dies.elf'), 'dies.c')) >= {'twice', 'scale', 'clip', 'leaf'}
+    assert D.origins(P('dies_wip.o'), 'nope.c') is None and D.origins(os.path.join(os.path.dirname(demo.FIX), 'order', 'order_wip.o'), 'x') is None
+    c = D.compare(P('dies.elf'), P('dies_wip.elf')); assert D.origin_names(c, 'dies.c') == ['scale'] and D.origin_names(c, 'other.c') == []
+    L, res = D.origin_lines(P('dies.elf'), P('dies_wip.elf'), 'dies.c', ['scale'])
+    assert L[0] == 'scale: 1 entry in the original, 1 in the rebuild' and L[1].startswith('  original scale') and 'entry 3, declared dies.c:11, DW_AT_inline 3: 2 pointer(s)' in L[1] and L[2].strip() == '<- @third at dies.c:31' and L[3].strip() == '<- top at dies.c:31 [inside 1 inlined call(s)]' and 'entry 1,' in L[4], L
+    assert set(res['scale']) == {'original', 'rebuilt'} and D.origin_lines(P('dies.elf'), P('dies_wip.elf'), 'nope') is None
+    two = dict(A={'f': dict(kind='abstract', at=4, decl='a.c:9', inline=1, params=['p'], uses=[dict(owner='g', how='inlined', call='a.c:20', depth=0), dict(owner='h', how='inlined', call='a.c:30', depth=0)])},
+               B={'f': dict(kind='abstract', at=4, decl='a.c:9', inline=1, params=['p'], uses=[dict(owner='g', how='inlined', call='a.c:20', depth=0)]), 'f#2': dict(kind='abstract', at=9, decl='a.c:12', inline=1, params=['p', 'q'], uses=[dict(owner='h', how='inlined', call='a.c:30', depth=0)])})
+    old = D.origins; D.origins = lambda path, unit, names=None: two[path]
+    try: L, res = D.origin_lines('A', 'B', 'a.c', ['f'])
+    finally: D.origins = old
+    assert L[0].startswith("f: 1 entry in the original, 2 in the rebuild - the compiler took the rebuild's for 2 different functions") and any(l.startswith('  rebuild  f#2') and 'declared a.c:12' in l and 'parameters (p, q)' in l for l in L) and L[-1].strip() == '<- h at a.c:30', L      # the second declaration, and the caller that took it
+    ps = cli.build_parser(); a = ps.parse_args(['dies', P('dies.elf'), P('dies_wip.elf'), '--origins'])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): r = cli.p_dies(a)
+    t = buf.getvalue(); assert 'dies.c, the abstract instances and what points at each' in t and '<- @third at dies.c:31' in t and list(r['origins']) == ['dies.c'] and set(r['origins']['dies.c']) == {'scale'}, t
+    with contextlib.redirect_stdout(io.StringIO()): r = cli.p_dies(ps.parse_args(['dies', P('dies.elf'), P('dies_orig.o'), '--origins', 'leaf', '--cu', 'dies']))
+    assert list(r['origins']['dies']) == ['leaf'] and cli.p_dies.__doc__ and 'origins' in contracts_text('dies')
+    # why: the scope trees of the object looked at
+    S = lambda n: SCOPES + '/' + n
+    sc = cli._why_scopes(S('scopes.elf'), S('scopes_wip.o'), None, 'scopes_wip'); by = {x['func']: x for x in sc}
+    assert set(by) == {'call_line', 'call_order', 'decl_line', 'extra_block', 'inline_only'} and by['call_line']['grade'] == 'match' and by['call_line']['brief'] == 'calls 1 (line)' and by['call_line']['detail'][0].startswith('call line   twice +0x8  original scopes.c:36 | rebuilt scopes.c:34') and by['call_line']['cu'] == 'scopes_wip', sc
+    assert [x['func'] for x in cli._why_scopes(S('scopes.elf'), S('scopes_wip.o'), ['call_order'])] == ['call_order'] and cli._why_scopes(S('scopes.elf'), S('scopes_orig.o')) == [] and cli._why_scopes(ORDER + '/order.elf', ORDER + '/order_wip.o') is None
+    a = ps.parse_args(['why', S('scopes.elf'), S('scopes_wip.o'), 'call_line']); buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): r = cli.p_why(a)
+    t = buf.getvalue(); assert 'debug scopes that differ from the original' in t and 'call line   twice +0x8  original scopes.c:36 | rebuilt scopes.c:34' in t and [x['func'] for x in r['scopes']] == ['call_line'], t      # a function whose code matches: no row of why, and its call line is named
+
+def contracts_text(cmd):
+    from .. import contracts
+    return ' '.join(str(x) for x in contracts.CONTRACTS[cmd])
+
+def f31_attributes_of_debug_info_entries():
+    """An entry of .debug_info can stand at the place of the original and still not be the original's (fixtures/dies: attrs.c
+    compiled by GCC 4.9 with -O2 -g, as it is and with -DWIP - two helpers declared `static inline` instead of `static`, a
+    parameter `unsigned` instead of `int`). Every function of the -DWIP object matches byte for byte, the entries stand in
+    the order of the original, the sections have the sizes of the original - and three bytes of .debug_info differ: DW_AT_inline
+    3 instead of 1 twice, the type of a parameter. Only the digest of the file showed it. dies compares the attributes of the
+    entries the two files pair (attr_diff), status counts them next to the order (`dies N (attrs M)`), apply-patch holds an
+    edit to them like to the order (dies-regressed), variants says `attrs A→B` and judges by them."""
+    import io, contextlib, inspect
+    from .. import dies as D, status as ST, variants as V, cli, core, contracts
+    P = lambda n: DIES + '/' + n; a, b = P('attrs_orig.o'), P('attrs_wip.o')
+    assert os.path.getsize(a) == os.path.getsize(b) and sum(1 for x, y in zip(open(a, 'rb').read(), open(b, 'rb').read()) if x != y) == 3      # the same size, three bytes
+    r = fcmp.compare_obj(a, b); assert r['count']['match'] == 4 and not r['count']['diff'], r['count']                                 # ... none of them in a function
+    c = D.compare(a, b); rows = c['adiff']['attrs.c']
+    assert c['dist'] == 0 and c['abs'] == 0 and not c['differ'] and c['attrs'] == 3 and c['state']['attrs.c'][:4] == [0, c['state']['attrs.c'][1], 0, 3], c       # the order is the original's, three attributes are not
+    assert rows == [['full', 'DW_AT_inline', '1', '3'], ['empty', 'DW_AT_inline', '1', '3'], ['scale/formal_parameter:n', 'DW_AT_type', '<base_type:int>', '<base_type:unsigned int>']], rows
+    c0 = D.compare(a, a); assert c0['attrs'] == 0 and c0['adiff'] == {} and c0['state']['attrs.c'][3:] == [0, ''] and D.attr_diff(a, a) == {}
+    for x, y in (('dies.elf', 'dies_wip.elf'), ('dies.elf', 'dies_orig.o')):                                                          # another order of the entries: the attributes of the paired entries are the original's
+        assert D.compare(P(x), P(y))['attrs'] == 0, (x, y)
+    ro = D.compare(P('dies.elf'), P('dies_ord.o'))['adiff']['dies.c']                                                                  # the object compiled with one option more: the entry of the unit itself says so (DW_AT_producer)
+    assert len(ro) == 1 and ro[0][:2] == [D.CU_LABEL, 'DW_AT_producer'] and ro[0][3].endswith('-fno-toplevel-reorder"') and not ro[0][2].endswith('-fno-toplevel-reorder"'), ro
+    u = D.units(a)[0]; assert set(u['sigs']) == set(u['dies']) | {D.CU_LABEL} and u['sigs']['full'] != D.units(b)[0]['sigs']['full'] and u['sigs']['get'] == D.units(b)[0]['sigs']['get'] and u['sigs'][D.CU_LABEL] == D.units(b)[0]['sigs'][D.CU_LABEL]
+    # what follows from the code is no attribute of a declaration; a reference counts by the entry it names
+    for k in ('DW_AT_low_pc', 'DW_AT_high_pc', 'DW_AT_location', 'DW_AT_ranges', 'DW_AT_sibling', 'DW_AT_frame_base', 'DW_AT_call_line', 'DW_AT_call_file', 'DW_AT_stmt_list', 'DW_AT_entry_pc', 'DW_AT_GNU_all_call_sites'): assert k in D.ATTR_SKIP, k
+    assert 'DW_AT_inline' not in D.ATTR_SKIP and 'DW_AT_decl_line' not in D.ATTR_SKIP and 'DW_AT_type' not in D.ATTR_SKIP and 'DW_TAG_inlined_subroutine' in D.CODE_TAGS and 'DW_TAG_GNU_call_site' in D.CODE_TAGS and D.FLAT_TAGS == frozenset(('DW_TAG_lexical_block',))
+    A = {'': (('name', 'strp', 'f'), ('decl_line', 'data1', 7)), 'formal_parameter:n': (('type', 'ref4', '<base_type:int>'),), 'variable:i': (('decl_line', 'data1', 9),), 'variable:i/x:y': ()}
+    B = {'': (('decl_line', 'data1', 7), ('name', 'strp', 'f')), 'formal_parameter:n': (('type', 'ref4', '<base_type:int>'), ('artificial', 'flag_present', True)), 'variable:j': (('decl_line', 'data2', 9),)}
+    rd = D._rows_diff('f', A, B)
+    assert rd == [['f', '(order of the attributes)', 'name decl_line', 'decl_line name'], ['f/formal_parameter:n', 'DW_AT_artificial', None, 'True'], ['f/variable:i', '(entry)', 'there', None], ['f/variable:j', '(entry)', None, 'there']], rd      # (what stands below an entry one side lacks is not counted again)
+    assert D._rows_diff('f', {'': (('byte_size', 'data1', 4),)}, {'': (('byte_size', 'data2', 4),)}) == [['f', 'DW_AT_byte_size (form)', 'data1', 'data2']] and D._rows_diff('f', A, A) == []
+    assert D.attr_row(['m.c', 'f', 'DW_AT_inline', '1', '3']) == 'm.c: f DW_AT_inline 1 → 3' and D.attr_row(['f/variable:i', '(entry)', 'there', None]) == 'f/variable:i only in the original' and D.attr_row(['m.c', 'f', 'DW_AT_noreturn', None, 'True'], cu=False) == 'f DW_AT_noreturn (none) → True'
+    # the state a build keeps, and what an edit is held to
+    sb = D.state(a, a); sa = D.state(a, b); dl = D.delta(sb, sa)
+    assert sb['attrs'] == 0 and sb['v'] == D.VERSION >= 4 and sa['attrs'] == 3 and sa['attrs_first'][0] == ['attrs.c', 'full', 'DW_AT_inline', '1', '3'] and sa['arows'] == {'attrs.c': {'full': 1, 'empty': 1, 'scale': 1}} and sa['solo'] == {} and sa['dist'] == 0
+    assert dl['attrs'] == [0, 3] and dl['attrs_away'] == ['attrs.c'] and dl['away'] == [] and dl['attrs_changed'] == ['attrs.c'] and D.delta(sa, sb)['attrs_closer'] == ['attrs.c'] and D.delta(sa, sb)['attrs_away'] == [] and D.delta(sa, sa)['attrs_changed'] == []
+    assert D.attrs_away_text(sb, sa).startswith('attrs.c 0 -> 3 attribute(s) of entries of .debug_info that differ from the original (full DW_AT_inline 1 → 3, empty DW_AT_inline 1 → 3, ') and D.attrs_away_text(sa, sb) == ''
+    assert D.attrs_text(sa).startswith('3 attribute(s) of the entries of .debug_info differ from the original (original → rebuild): attrs.c: full DW_AT_inline 1 → 3, ') and D.attrs_text(sb) == '' and D.attrs_text(None) == ''
+    old = dict(sb, state={'attrs.c': sb['state']['attrs.c'][:3]}); old.pop('attrs'); assert D.delta(old, sa)['attrs'] is None and D.delta(old, sa)['attrs_away'] == []      # (a state kept before the attributes were compared: no verdict)
+    # an entry the build before lacked is compared for the first time: its rows are not a step away (the function is there now)
+    lacked = dict(sb, state={'attrs.c': [1, 'x', 0, 0, '']}, solo={'attrs.c': ['scale']}, arows={}); now = dict(sa, arows={'attrs.c': {'scale': 1}}, state={'attrs.c': [0, 'y', 0, 1, 'q']}, attrs=1)
+    assert D.delta(lacked, now)['attrs_away'] == [] and D.delta(dict(lacked, solo={}), now)['attrs_away'] == ['attrs.c'] and D.delta(dict(lacked, solo={'attrs.c': ['...']}), now)['attrs_away'] == []
+    assert D.delta(dict(lacked, arows={'attrs.c': {'full': 1}}), dict(now, arows={'attrs.c': {'full': 2, 'scale': 1}}))['attrs_away'] == ['attrs.c']                       # ... an entry both have with more rows is
+    assert D.state(a, b, only=['attrs'])['attrs'] == 3 and D.state(a, b, only=['other'])['attrs'] == 0
+    # the command
+    ps = cli.build_parser(); buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): res = cli.p_dies(ps.parse_args(['dies', a, b])); r0 = cli.p_dies(ps.parse_args(['dies', a, a]))
+    t = buf.getvalue(); assert res['attrs'] == 3 and res['dist'] == 0 and res['attr_rows']['attrs.c'][0] == dict(entry='full', attribute='DW_AT_inline', original='1', rebuilt='3') and r0['attrs'] == 0 and r0['attr_rows'] == {}, res
+    assert 'every entry stands at the place of the original' in t and '3 differ in 1 unit(s) - the bytes of .debug_info differ by them, at the size of the original' in t and '      scale/formal_parameter:n DW_AT_type <base_type:int> → <base_type:unsigned int>' in t and 'every one is the original\'s' in t, t
+    # status: the column, the line of -v, the warning, the record
+    base = dict(built=1, sha_ok=0, total=dict(match=4, align=0, diff=0, missing=0, dies=0, attrs=0), cu={}); cur = dict(base, total=dict(base['total'], attrs=3))
+    tb = ST.table([('u', 'u.lib', False, cur, base, ''), ('v', 'v.lib', False, base, base, '')]).split('\n')
+    assert tb[0].split()[12] == 'dies' and '0 (attrs 3)' in tb[1] and 'attrs+3' in tb[1] and tb[2].split()[12] == '0' and 'attrs' not in tb[2] and '`(attrs M)`: attributes of entries the two files pair' in tb[-1], tb
+    w = ST.worse(base, cur); assert len(w) == 1 and w[0].startswith('attributes of entries of .debug_info that differ from the original') and w[0].endswith('0 → 3') and not ST.worse(cur, base) and not ST.worse(dict(base, total=dict(match=4, align=0, diff=0, missing=0, dies=0)), cur), w
+    rows = [dict(name='size', orig=100, before=None, after=100, away=False, closer=False)]
+    lk = dict(sha='a' * 64, orig_sha='b' * 64, size=100, identical=False, rows=rows, sections=[], m={'size': 100}, o={'size': 100}, order=None, unwind=None, dies=sa)
+    T = ST.link_lines([('u', 'U.lib', False, dict(link=lk), None, '')]); assert 'dies: the entries of .debug_info stand in the order of the original (1 unit(s) compared); attrs: 3 attribute(s) of the entries of .debug_info differ from the original (original → rebuild): attrs.c: full DW_AT_inline 1 → 3' in T[1], T
+    assert 'attrs: every attribute of the paired entries is the original\'s' in ST.link_lines([('u', 'U.lib', False, dict(link=dict(lk, dies=sb)), None, '')])[1]
+    src = inspect.getsource(ST.run_all); assert "cur['total']['attrs'] = ds['attrs']" in src and "cur['total']['attrs'] = 0" in src
+    # the apply path: more attribute rows in an entry both builds have is a regression, like the order
+    tn = next(iter(core.TARGETS)); buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): pl = cli._place_check(tn, dict(dies=sb), dict(dies=sa)); p2 = cli._place_check(tn, dict(dies=sa), dict(dies=sb)); p3 = cli._place_check(tn, dict(dies=lacked), dict(dies=now)); p4 = cli._place_check(tn, dict(dies=sb), dict(dies=sb))
+    t = buf.getvalue()
+    assert pl['attrs'] == [0, 3] and pl['attrs_held'] == ['attrs.c'] and pl['held'] == [] and pl['held_all'] == ['attrs.c'] and pl['attrs_text'].startswith('attrs.c 0 -> 3 attribute(s)') and p2['attrs_held'] == [] and p2['attrs_closer'] == ['attrs.c'] and p3['held_all'] == [] and p4['attrs'] == [0, 0], pl
+    assert 'debug info attrs of the edit' in t and ': 0 -> 3 differ from the original: attrs.c: full DW_AT_inline 1 → 3' in t and t.count('! DEBUG-INFO REGRESSION: the edit moves attributes of entries of .debug_info away from the original') == 1 and '3 -> 0 differ from the original - every attribute is the original\'s now' in t, t
+    assert cli._dies_what(pl) == 'attributes of entries of .debug_info move away from the original (%s)' % pl['attrs_text'] and cli._dies_what(dict(pl, held=['m.c'], text='T')).startswith('the abstract instances of .debug_info move away from the order of the original (T) and attributes of entries')
+    for fn in ('p_apply', 'p_apply_patch'):
+        src = inspect.getsource(getattr(cli, fn)); assert "['held_all']" in src and '_dies_what(' in src and 0 < src.find("'dies-regressed'") < src.find('search.backup('), fn
+    assert "attrs_away=list(PL['attrs_held'])" in inspect.getsource(cli.p_apply_patch)
+    for k in ('attrs_held[]', 'attrs_away[]', 'an entry the build before lacked is compared for the first time'): assert k in contracts.CONTRACTS['apply-patch'][2], k
+    for k in ('attr_rows{unit: [{entry', 'attrs (attribute rows of the entries the two files pair'): assert k in contracts.CONTRACTS['dies'][2], k
+    assert '`N (attrs M)`' in contracts.CONTRACTS['status'][2] and 'attrs_first[[unit, entry path, attribute, original, rebuild]]' in contracts.CONTRACTS['status'][2]
+    # variants: the figure of a compiled CU, the line, the verdict, the link check
+    mk = lambda s_: dict(ordgap=[0, []], dies=s_); Bv = {'m': mk(sb)}; Rv = {'m': mk(sa)}
+    pb = V._place(Bv, ['m']); pr = V._place(Rv, ['m']); assert pb['attrs'] == 0 and pr['attrs'] == 3 and pr['attrs_first'][0] == 'full DW_AT_inline 1 → 3' and pr['dies'] == 0, pr
+    assert V._attrs_dig(Bv['m']) != V._attrs_dig(Rv['m']) and V._dies_dig(Bv['m']) == V._dies_dig(Rv['m']) and V._attrs_dig({}) is None and V._attrs_dig(dict(dies=old)) is None
+    short = lambda s_: s_; row = dict(pr, dord=0, ddies=0, dieschg=[], dattrs=3, attrchg=['m'])
+    assert V._place_tail(row, pb, short) == '   attrs 0→3 (full DW_AT_inline 1 → 3, empty DW_AT_inline 1 → 3, scale/formal_parameter:n DW_AT_type <base_type:int> → <base_type:unsigned int>)', V._place_tail(row, pb, short)
+    assert V._place_tail(dict(pr, dord=0, ddies=0, dieschg=[], dattrs=0, attrchg=['m']), dict(pb, attrs=3), short).startswith('   attrs 3, other ones than in the baseline (') and V._place_tail(dict(pb, dord=0, ddies=0, dieschg=[], dattrs=0, attrchg=[]), pb, short) == ''
+    res = dict(target=tn, cus=['m'], watched=[], notes=[], counts={'dies-only': 1}, jobs=2, kept=None, base=dict(cu={'m': [3, 4]}, funcs={}, line=0, rowdist=0, num=0, **dict(pb, attrs=1, attrs_first=['g DW_AT_external (none) → True'])),
+               variants=[dict(name='i1', judge='dies-only', cu={'m': [3, 4]}, dcu=0, funcs={}, other=[], moved=0, drows=0, dline=0, num=0, dnum=0, order=[], rowchg=[], scopechg=[], lostmatch=[], **row)])
+    L = V.table(res); assert 'attrs 1 (g DW_AT_external (none) → True)' in L[1] and 'dies-only' in L[2] and 'entries of .debug_info carry other attributes (DW_AT_inline, a type, a declaration line' in L[2] and 'stand in another order' not in L[2] and 'attrs 1→3 (full DW_AT_inline 1 → 3' in L[2], L[1:3]
+    src = inspect.getsource(V.run); assert "dies_moved=bool(r['dieschg'] or r['attrchg'])" in src and "or r['attrs_closer']" in src and "or r['attrs_away'])" in src and '_attrs_dig(R[cu])' in src and "dies_.delta(B[cu].get('dies'), R[cu].get('dies'))" in src
+    pl_ = V._link_place(dict(dies=sb), dict(dies=sa)); assert pl_['attrs'][:2] == [0, 3] and pl_['attrs'][3] == ['attrs.c'] and V._place_away(pl_) == ['attrs'] and V._place_away(V._link_place(dict(dies=sa), dict(dies=sb))) == [] and V._place_away(V._link_place(dict(dies=lacked), dict(dies=now))) == []
+    assert V._place_text(pl_).strip().startswith('attrs 0→3 (attrs.c: full DW_AT_inline 1 → 3') and 'attrs' not in V._link_place(dict(dies=old), dict(dies=sa)) and "r.get('attrs_closer')" in inspect.getsource(V.link_check)
+    for k in ('attrs + attrs_first[]', 'attrchg[CUs whose entries carry other attribute rows', 'attrs: [null, attribute rows that differ'): assert k in contracts.CONTRACTS['variants'][2], k
+    assert '`attrs N`' in V.__doc__ and 'attr_diff(original, rebuilt)' in D.__doc__ and core.CODE_VERSION >= 11 and 'dies%d' in inspect.getsource(__import__('recoder.search', fromlist=['x']).link_key)
+
 TESTS = [f1_grades, f2_complete_cus_and_self, f3_named_and_difflines, f4_lint_findings, f5_pattern_single_return, f6_pattern_cond_split, f7_env_detect, f8_func_spans,
-         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares, f16_value_sources, f17_told_values_and_decided_branches, f18_branch_edges_and_traps, f19_argument_words, f20_locals_slots_and_bit_tests, f21_branch_targets_and_block_order, f22_scope_trees, f23_jump_tables, f24_tables_one_side_and_the_value_outside, f25_stack_frames, f26_kinds_of_difference, f27_block_order_of_real_dumps, f28_debug_info_entry_order_and_early_order, f29_block_listing_numbers]
+         f9_strict_rules, f10_fixture_hygiene, f11_path_facts, f12_value_tracking, f13_candidate_moves_away, f14_dead_ends_and_anchors, f15_double_word_compares, f16_value_sources, f17_told_values_and_decided_branches, f18_branch_edges_and_traps, f19_argument_words, f20_locals_slots_and_bit_tests, f21_branch_targets_and_block_order, f22_scope_trees, f23_jump_tables, f24_tables_one_side_and_the_value_outside, f25_stack_frames, f26_kinds_of_difference, f27_block_order_of_real_dumps, f28_debug_info_entry_order_and_early_order, f29_block_listing_numbers, f30_who_points_at_an_abstract_instance_and_scopes_in_why, f31_attributes_of_debug_info_entries]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.have_fixtures():

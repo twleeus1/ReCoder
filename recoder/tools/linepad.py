@@ -11,7 +11,12 @@ Methods (chosen per target with linepad / linepad_rules in recoder.toml):
 Two line numbers therefore exist for a line of a .src: its line in the .src (what is edited) and its line in the generated source
 (what the compiler counts: __LINE__, the line table, the dumps). linemap gives the second for every line of the first. It is not
 "pin + distance from the pin": a stretch that overflows loses blank lines or has lines joined, and every line behind them moves up.
-The generator and linemap are one code path (each generated line carries the .src lines it was made of), so they cannot disagree."""
+The generator and linemap are one code path (each generated line carries the .src lines it was made of), so they cannot disagree.
+
+A pin cannot go back (the line is passed). A block that is to be counted as lines that stand earlier in the file - two blocks
+written in another order than their numbers - takes a `#line` directive; the directive pins `@#N` / `@#` of an edited text
+(`recoder variants`, `recoder apply-patch`) are turned into such directives by directives(), with the number that returns to
+the generated file filled in."""
 
 from .. import exc_text
 
@@ -120,6 +125,51 @@ def approx(lines):
             out.append(None)
         else: n += 1; out.append(n)
     return out
+
+# ---------------------------------------------------------------- directive pins: a block that takes the lines of an earlier one
+# A pin '@N' is a line of the generated file, so it cannot go back: a block that stands later in the file than the lines it is
+# to be counted as (two blocks written in another order than their line numbers) needs a `#line N` directive - and one more
+# behind it that returns to the count of the generated file, whose number is the generated line of that directive + 1 (known
+# only when the file is generated). The edited text may say so with two markers, which directives() turns into the lines:
+#   @#N      the text behind it is counted as line N (a `#line N` is written in its place - it takes one line)
+#   @#       back to the lines of the generated file (`#line <its own generated line + 1>`)
+# A pin '@M' behind a '@#N' returns by itself: the line in front of line M becomes `#line M` (the pin moves one line up and the
+# directive takes that line), so the text behind a pin always stands on, and is counted as, the line of the pin.
+_DPIN = None
+def has_directive_pins(text):
+    """Does a text use the directive pins `@#N` / `@#`?"""
+    return text.startswith('@#') or '\n@#' in text
+
+def directives(method, text, where=''):
+    """A text with directive pins (`@#N`: count the next line as N; `@#`: back to the lines of the generated file) -> the text
+    with `#line` directives in their place, which the generator takes like any other line. `@#N` becomes `#line N`; `@#`
+    becomes `#line G+1` with G the line the directive itself gets in the generated file; an ordinary pin `@M` that follows a
+    `@#N` with no `@#` in between becomes `@M-1` and `#line M`. The number of lines of the generated file stays what the pins
+    say: each directive takes a line of its own, which the stretch in front of the next pin must have free (the generator says
+    so when it has not). A text without such pins comes back as it is. Raises LinepadError for a marker that is no `@#N` /
+    `@#`, and whatever the generator raises for the text."""
+    global _DPIN
+    if not has_directive_pins(text): return text
+    import re
+    _DPIN = _DPIN or re.compile(r'^@#\s*(\d*)\s*$')
+    L = text.split('\n'); out = []; shifted = False; back = []
+    for i, l in enumerate(L):
+        if l.startswith('@#'):
+            m = _DPIN.match(l)
+            if not m: raise LinepadError('%s:%d: %r is no directive pin (`@#N`: count the next line as N, `@#`: back to the lines of the generated file)' % (where, i + 1, l[:40]))
+            if m.group(1): out.append('#line %s' % m.group(1)); shifted = True
+            else:
+                if not shifted: raise LinepadError('%s:%d: `@#` without a `@#N` in front of it - the lines are those of the generated file there already' % (where, i + 1))
+                back.append(len(out)); out.append('#line 0'); shifted = False
+        elif l.startswith('@') and shifted:
+            n = _pin(l)
+            if n < 2: raise LinepadError('%s:%d: the pin @%d behind a directive pin has no line in front of it for the `#line` that returns to it' % (where, i + 1, n))
+            out += ['@%d' % (n - 1), '#line %d' % n]; shifted = False
+        else: out.append(l)
+    if back:                                              # the generated line of each returning directive: known once the text is laid out
+        gen = linemap(method, '\n'.join(out), where)
+        for k in back: out[k] = '#line %d' % (gen[k] + 1)
+    return '\n'.join(out)
 
 def generate(method, srcpath, dstpath):
     """Read srcpath and write dstpath. Returns an error text or None."""

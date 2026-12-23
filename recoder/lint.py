@@ -95,13 +95,13 @@ not the first object of the section - and an anchor behind the end of the data o
 whose address the function takes are the compiler's own and keep their value across calls.
 
 Usage: python -m recoder.lint <original ELF> <rebuilt .o|linked file> [function...] [-a (matching functions too)] [-v] [-d (print fact sets)]      module: lint_obj(), findings()"""
-import os, re, sys, struct, collections
+import os, re, sys, struct, hashlib, collections
 from . import fcmp
 from .fcmp import u16, u32, sx, M32, norm
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from capstone import arm_const as AC
 
-VERSION = 12           # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
+VERSION = 13           # 2: stack arguments of stm sp,{...,lr}; per-edge state for a conditional-execution run followed by a conditional branch
                        # 3: path facts (call always followed by, call condition); stack arguments are the contiguous slots the function does not read back;
                        #    Thumb-2 word switch tables (adr + ldr.w pc) and the length of tbb / tbh tables
                        # 4: lr as a value register in compares / index operands; a block with unknown predecessors inherits a register only when
@@ -131,6 +131,9 @@ VERSION = 12           # 2: stack arguments of stm sp,{...,lr}; per-edge state f
                        #    passed by value, for `recoder exec`)
                        # 12: `call always followed by` of a destructor one side calls and the other has inlined (the inlined body of ~string
                        #    leaves a call of _M_destroy on a path of its own, and every site of the first call can reach one) is grade C (finl)
+                       # 13: the calls that do not return are those the files of ONE lint show (the original, the object, its peers) - not
+                       #    those of every file linted before in the process; what is kept per loaded file is kept under that set and per
+                       #    what a file holds (an object rewritten at its path - the build before and after an edit - is read again)
 CAP = 6                      # size limit of a value set (beyond it: 'unknown')
 OPDEPTH = 6                  # how far back a computed value is followed for what it is computed from
 FILL = 12                    # a block that stores the same small constant to this many bytes or more is an inlined memset / aggregate initialisation (a pseudo call for the path facts)
@@ -645,7 +648,7 @@ class Fn:
                     for t in f[1]:
                         if t in at: lead.add(at[t])
         L = sorted(lead); bidx = {s: i for i, s in enumerate(L)}; ends = L[1:] + [N]
-        succ = [[] for _ in L]; nr = NORETURN | _NORET.get(id(self.L), frozenset())
+        succ = [[] for _ in L]; nr = NORETURN | _noret(self.L)
         for i, s in enumerate(L):
             I = ins[ends[i] - 1]; f = I.flow; e = ends[i]
             ft = e < N and ins[e].o == I.o + I.n
@@ -917,7 +920,7 @@ class Fn:
             n = at.get(o)
             if n is not None and (alive is None or bisect.bisect_right(L, n) - 1 in alive): bs[bisect.bisect_right(L, n) - 1].append((n, cb, sg, cc)); F.ckey.add((cb, sg))
         for b in bs: b.sort(key=lambda x: x[0])
-        nr = NORETURN | _NORET.get(id(self.L), frozenset()); cut = set()
+        nr = NORETURN | _noret(self.L); cut = set()
         for i in range(nb):                                 # a call that does not return ends its block here: what follows in the layout is not a successor
             q = next((q for q, x in enumerate(bs[i]) if x[3] is None and x[1] in nr), None)
             if q is not None and not (bs[i][q][0] == ends[i] - 1 and not succ[i]): del bs[i][q + 1:]; cut.add(i)
@@ -2227,8 +2230,35 @@ ARGWORDS = dict(
     sem_wait=1, sem_post=1, sem_destroy=1, sem_init=3, _Znwj=1, _Znaj=1, _ZdlPv=1, _ZdaPv=1,
     __divsi3=2, __udivsi3=2, __modsi3=2, __umodsi3=2, __aeabi_idiv=2, __aeabi_uidiv=2, __aeabi_idivmod=2, __aeabi_uidivmod=2)
 
-_NRSCAN = {}                 # (path of the original, path of an object) -> result of noret_scan
-_NORET = {}                  # id(linked original or reference object) -> names of calls that do not return (NORETURN + what the objects show)
+_NRSCAN = {}                 # (path of the original, path of an object, what the object holds: _file_sig) -> result of noret_scan
+NR_KEPT = ('_lint_facts', '_lint_unit', '_lint_fn', '_lint_argw', '_lint_argmask', '_lint_stkfar', '_lint_noval')      # what is kept on a loaded file (fcmp.Obj) and was worked out under the calls that do not return then in force
+
+def _noret(L):
+    """The calls that do not return in force for the linked original L (beyond NORETURN): those of the last lint against it.
+    Kept by the address of the loaded file, with its path: a file loaded later at a freed address is another one."""
+    return _NORET.get(id(L), frozenset()) if _NORET_AT.get(id(L)) == L.path else frozenset()
+
+def _under(X, L, nr):
+    """The facts kept on the loaded file X were worked out for the linked original L under a set of calls that do not return
+    (a call in it ends its block: the paths, the argument words, what a function returns follow). Under another set - or for
+    another original that came to stand at the address of L - they are dropped. Before: they stayed, and the lint of a
+    function depended on which objects the process had linted earlier (the original's facts from one set, the rebuild's from
+    another)."""
+    tok = (L.path, nr)
+    if X.__dict__.get('_lint_under') != tok:
+        for k in NR_KEPT: X.__dict__.pop(k, None)
+        X.__dict__['_lint_under'] = tok
+
+def _file_sig(p):
+    """What a file holds, for the key of something kept per file: its size and a digest of its bytes. Not its path alone and
+    not its time: the apply gate lints the objects of the build before an edit and of the build with it in one process, and
+    both stand at the same path of the same copy - a scan kept by the path was that of the build before."""
+    h = hashlib.sha1(); n = 0
+    with open(p, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''): h.update(b); n += len(b)
+    return n, h.hexdigest()
+_NORET = {}                  # id(linked original or reference object) -> names of calls that do not return (what the files of the last lint against it show, beyond NORETURN)
+_NORET_AT = {}               # id(...) -> the path of the file the entry of _NORET is of (_noret)
 
 def noret_scan(X, sis=None, L=None):
     """Calls that end a code run (`bl f` followed by data or by the end of the function): f does not return. -> {name} (clone suffix removed)."""
@@ -3153,9 +3183,10 @@ def _undef(d, Fo, Fr, O):
 def _weight(d): return sum((100 if GRADE[k] == 'A' else (10 if GRADE[k] == 'B' else 1)) * (len(v[0]) + len(v[1])) for k, v in d.items())
 
 _REG = {}
-def registry(O, objs):
-    """Functions defined by the rebuilt .o files: name (clone suffix removed) -> (object, symbol index). Used to decide whether something is an expandable 'user function' and to find bodies in other .o files."""
-    k = (O.path, tuple(objs))
+def registry(O, objs, sig=None):
+    """Functions defined by the rebuilt .o files: name (clone suffix removed) -> (object, symbol index). Used to decide whether something is an expandable 'user function' and to find bodies in other .o files.
+    Kept per what the files hold (sig = {path: _file_sig}; read here when not given): objects rewritten at their paths are other objects."""
+    k = (O.path, tuple((p, (sig or {}).get(p) or _file_sig(p)) for p in objs))
     if k not in _REG:
         if len(_REG) > 8: _REG.clear()
         m = {}
@@ -3282,14 +3313,15 @@ def lint_obj(orig, obj, names=None, all_funcs=False, linepos=None, peers=None, s
     -> [dict(name, oname, grade (fcmp grade), top (A/B/C/None), diff={category: (original only, rebuilt only)}, notes)]  (default: only functions whose bytes differ)
     With same=True each row also lists the constant call arguments both sides pass (same_args, as text)."""
     O = fcmp.load(orig); R = fcmp.load(obj); res = fcmp.compare_obj(orig, obj); out = []
-    nr = set(_NORET.get(id(O), ()))                      # calls that do not return, as the original and the rebuilt objects show them (scanned once per file)
+    nr = set(); sig = {}                                 # calls that do not return, as the original and the rebuilt objects of THIS lint show them (scanned once per file - per what it holds: an object rewritten at its path is scanned again); not those of the files linted before
     for p_ in [orig] + sorted(set(peers or []) | {obj}):
-        k_ = (O.path, p_)
+        sig[p_] = _file_sig(p_); k_ = (O.path, p_, sig[p_])
         if k_ not in _NRSCAN:
             if len(_NRSCAN) > 400: _NRSCAN.clear()
             _NRSCAN[k_] = frozenset(noret_scan(O if p_ == orig else (R if p_ == obj else fcmp.load(p_)), L=O))
         nr |= _NRSCAN[k_]
-    _NORET[id(O)] = frozenset(nr)
+    nr = _NORET[id(O)] = frozenset(nr); _NORET_AT[id(O)] = O.path
+    _under(O, O, nr); _under(R, O, nr)
     rows = [x for x in res['funcs'] if x['grade'] in ('match', 'align', 'diff') and not x.get('foreign')]
     oidx = {}
     for x in rows:
@@ -3297,7 +3329,8 @@ def lint_obj(orig, obj, names=None, all_funcs=False, linepos=None, peers=None, s
         if c: oidx[x['name']] = c[0]
     if linepos is None: linepos = line_positions(O, sorted(set(oidx.values())))
     want = set(names) if names else None
-    reg = registry(O, sorted(set(peers or []) | {obj}))
+    reg = registry(O, sorted(set(peers or []) | {obj}), sig)
+    for X_ in {id(v[0]): v[0] for v in reg.values()}.values(): _under(X_, O, nr)
     badpart = {cbase(x['name']) for x in rows if '.part.' in x['name'] and x['grade'] == 'diff'}
     for x in rows:
         if want is not None and x['name'] not in want and fcmp.nclone(x['name']) not in want and cbase(x['name']) not in want and _base(x['name']) not in want: continue

@@ -115,15 +115,15 @@ step-by-step walk-through to a byte-identical rebuild - is in [`examples/demo`](
 | Command | Purpose |
 |---|---|
 | `env detect`, `env dockerfile`, `env verify` | work out the build environment of an original; draft a toolchain Dockerfile; check a configured toolchain against the original |
-| `status` | build every unit in a scratch copy, compare SHA-256 with the original, grade every function, count the functions whose debug scopes differ (inlined call sites with their call line, lexical blocks), warn on regressions |
+| `status` | build every unit in a scratch copy, compare SHA-256 with the original, grade every function, count the functions whose debug scopes differ (inlined call sites with their call line, lexical blocks), warn on regressions; for a unit whose functions (nearly) all match and whose SHA-256 differs, say where the bytes differ section by section - the strings of `.rodata` in another order with the function that references the string that moved, the stubs of the linker in another order, the build-id (`-v`: every section); `--lenient`: a warning that is only a size of the linked file is no failure (exit code 0) |
 | `cmp` | the function comparer (`fcmp`): original ELF vs rebuilt `.o`, relocation-aware (compares what a relocated word *points to*); `cmp <unit> [function...]` compares the objects of the unit's build copy; `--calls` names the inlined call sites (`DW_AT_call_line`), lexical blocks and declaration lines of the debug information that differ - what no line row shows; where the bytes of a function are the same the call sites are paired by the offset their code begins at, which names the call line the original has at that very call, and `--sites` prints the whole table of both sides; `--cases` reads the jump tables - which case value leads to which body, and whether the case bodies stand in the source in the order of the original |
 | `lint` | semantic comparison of functions whose bytes differ: strings, call targets, constants, globals, log line numbers, and where call arguments and returned values come from — finds *behavioural* differences |
 | `scan`, `todo`, `fn` | per-function state database for a target |
 | `run`, `show`, `apply`, `rescore` | generate source variants from the pattern library, compile one translation unit per variant in parallel, rank, and apply through the gate |
-| `apply-patch` | apply a manual edit through the same gate; `--strict` adds the rules for unattended use (no `--force`, illusory gains and added calls rejected) |
+| `apply-patch` | apply a manual edit through the same gate; `--strict` adds the rules for unattended use (no `--force`, illusory gains and added calls rejected); an edit of the build script (a link line) goes through the same gate when `build_files` of the target names the file; the link gate holds an edit to the parts it alters - per function its code, unwind entry, line program, range lists and frame entry, per section - and counts the veneers of the linker and the alignment behind the loaded image apart; `--exec` says per function how many instructions the worlds ran and whether the instructions the edit changes were among them |
 | `why` | classify what kind of difference keeps a function from matching - registers, stack slots, block layout, order inside a block, if-conversion, shared tails (merged tails with the same calls told apart from calls that are missing), constants, structure - with shares, places, the stretches that differ by size, source lines, the size balance of the unit and hints (a project adds its numbered solutions in `[knowledge] why`) |
 | `isolate` | compile and compare one function by itself: the other function bodies are taken out of a copy, the function must come out with the bytes of the full build (verified), and a probability reaches the marked branches only; `--grid` sweeps every branch for the probability at which the function matches (a coarse pass first, the whole list for the branches that move) and says for each row whether it can be read as a probability at all - the marked function must be the reference at some probability, else `marker changes the code`. Where the compiler proper is at hand a branch is marked with a statement that makes no temporary (`do { continue; } while (0);` or a hot label; a copy of the compiler proper gives its predictor the probability) instead of `__builtin_expect`; `--pairs` two branches at once, `--inlined` the branches of inlined callees. The worker processes and one container each stay for the run (`docker exec` per compile) |
-| `variants` | compile your own source variants (a specification file: name -> text replacements) in copies and tabulate per variant the grade, diff lines, branch targets and line rows of the watched functions (rows as `apply-patch` counts them), and what the variant does to the other functions of the CU - `num A→B (order: f +1)` when it changes the order the functions are emitted in, `LOST MATCH: f` when a function that matched does not any more; `--keep` leaves the sources, objects and compiler dumps of every variant and of the baseline |
+| `variants` | compile your own source variants (a specification file: name -> text replacements) in copies and tabulate per variant the grade, diff lines, branch targets and line rows of the watched functions (rows as `apply-patch` counts them), and what the variant does to the other functions of the CU - `num A→B (order: f +1)` when it changes the order the functions are emitted in, `LOST MATCH: f` when a function that matched does not any more; `--keep` leaves the sources, objects and compiler dumps of every variant and of the baseline; `--only` takes several names and patterns, `--tsv` prints the same columns on every line |
 | `pat` | the pattern knowledge: `list`, `show`, `add`, and `search <word...>` (works without a project) |
 | `probe` | branch-probability diagnosis (`__builtin_expect` sweeps in a scratch copy) and natural source forms that reproduce the found layout |
 | `crossport` | port a change that produced a match in one target to the same function in sibling targets - together with the inlined helpers it calls, with line pins moved to the sibling's numbering; candidates the sibling cannot compile are reported as not applicable, with the reason (the ones only the compiler rejects with its message, the place and the candidate), and candidates that drop something the sibling's original does (a call, a string, a constant argument) as risky; a candidate that loses line rows the sibling's original has (two statements joined on one line) is named with those rows and is not `better`; a second stage takes the functions whose code matches and whose line table differs and tries the line layout of a sibling whose line table agrees (judged by the code staying byte-identical and the differing line-table rows getting fewer) |
@@ -131,12 +131,14 @@ step-by-step walk-through to a byte-identical rebuild - is in [`examples/demo`](
 | `audit`, `prov` | re-check applied changes; label each function `confirmed / bytes-only / unverified` |
 | `export`, `import` | snapshot of the state database |
 | `scrub-list`, `scrub-check` | build a forbidden-word list from binaries and check a tree for leaks before publishing |
-| `wait` | wait until processes (`--pid`) or other recoder commands (by a word of their arguments) have ended; recoder commands are found by their own argument vector, not by a pattern over command lines - a `pgrep -f` loop finds the shell that runs it and never ends; `[wait] limit` of the configuration ends every wait after that many seconds (exit code 3: call it again) for callers that do not let a foreground command run long |
+| `wait` | wait until processes (`--pid`) or other recoder commands (by a word of their arguments) have ended; recoder commands are found by their own argument vector, not by a pattern over command lines - a `pgrep -f` loop finds the shell that runs it and never ends; `[wait] limit` of the configuration ends every wait after that many seconds (exit code 3: call it again) for callers that do not let a foreground command run long; a word that names no recoder command and that no running one carries (`recoder wait x7.py`) is an error with the usage (exit code 2), and `[wait] words = false` refuses every word |
+| `help` | the short help: one line per command, or for one command its usage and one line per option (`--help` stays the whole text) |
 | `containers` | every Docker container started below a command is named `<prefix><session>_<pid>` (`RECODER_CONTAINER_PREFIX`) and removed by name; list / remove leftovers, or run any command with the naming in force |
 | `mcp` | MCP server over stdio for agent use (next sections) |
 | `selftest`, `contracts` | regression tests (packaged fixtures, the example project end to end, the MCP server, your project's tests); generated command reference |
 
-Every command accepts `--json` and attaches *evidence* and *limitations* to its verdict.
+Every command accepts `--json` and attaches *evidence* and *limitations* to its verdict; `--brief` (or
+`RECODER_BRIEF=1`) leaves those lines and the legends of the tables out of the text output.
 The generated reference with options, I/O contracts and exit codes is [`docs/commands.md`](docs/commands.md).
 
 ## Project configuration
@@ -169,6 +171,7 @@ datecu = ["util"]
 dest_default = "lib"
 dest_rules = [{ dir = "app", match = ["app_main.cpp"] }]
 linepad = "fit-tail"
+build_files = ["build.sh"]              # files outside the sources that apply-patch may write through the gate (a link line); none by default
 cus = { util = "lib/util.c", app_main = "app/app_main.cpp" }     # env detect: cu.order
 
 [unit.app]                      # full build + SHA report
@@ -250,6 +253,14 @@ read-only call is stopped (`submit_patch` is never interrupted).
 - **Sources change only through `apply` / `apply-patch`** (and the MCP tool `submit_patch`, which is `apply-patch --strict`). Both run the gate: marker check → full
   build of the copy before and after → semantic check → backup → write → rebuild in place → revert if
   the match count dropped. All other commands compile in scratch copies and never write to the source tree.
+  The build script of a target is written by `apply-patch` only, only when `build_files` of the target names it, and
+  never with `--strict`.
+- **The gate checks that it sees the edit.** The figures of an apply come from full builds in a copy; a build script that
+  reads its sources from outside the directory it is run in would build the current sources twice and let any edit pass.
+  The CUs an edit writes are therefore compiled alone and held against the objects of the full builds: a build that did
+  not compile the edit is `BUILD BLIND` - nothing is judged, nothing is written, `--force` does not help (exit code 7).
+  An edit that only moves line rows is held against the whole object; a check that could judge no CU says so
+  (`BUILD NOT CHECKED`) instead of passing without a word.
 - **Behaviour first.** A change that makes a non-matching function drift *semantically* away from the
   original (new string / call / constant differences) is rejected unless forced; changes that add
   function calls are flagged `risky` and never applied automatically.
@@ -335,6 +346,16 @@ read-only call is stopped (`submit_patch` is never interrupted).
   the match count still are.
 - `scrub-check` reads binaries through their printable strings; compressed containers (gzip, zip, xz ...)
   are listed as not looked into.
+- The link gate takes a veneer of the linker for one by its symbol (a function symbol without a name) and finds the branch
+  it stands in for two bytes in front of a 4 KiB boundary (the Cortex-A8 erratum); the named stubs (`__f_from_thumb`) stay
+  functions of the count. The shares of `.debug_ranges` and `.debug_frame` are read with 4-byte addresses (ARM 32-bit);
+  `.debug_info` and `.debug_loc` are judged as whole sections.
+- `status` compares the strings of `.rodata` as runs of 4 or more printable bytes that end in NUL (a shorter string is not
+  seen, a table of bytes that reads as text is one), and finds who references a string by the address standing in a word
+  of a loaded section or built by a movw / movt pair: an address computed otherwise (an anchor plus an offset) is not found.
+- `apply-patch --exec` / `variants --exec` find the instructions an edit changes by aligning the function of the two
+  builds as the comparer does; an edit that only changes data the function reads (a table, a string) changes no
+  instruction, and the coverage says nothing about it.
 
 ## Documentation
 

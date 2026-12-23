@@ -666,6 +666,8 @@ def line_drift(lines, lm):
     edited-file line of the pinned text, counted = (file, line) the compiler counts there, off = lines it is off (None: another file),
     pins = how many pins it crosses, until = the edited-file line of the next directive - where the stretch it renumbers ends - or
     None when it runs to the end of the file)] - one entry per directive. A text the generator rejects (lm.exact False) is not judged.
+    A pin whose text is the `#line` that ends the stretch (or that has only blank lines and comments up to that directive) is no
+    such place: no code is counted from the wrong number there.
     The source alone cannot say which of the two numbers is meant: a stretch may be renumbered on purpose and its pins written as
     lines of the generated file (the directive lines themselves take up lines there). Whether the compiler's count is the one of
     the original is a question for the line table of a build (cli._drift_verdict)."""
@@ -682,6 +684,11 @@ def line_drift(lines, lm):
         if j is None or lm.gen[j] != n or last is None: continue
         c = lm.cc[j]
         if c == (lm.name, n): continue
+        # The pinned text is itself the `#line` that ends the renumbered stretch (`@1143` / `#line 1144`), or nothing but blank
+        # lines and comments stands between the pin and that directive: no line of code is counted from the wrong number -
+        # the stretch is ended at the pin, which is what the warning asks for.
+        d = next((k for k in range(j, len(lines)) if S[k].lstrip().startswith('#') and _LINE_DIR.match(lines[k])), None)
+        if d is not None and not any(S[k].strip() for k in range(j, d) if not lines[k].startswith('@')): continue
         if last in hit: hit[last]['pins'] += 1; continue
         hit[last] = dict(line=last + 1, text=lines[last].strip(), pin=n, at=j + 1, counted=c, off=(c[1] - n) if c[0] == lm.name else None, pins=1, until=None); out.append(hit[last])
     return out

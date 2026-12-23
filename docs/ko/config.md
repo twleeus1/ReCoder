@@ -59,6 +59,8 @@
 | `skip`, `srcglob`, `bakskip` | 건너뛸 파일 패턴, flat 배치의 소스 패턴, 백업·사본에서 뺄 패턴 |
 | `prep` | 작업 폴더에 미리 복사할 것 `[[원본 경로, 상대 경로], …]`(툴체인 밖 머리 파일 등) |
 | `build` | 전체 빌드 방법 `{ cmd = ["sh", "{root}/build.sh"], env = { OUT = "{out}" }, cwd = "{root}", out = "abs"|"rel" }` |
+| `env` | 전체 빌드에 더 줄 환경 변수(미리 지은 라이브러리 위치 등). 값의 `{root}`(빌드가 도는 폴더 — 사본)·`{out}` 은 `build.env` 처럼 채운다: 빌드 스크립트가 소스 폴더를 변수로 받으면 여기서 `{root}` 를 줘야 사본을 컴파일한다(안 주면 `apply-patch` 가 `BUILD BLIND` 로 거절) |
+| `build_files` | 소스 밖 파일 가운데 `apply-patch` 가 관문을 거쳐 고쳐도 되는 것(빌드 스크립트 — 링크 줄). 대상 폴더 아래 상대 경로 목록, 예 `["build.sh"]`. 기본은 없음(없으면 빌드 스크립트 편집은 `build-file-not-allowed` 로 거절하고 이 키를 알려 준다). `--strict` 에서는 늘 거절 |
 | `aux` | 빌드 스크립트가 부르는 다른 대상의 파일(`sources` 기준 상대 경로) — 사본에 같이 둔다 |
 | `features` | `lines`(줄 표 비교), `numgap`(번호 심볼 간격: true·`"order"`=함수 순서·false), `dwarf`(원본에 CU 정보), `weakpass`, `thumb_lines`, `scopes`(디버그 스코프 비교 — 인라인 호출 줄·렉시컬 블록; 기본 켬, 원본에 함수의 디버그 정보가 없으면 저절로 꺼짐. 보고 단위는 `[unit.<이름>] scopes = false`) |
 | `cxxnames` | 맹글 이름을 `Class::method` 로 풀어 소스에서 찾는다 |
@@ -115,6 +117,9 @@ hook = "tools/exec/key_event.py"      # args(E, world) 가 사건열(인자 목�
 * `[crossport]` — 옮긴 줄의 주석 가운데 **원천 판 원본을 근거로 든 것**(오프셋 `+0x1c`·주소·명령 인용·낱말 `original`)의 처리: `evidence = "mark"`(기본 — 후보와
   패치의 그 주석 머리에 표시를 단다: `/* [evidence of app_v1] original +0x1c … */`) `| "drop"`(그 주석을 뺀다) `| "keep"`(그대로), `evidence_mark = "evidence of {source}"`
   (표시 글, `{source}` = 원천 대상), `evidence_words = ["원본"]`(근거 주석으로 볼 낱말·정규식 추가). 표시가 붙은 주석은 다음 실행에서 원천의 주석과 같은 글로 본다.
+  `alias = [["poll_thread", "poll_thr"], …]` — **판마다 이름이 다른 같은 함수**의 이름 묶음. crossport 는 대상 판 함수를, 원천 판에서 같은 묶음의 다른
+  이름을 가진 함수와 짝짓는다(한쪽에만 있는 이름이 양쪽에 하나씩일 때). 원천 글은 대상 판 이름으로 바꿔 읽으므로 후보가 함수 이름을 바꾸지 않고,
+  후보 설명에 `[<원천 이름> there]` 가 붙는다. `--func` 는 묶음의 어느 이름으로 줘도 된다.
 * `[[rule]]` — 스킬 문서에 있어야 하는 규칙 `id`, `text`.
 * `[diag] markers` — 반영 경로에서 거부할 진단 표기. `[probe] probs`(적중률 격자, 기본 `50,55,65,75,85,90,95,99` — 방향 0/1 로 참 1~99 %, 50 은 한 번; 50 아래 값은 100−p 로 접는다. 적어 둔 격자에 50 이 없으면 probe 가 알린다)`, max_branch, max_combo`(두 분기 조합 단계의 컴파일 수 상한, 기본 240).
 * `[provenance]` — `keywords`(추정 표시 정규식), `noise`, `dead`, `placeholder`(자리표시 선언 접두어), `docs`(추정 기록 문서), `stop_names`, `skip`, `src_ext`, `subdirs`.
@@ -126,6 +131,7 @@ hook = "tools/exec/key_event.py"      # args(E, world) 가 사건열(인자 목�
 * `[scrub] words` — `scrub-check` 의 기본 금지어 목록, `allow` — 프로젝트가 확인하고 허용한 낱말(패키지의 `knowledge/scrub_allow.toml` 에 더한다). `[skills] dir` — 스킬 문서 폴더.
 * `[wait] limit` — `recoder wait` 한 번의 상한(초). 넘으면 `--timeout` 과 무관하게 종료 코드 3 으로 끝난다(같은 wait 를 다시 부른다) — 전경 명령을 오래 두지 않는 호출자(에이전트 하네스)용.
   환경 변수 `RECODER_WAIT_LIMIT` 가 있으면 그것이 먼저다. 없거나 0 이면 제한 없음.
+* `[wait] words = false` — `recoder wait <낱말>` 을 받지 않는다(오류와 사용법 한 줄, 종료 코드 2). 프로세스는 번호(`--pid`)로만 기다리게 하는 프로젝트용. `RECODER_WAIT_WORDS=0|1` 이 덮어쓴다. 켜 둔 기본값에서도 recoder 명령 이름이 아니고 도는 recoder 명령 인자에도 없는 낱말(`recoder wait x7.py`)은 같은 오류다.
 * `[wait] mine = true` — `recoder wait <낱말>`·`--any` 가 이 세션의 명령(환경의 `RECODER_CONTAINER_PREFIX` 가 같은 것)만 본다. 여러 작업자가 한 설정으로 저마다 다른 접두어를 쓰는 프로젝트용
   (남의 `status`·`crossport` 까지 기다리지 않는다). 명령 줄 `--all` 이 전부를 보고, 환경 `RECODER_WAIT_MINE`(1/0)이 설정보다 먼저다. `--pid` 는 그대로.
 

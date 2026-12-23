@@ -17,7 +17,7 @@ its `Final order:`:
   order(g, freq={bb: f}, eover={}, prob={})   the final order the pass gives the graph - with other block frequencies: the
                                       frequency of an edge follows its source block (frequency x probability), as in the
                                       compiler; prob: other edge probabilities
-  flow(g, prob)                       (GCC 4.7+) the block frequencies other edge probabilities would give - an estimate
+  flow(g, prob)                       the block frequencies other edge probabilities would give - an estimate
   replay(dump, symbol)                does the simulator give the order the compiler wrote into the dump? (no learning)
   against(base, variant, symbol)      the base graph with the block frequencies and edge probabilities of a really compiled
                                       variant: is the simulated order the variant's real order? - the check of the simulator
@@ -43,7 +43,7 @@ paired by rtlmap all 79 REG_BR_PROB notes reach their edges (paired by order: 2)
 log; --against with the probabilities of the variant and the pairing by shape predicts 28 of 29 real variants (before: 2 of
 13 comparable ones). The size estimate of `blocks` is the log's size for all 686 blocks of two CUs whose size the log names.
 GCC 5.4 / 4.9.3: see the evidence lines of the command (report.py). What it does not do: the frequencies a source change gives
-the blocks are not known to it - they come from a dump of the variant, from --freq, or (GCC 4.7+) from --prob, whose
+the blocks are not known to it - they come from a dump of the variant, from --freq, or from --prob, whose
 frequencies are an estimate.
 
 Command: recoder bbro <dump> [function ...] [--blocks] [--freq BB=F,...] [--prob SRC-DST=P,...] [--against VARIANT_DUMP] [--show N]
@@ -1055,7 +1055,7 @@ def graph(dump, sym, exact=True, learned=True):
     if v == 5:
         if learned: g.learned = learn5(g)
         return g
-    g.copy = set(b for b in g.copy if len(g.succ.get(b, [])) <= 8)
+    g.copy = set(b for b in g.copy if len(g.succ.get(b, [])) <= 8); g.entry = getattr(g, 'entry', None) or g.first      # (the block the flow enters at - flow)
     if learned: g.learned = learn(g)
     return g
 
@@ -1068,7 +1068,7 @@ def order(g, freq=None, eover=None, prob=None):
     return connect(g, tr, F, ef)[0]
 
 def flow(g, prob, sweeps=20000):
-    """The block frequencies other edge probabilities would give (GCC 4.7+ graphs): prob = {(source, destination): probability
+    """The block frequencies other edge probabilities would give: prob = {(source, destination): probability
     in 1/10000} - the other edges of a source block share what is left in the proportion they had. The flow through the graph
     (one unit entering, every block passing its inflow on along its edges) is solved for the probabilities of the dump and for
     the new ones; each block's frequency of the dump is scaled by the ratio of the two, and all of them so that the hottest
@@ -1177,13 +1177,14 @@ def against(base, variant, sym, exact=True):
 def what_if(dump, sym, freq=None, exact=True, prob=None, flowed=True):
     """The order with other block frequencies -> dict(func, blocks, learned, freq = {bb: [dump, asked]}, places (at which the order
     differs from the dump's), at, order, base, unknown = [blocks the function does not have]). freq = {bb: frequency | ('x', factor)}.
-    GCC 4.7+ dumps: prob = {(source, destination): probability in 1/10000} - the other edges of the source block share the rest;
+    prob = {(source, destination): probability in 1/10000} - the other edges of the source block share the rest (GCC 4.6 dumps
+    as well: there the frequency of an edge is that of its source block x its probability, so a branch whose probability a
+    source change moves - the condition of a loop the pass rotates - can be asked without changing a block frequency);
     flowed: the block frequencies that follow from the new probabilities (flow) are put in too, below the ones asked for
     -> also prob = {'source-destination': [dump, asked]}, flow = {bb: [dump, estimated]}, bad_edges = [edges the function does not have]."""
     g = graph(dump, sym, exact); freq = freq or {}; unknown = sorted(b for b in freq if b not in g.succ)
     fr = {b: (int(round(g.freq[b] * f[1])) if isinstance(f, tuple) else f) for b, f in freq.items() if b in g.succ}; out = {}; P = None
-    if prob:
-        if g.gcc != 5: raise DumpError('%s: edge probabilities (--prob) can be given for a dump of GCC 4.7 or later only' % os.path.basename(dump))
+    if prob:                                                              # (GCC 4.6 graphs too: the edge takes the new probability - _reprob -, the block frequencies the flow gives)
         have = {(b, e[0]): e[1] for b, es in g.succ.items() for e in es}; bad = sorted(k for k in prob if k not in have); pr = {k: v for k, v in prob.items() if k in have}
         fl, P = flow(g, pr)
         if not flowed: fl = {}

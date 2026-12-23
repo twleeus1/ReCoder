@@ -56,6 +56,10 @@ and the discriminators left out, they follow the block layout) are compared with
 original that have code in the current sources and none in the candidate, N = lines with code that the original has none for. A
 candidate that loses rows is `mixed` at best (never `better`, so --apply skips it) and names them: the source variant breaks its
 lines differently there (one statement on one line where this original has two).
+Names: `[crossport] alias = [["name", "other name"], ...]` of the configuration lists functions that carry different names in
+different variants. A function of the destination is paired with the function of the source variant that carries another name
+of its group (alias_map: one name on each side that the other side has not); the text of the source is read with the names of
+the destination written in (alias_lines), so a hunk never renames the function, and the candidate says `[<name> there]`.
 Semantic check: a candidate judged better / mixed is compiled once more with the lint facts taken and compared with the baseline
 (lint.moved_away). When a function that does not match gains lint A/B items - a string or call of the original is gone, a global
 the original does not have appears - or stops passing a constant argument that the original passes, the candidate is `risky`
@@ -75,7 +79,12 @@ unchanged line in front, counted with the hunks above it already carried. A cand
 (search.evaluate 'code') and judged by search.line_judge: `code` when a byte or relocation of any function of the CU changes (out,
 whatever the rows do), `better` when fewer line-table rows differ over the CU, no function has more than before and no row of the
 original is lost (what apply-patch warns about), `mixed` when rows get fewer and one of the two does not hold. The hunks that are
-harmless alone are then tried together, and the combination steps go on from there. Reported with kind = 'line' and the row counts;
+harmless alone are then tried together, and the combination steps go on from there. In this stage a helper is also an inline
+function of a header that has a body of its own and is no destination itself (its text decides the rows of the functions it is
+inlined into; definitions inside `extern "C" { }` count), and a pair whose text and layout are the same in both variants is
+looked at for the definitions it depends on (dependencies: a macro, a typedef, a prototype, the head of a function it calls -
+`int size` here, `unsigned int size` there - through the inline functions it calls), which are tried as candidates.
+Reported with kind = 'line' and the row counts;
 the command of such a candidate hands apply-patch a unified diff (crossport.patch in its directory, written for every candidate):
 the directory holds each changed file whole, so a second candidate of the same file applied from its directory would take the first
 back - `--apply` uses the diff for both kinds."""
@@ -130,10 +139,11 @@ def info(t, files=None):
     """What the sources of target t declare and use -> dict(ids = every identifier written, top = names declared at file scope,
     members = struct fields declared, muse = names written after . or ->, funcs = {name: file} of the function definitions, lines = {file: [line]},
     types = {struct tag / typedef name: fields}, vars = {global: type name}, alias = {typedef name: type name}, macros = #define names,
-    sigs = {function: the parameter counts of its definitions and prototypes, None among them when one does not fix the number})."""
+    sigs = {function: the parameter counts of its definitions and prototypes, None among them when one does not fix the number},
+    wrapped = {name: file} like funcs, with the definitions inside `extern "C" { }` and namespaces too)."""
     if files is None and t in _INFO: return _INFO[t]
     F = files if files is not None else search.read_src(t)
-    d = dict(ids=set(), top=set(), members=set(), muse=set(), funcs={}, lines={}, types={}, vars={}, alias={}, macros=set(), sigs={})
+    d = dict(ids=set(), top=set(), members=set(), muse=set(), funcs={}, lines={}, types={}, vars={}, alias={}, macros=set(), sigs={}, wrapped={})
     for f in sorted(F, key=lambda f: (f.replace('.src', '').endswith('.h'), f)):
         L = d['lines'][f] = F[f].split('\n'); p, m = srctext.uses(L); sc = srctext.scope(L)
         d['ids'] |= p | m; d['muse'] |= m; d['top'] |= sc['top']; d['members'] |= sc['members']; d['macros'] |= sc['macros']
@@ -142,6 +152,9 @@ def info(t, files=None):
         for k in ('vars', 'alias'):
             for n, v in sc[k].items(): d[k].setdefault(n, v)
         for h0, hk, k, name in srctext.func_spans(L): d['funcs'].setdefault(name, f)
+        try:
+            for h0, hk, k, name in srctext.func_spans(L, linkage=True): d['wrapped'].setdefault(name, f)      # (with the functions inside `extern "C" { }` / a namespace: the inline functions of a wrapped header - what the line-table stage follows)
+        except Exception: pass
     if files is None: _INFO[t] = d
     return d
 
@@ -158,15 +171,16 @@ def _locate(inf, name):
         if f0 is None and len(inf['lines']) > 40: break          # not a known definition: do not walk a large tree for it
     return None
 
-def helpers_of(name, inf, own, depth=HELPER_DEPTH):
+def helpers_of(name, inf, own, depth=HELPER_DEPTH, wide=False):
     """Helpers of function `name` in the sources described by info(): functions it calls (directly or through other helpers) that are
-    defined in the sources and are not in `own` (no row of their own). -> [helper name] in the order found."""
-    out = []; todo = [(name, 0)]; seen = {name}
+    defined in the sources and are not in `own` (no row of their own). -> [helper name] in the order found.
+    wide: the definitions inside `extern "C" { }` and namespaces count too (info wrapped - the inline functions of a wrapped header)."""
+    out = []; todo = [(name, 0)]; seen = {name}; known = inf.get('wrapped') or inf['funcs'] if wide else inf['funcs']
     while todo and len(out) < HELPER_MAX:
         n, d = todo.pop(0); p = _locate(inf, n)
         if not p: continue
         for c in sorted(srctext.calls(p[1][p[2]:p[3] + 1])):
-            if c in seen or c not in inf['funcs'] or c in own: continue
+            if c in seen or c not in known or c in own: continue
             seen.add(c); out.append(c)
             if d + 1 < depth: todo.append((c, d + 1))
     return out[:HELPER_MAX]
@@ -341,6 +355,43 @@ def _callers(ok, inf, own):
         for h in helpers_of(fn, inf, own): out.setdefault(h, []).append(fn)
     return out
 
+# ---------------------------------------------------------------- one function under two names
+def alias_groups():
+    """[crossport] alias of the configuration: groups of names one function carries in different variants -
+    alias = [["poll_thread", "poll_thr"], ...] -> [[names]] (groups of fewer than two names are left out)."""
+    cf = (core.C.raw.get('crossport') or {}) if getattr(core, 'C', None) is not None else {}
+    return [[str(n) for n in g] for g in cf.get('alias', ()) if isinstance(g, (list, tuple)) and len(g) > 1]
+
+def alias_map(groups, src_names, dst_names):
+    """{name in the source variant: name in the destination} for the functions the two variants know under different names:
+    of each group the one name the source has and the destination has not stands for the one name the destination has and
+    the source has not. A group both variants have a common name of, or more than one such name on a side, gives nothing."""
+    out = {}
+    for g in groups:
+        s = [n for n in g if n in src_names and n not in dst_names]; d = [n for n in g if n in dst_names and n not in src_names]
+        if len(s) == 1 and len(d) == 1 and not any(n in src_names and n in dst_names for n in g): out[s[0]] = d[0]
+    return out
+
+def alias_lines(lines, ren):
+    """Lines of the source variant with the names of ren ({name there: name here}) written as the destination writes them
+    (whole identifiers; a text that names none of them comes back as it is)."""
+    if not ren: return lines
+    rx = re.compile(r'(?<![\w.])(?:%s)(?!\w)' % '|'.join(re.escape(n) for n in sorted(ren, key=len, reverse=True)))
+    return [rx.sub(lambda m: ren[m.group(0)], l) if any(n in l for n in ren) else l for l in lines]
+
+def _ren_keys(d, ren):
+    """A {name: ...} of the source variant under the names of the destination."""
+    if not ren: return d
+    out = {ren.get(k, k): v for k, v in d.items()}
+    return collections.Counter(out) if isinstance(d, collections.Counter) else out
+
+def _ren_change(c, ren):
+    """A change of the backup chain of the source (backup_changes) as the destination names it."""
+    if not ren or not (c['name'] in ren or c.get('hname') in ren or any(n in l for l in c['after'] + c['before'] for n in ren)): return c
+    c = dict(c, name=ren.get(c['name'], c['name']), before=alias_lines(c['before'], ren), after=alias_lines(c['after'], ren))
+    if c.get('hname'): c['hname'] = ren.get(c['hname'], c['hname'])
+    return c
+
 def backup_changes(S, only=None, any_state=False, helpers=False, ok=None):
     """Function-level changes from the backup chain of source S -> [dict(src, name, file, before, after, when, label, live)] (only functions that match in S, unless any_state).
     With helpers a change of a helper is listed once per caller: name = the caller, hname = the helper whose text changed.
@@ -377,20 +428,25 @@ def backup_changes(S, only=None, any_state=False, helpers=False, ok=None):
                     out.append(c)
     return out
 
-def current_changes(S, T, only=None, any_state=False, helpers=False, ok=None, bad=None, layout=False, skip=None):
+def current_changes(S, T, only=None, any_state=False, helpers=False, ok=None, bad=None, layout=False, skip=None, ren=None):
     """Functions of the same name that match in S (any_state: any function of S) and differ in T -> [dict(src, name, before=text in T, after=text in S, via='current')].
     With helpers also the helpers of such a function whose text differs between S and T (name = the function, hname = the helper).
     ok / bad = the source functions of S and the functions of T that do not match ({base name: symbol}); by default those of the functions table.
     layout (the line-table stage: ok = the functions of S whose line table agrees, bad = those of T whose line table differs): a text
-    that is the same and stands on its lines differently (layout_same) is a change as well.
-    skip = a dict that takes {base name: 'no-text' | 'unlike' | 'same-text'} for the pairs that give no change (SKIPS)."""
-    con = db(); skip = {} if skip is None else skip
+    that is the same and stands on its lines differently (layout_same) is a change as well, and the helpers are also the
+    functions of a header that have a body of their own (an inline function is inlined into its callers all the same).
+    skip = a dict that takes {base name: 'no-text' | 'unlike' | 'same-text'} for the pairs that give no change (SKIPS).
+    ren = {name in S: name in T} of the functions the two variants know under different names (alias_map): ok is keyed by the
+    names of T then, the text of S is read with those names written as T writes them, and the change is named as in T."""
+    con = db(); skip = {} if skip is None else skip; ren = ren or {}
     ok = _source_funcs(con, S, any_state) if ok is None else ok
     bad = [r for r in (_diff_funcs(con, T) if bad is None else bad).items() if r[0] in ok and (not only or r[0] in only)]
     if not bad: return []
     fs = search.read_src(S); ft = search.read_src(T); out = []
     lab = ('text whose line table agrees now' if layout else 'text that matches now') if not any_state else 'text now'
-    if helpers: si = info(S, fs); ti = info(T, ft); own = _own_rows(con, S) | _own_rows(con, T)
+    if helpers:
+        si = info(S, fs); ti = info(T, ft); own = _own_rows(con, S) | _own_rows(con, T)
+        if layout: own = own - {n for n, f in (si.get('wrapped') or si['funcs']).items() if _HEADER.search(f)}      # (line-table stage: an inline function of a header is inlined into its callers whether or not it has a body of its own - its text is carried for their rows; run() leaves out the ones that are destinations themselves)
     NO = {}
     def nos(t, f, L):
         """Line numbers of file f of target t (once per file)."""
@@ -399,16 +455,18 @@ def current_changes(S, T, only=None, any_state=False, helpers=False, ok=None, ba
     for basen, fnT in bad:
         cs = search.make_ctx(S, ok[basen], fs); ct = search.make_ctx(T, fnT, ft); n0 = len(out)
         if not cs or not ct: skip[basen] = 'no-text'; continue
-        a_ = [x[1] for x in code(cs.L)]; b_ = [x[1] for x in code(ct.L)]; name = core.src_name(S, ok[basen])
+        sname = core.src_name(S, ok[basen]); name = ren.get(sname, sname); SL = alias_lines(cs.L, ren)
+        lab_ = lab + (' [%s there]' % sname if name != sname else '')
+        a_ = [x[1] for x in code(SL)]; b_ = [x[1] for x in code(ct.L)]
         if a_ != b_ and difflib.SequenceMatcher(None, b_, a_, autojunk=False).ratio() < SIM: skip[basen] = 'unlike'; continue      # a different function that merely shares the name (e.g. the main of each program)
-        if a_ != b_ or (layout and not layout_same(ct.L, nos(T, ct.fname, ct.all)[ct.a:ct.b + 1], cs.L, nos(S, cs.fname, cs.all)[cs.a:cs.b + 1])):      # (when the text is already the same the difference comes from the compiler, the surrounding code - or a helper)
-            out.append(dict(src=S, name=name, file=cs.fname, before=ct.L, after=cs.L, after_no=nos(S, cs.fname, cs.all)[cs.a:cs.b + 1], when='now', via='current', label=lab, live=True))
-        for h in (helpers_of(name, si, own) if helpers else ()):
-            ps = _locate(si, h); pt = _locate(ti, h)
+        if a_ != b_ or (layout and not layout_same(ct.L, nos(T, ct.fname, ct.all)[ct.a:ct.b + 1], SL, nos(S, cs.fname, cs.all)[cs.a:cs.b + 1])):      # (when the text is already the same the difference comes from the compiler, the surrounding code - or a helper)
+            out.append(dict(src=S, name=name, file=cs.fname, before=ct.L, after=SL, after_no=nos(S, cs.fname, cs.all)[cs.a:cs.b + 1], when='now', via='current', label=lab_, live=True))
+        for h in (helpers_of(sname, si, own, wide=layout) if helpers else ()):
+            ps = _locate(si, h); h = ren.get(h, h); pt = _locate(ti, h)
             if not ps or not pt: continue
-            A = ps[1][ps[2]:ps[3] + 1]; B = pt[1][pt[2]:pt[3] + 1]
+            A = alias_lines(ps[1][ps[2]:ps[3] + 1], ren); B = pt[1][pt[2]:pt[3] + 1]
             if [x[1] for x in code(A)] == [x[1] for x in code(B)] and not (layout and not layout_same(B, nos(T, pt[0], pt[1])[pt[2]:pt[3] + 1], A, nos(S, ps[0], ps[1])[ps[2]:ps[3] + 1])): continue
-            out.append(dict(src=S, name=name, hname=h, file=ps[0], before=B, after=A, after_no=nos(S, ps[0], ps[1])[ps[2]:ps[3] + 1], when='now', via='current', label=lab + ' (helper)', live=True))
+            out.append(dict(src=S, name=name, hname=h, file=ps[0], before=B, after=A, after_no=nos(S, ps[0], ps[1])[ps[2]:ps[3] + 1], when='now', via='current', label=lab_ + ' (helper)', live=True))
         if len(out) == n0: skip[basen] = 'same-text'
     return out
 
@@ -1240,6 +1298,178 @@ def with_defs(F, needs):
         L[a] = ' '.join(body) + ' ' + L[a]; G[f] = '\n'.join(L); done.append(nd['text'])
     return G, done
 
+# ---------------------------------------------------------------- what a function depends on outside its own text
+_DEFINE = re.compile(r'^\s*#\s*define\s+([A-Za-z_]\w*)')
+_PROTO = re.compile(r'^\s*(?!typedef\b|return\b|else\b|goto\b|case\b|delete\b|new\b|throw\b)([A-Za-z_][\w\s\*&:<>,]*?[\s\*&])([A-Za-z_]\w*)\s*\(([^;{}=]*)\)\s*(?:const\s*)?;\s*$')
+_MEMBER = re.compile(r'^\s*(?!return\b|typedef\b|goto\b|else\b)([A-Za-z_][\w\s\*:<>,]*?[\s\*])([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*(?::\s*\d+\s*)?;\s*$')
+_FPMEMBER = re.compile(r'\(\s*\*\s*([A-Za-z_]\w*)\s*\)\s*\(')
+DEP_NOTE = '      ! with the definition(s) of %s for: %s - this variant writes them otherwise; the candidate replaces them (files: %s). A definition in a header reaches every function that uses it: scored on this CU alone, `apply-patch` builds the whole target'
+DEP_KINDS = ('macro', 'typedef', 'proto', 'head')     # the definitions a candidate can carry: a macro, a typedef without a body, a prototype on one line, the head of a function definition (return type, name, parameters - its body stays)
+_HEADER = re.compile(r'\.(?:h|hh|hpp|hxx|inc)(?:\.src)?$')
+_HEADWORDS = frozenset('static inline __inline __inline__ extern size_t ssize_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t uintptr_t intptr_t wchar_t __attribute__ noinline always_inline unused'.split())      # words a head may gain that every variant knows
+
+def _norm(text):
+    """A definition as the compiler reads it, for comparing two variants: white space collapsed and taken away around punctuation."""
+    return re.sub(r'\s*([^\w\s])\s*', r'\1', re.sub(r'\s+', ' ', text.replace('\\\n', ' ')).strip())
+
+def _typedef_name(txt):
+    """The name a `typedef ...;` statement declares - None when it declares several, or none this reading finds."""
+    t = txt[:txt.rfind(';')] if ';' in txt else txt
+    if '{' in t:
+        tail = t[t.rfind('}') + 1:]
+        if ',' in tail: return None
+        m = re.findall(r'[A-Za-z_]\w*', tail); return m[-1] if m else None
+    m = _FPMEMBER.search(t)
+    if m: return m.group(1)
+    if ',' in re.sub(r'\([^()]*\)|<[^<>]*>', '', t): return None
+    m = re.search(r'([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*$', t)
+    return m.group(1) if m else None
+
+def file_defs(F):
+    """What the sources {file: text} define outside function bodies, by name -> (defs, members):
+    defs = {name: [dict(kind = 'macro' (#define, with its continuation lines) | 'typedef' | 'proto' (a function prototype on one
+    line) | 'head' (the head of a function definition up to its opening brace: return type, name, parameters; col = the column
+    of that brace in line `last`, calls = the functions its body calls when the function can be inlined into its callers - one
+    of a header, a static or an inline one), file, line, last (0-based, inclusive), text = its lines without comments and pins,
+    norm = the text for comparing)]},
+    members = {name: {the declaration lines of a struct field or a global of that name, normalised}} - what leads from a
+    member a function reads (`p->cb`) to the type it is declared with (`notify_t cb;`)."""
+    D = {}; M = {}
+    for f in sorted(F):
+        L = F[f].split('\n'); U = _uncomment(L); inside = set(); heads = {}; mask = None
+        try:
+            for h0, hk, k, name in srctext.func_spans(L, linkage=True): inside.update(range(hk, k + 1)); heads[h0] = (hk, k, name)
+        except Exception: pass
+        def add(name, kind, a, b):
+            text = [U[i] for i in range(a, b + 1) if not L[i].startswith('@')]
+            D.setdefault(name, []).append(dict(kind=kind, file=f, line=a, last=b, text=text, norm=_norm('\n'.join(x.rstrip() for x in text))))
+        i = 0
+        while i < len(L):
+            u = U[i]
+            if L[i].startswith('@') or not u.strip(): i += 1; continue
+            m = _DEFINE.match(u)
+            if m:                                                      # (a macro is a macro wherever it stands - also inside a function body)
+                j = i
+                while U[j].rstrip().endswith('\\') and j + 1 < len(L): j += 1
+                add(m.group(1), 'macro', i, j); i = j + 1; continue
+            if i in heads and not u.lstrip().startswith('#'):          # the head of a function definition, up to its opening brace
+                hk, k, name = heads[i]
+                if mask is None: mask = srctext.code_mask(L, pp=False)
+                col = mask[hk].find('{')
+                if col >= 0 and name not in _NOCALL and name not in _TYPEWORDS:
+                    text = [U[j] for j in range(i, hk) if not L[j].startswith('@')] + [mask[hk][:col]]
+                    d = dict(kind='head', file=f, line=i, last=hk, col=col, text=text, norm=_norm('\n'.join(x.rstrip() for x in text)))
+                    if _HEADER.search(f) or re.search(r'\b(?:static|inline|__inline__|__inline)\b', d['norm']): d['calls'] = sorted(srctext.calls(L[hk:k + 1]) - {name})
+                    D.setdefault(name, []).append(d)
+            if u.lstrip().startswith('#') or i in inside: i += 1; continue
+            if re.match(r'\s*typedef\b', u):
+                j = i; txt = u
+                while (txt.count('{') > txt.count('}') or ';' not in txt[txt.rfind('}') + 1:]) and j + 1 < len(L) and j - i < 600:
+                    j += 1
+                    if not L[j].startswith('@') and not U[j].lstrip().startswith('#'): txt += ' ' + U[j]
+                n = _typedef_name(txt)
+                if n: add(n, 'typedef', i, j)
+                for k in range(i, j + 1):                              # (the fields of a struct declared in the typedef)
+                    mm = _MEMBER.match(U[k]) or None
+                    if mm and k > i: M.setdefault(mm.group(2), set()).add(_norm(U[k]))
+                    for fp in (_FPMEMBER.findall(U[k]) if k > i else ()): M.setdefault(fp, set()).add(_norm(U[k]))
+                i = j + 1; continue
+            pm = _PROTO.match(u)
+            if pm and pm.group(2) not in _NOCALL and pm.group(2) not in _TYPEWORDS: add(pm.group(2), 'proto', i, i)
+            mm = _MEMBER.match(u)
+            if mm: M.setdefault(mm.group(2), set()).add(_norm(u))
+            for fp in _FPMEMBER.findall(u): M.setdefault(fp, set()).add(_norm(u))
+            i += 1
+    return D, M
+
+def dep_names(texts, D, M, depth=3):
+    """The names the function texts (lists of lines: the function here, the function there) depend on: every identifier they
+    write, the identifiers of the declaration of every member they read (members of file_defs), and - `depth` times - the
+    identifiers of the definitions of those names (a macro that expands to another macro, a prototype that names a typedef)
+    and the functions a function among them calls that can be inlined into its callers (the `calls` of a head: an inline
+    function of a header that passes its argument on to a function whose prototype differs)."""
+    used = set(); mem = set(); ids = lambda t: set(re.findall(r'[A-Za-z_]\w*', t))
+    for L in texts:
+        p_, m_ = srctext.uses(L); used |= p_; mem |= m_
+    for n in mem:
+        for t in M.get(n, ()): used |= ids(t)
+    for _ in range(depth):
+        add = set()
+        for n in used:
+            for d in D.get(n, ()): add |= ids(d['norm']) | set(d.get('calls', ()))
+        if add <= used: break
+        used |= add
+    return used
+
+def dep_diffs(texts_here, texts_there, here, there):
+    """The definitions a function depends on that the two variants write differently. texts_here / texts_there = the text of the
+    function (and of its helpers) in the destination / in the source variant, here / there = file_defs of the two.
+    A name is compared file by file where both variants define it in a file of the same name, else over all its definitions.
+    -> [dict(name, kind, here = 'file:line', there = 'file:line', text_here, text_there (the first definition of each side, one
+    line), carry (a candidate can take the definition of the source: one macro, one typedef without a body - an alias, the
+    type of a function pointer -, one prototype or the head of one function definition (another parameter type, another return
+    type, `inline` or not) on each side, no pin and no preprocessor line inside the one here; a struct that differs in its
+    members is told, not carried))] - macros first; a name whose prototype (a header) and definition (a source file) both
+    differ gives an entry for each file. A hunk of the function text does not carry these: the code of a
+    function whose text is the same in both variants still differs when a macro it uses expands to something else, or the type
+    of a callback it calls returns another type."""
+    (DH, MH), (DT, MT) = here, there
+    used = dep_names(texts_here, DH, MH) | dep_names(texts_there, DT, MT); out = []
+    one = lambda d: re.sub(r'\s+', ' ', ' '.join(x.rstrip().rstrip('\\').strip() for x in d['text'])).strip()
+    for n in sorted(used):
+        a, b = DH.get(n), DT.get(n)
+        if not a or not b: continue
+        both = {d['file'] for d in a} & {d['file'] for d in b}          # (a name several files define - copies of a header for other variants, a prototype in a header and the definition in a source file: the files both variants have are compared, each with its namesake)
+        if both:
+            bad = sorted(f for f in both if {d['norm'] for d in a if d['file'] == f} != {d['norm'] for d in b if d['file'] == f})
+            if not bad: continue
+            pairs = [([d for d in a if d['file'] == f], [d for d in b if d['file'] == f]) for f in bad]      # (every file that differs: the prototype of a header and the head of the definition go together)
+        elif {d['norm'] for d in a} == {d['norm'] for d in b}: continue
+        else: pairs = [(a, b)]
+        for a, b in pairs:
+            if not a or not b: continue
+            ok = len(a) == 1 and len(b) == 1 and a[0]['kind'] == b[0]['kind'] and a[0]['kind'] in DEP_KINDS and not any(x.lstrip().startswith('#') for x in a[0]['text'][1:])
+            if ok and a[0]['kind'] == 'typedef' and ('{' in a[0]['norm'] or '{' in b[0]['norm']): ok = False      # (a typedef with a body - a struct, an enum: its members are what other code of this variant uses; told, not carried)
+            if ok and a[0]['kind'] in ('proto', 'head'):               # a prototype / a head that names something this variant does not have (a typedef of the source, a parameter under another name - the body here uses the name it has): told, not carried
+                new = set(re.findall(r'[A-Za-z_]\w*', b[0]['norm'])) - set(re.findall(r'[A-Za-z_]\w*', a[0]['norm']))
+                if any(x not in DH and x not in _TYPEWORDS and x not in _HEADWORDS for x in new): ok = False
+            out.append(dict(name=n, kind=a[0]['kind'] if a[0]['kind'] == b[0]['kind'] else '%s/%s' % (a[0]['kind'], b[0]['kind']), here='%s:%d' % (a[0]['file'], a[0]['line'] + 1), there='%s:%d' % (b[0]['file'], b[0]['line'] + 1),
+                            text_here=one(a[0])[:400], text_there=one(b[0]), carry=ok))
+    out.sort(key=lambda d: (d['kind'] != 'macro', d['kind'] != 'typedef', d['name'], d['here']))
+    return out
+
+def with_deps(F, diffs):
+    """The destination sources F with the definitions of diffs (dep_diffs, those with carry) replaced by the ones of the source
+    variant: the text of the source on the first line of the definition here (comments left out, continuation lines joined), the
+    other lines of the definition here left blank - no line of the file moves. Of a function definition the head alone is
+    replaced (kind 'head'): its opening brace and the body stay as they are. -> (new sources, [names]) or (None, why)."""
+    G = dict(F); done = []
+    for d in diffs:
+        if not d.get('carry'): continue
+        f = d['here'].rsplit(':', 1)[0]
+        if f not in G: return None, 'no file %s' % f
+        L = G[f].split('\n'); cur = [x for x in file_defs({f: G[f]})[0].get(d['name'], ()) if x['kind'] == d['kind']]
+        if len(cur) != 1: return None, '%s is not defined once in %s' % (d['name'], f)
+        a, b = cur[0]['line'], cur[0]['last']
+        if any(L[i].startswith('@') for i in range(a, b + 1)): return None, 'a pin inside the definition of %s' % d['name']
+        ind = re.match(r'\s*', L[a]).group(0)
+        if d['kind'] == 'head':                                    # the head alone: the opening brace and what stands behind it on its line stay where they are
+            rest = L[b][cur[0]['col']:]
+            L[a] = ind + d['text_there'].strip() + (' ' + rest if a == b else '')
+            for i in range(a + 1, b): L[i] = ''
+            if b > a: L[b] = rest
+        else:
+            L[a] = ind + d['text_there']
+            for i in range(a + 1, b + 1): L[i] = ''
+        G[f] = '\n'.join(L)
+        if d['name'] not in done: done.append(d['name'])
+    return (G, done) if done else (None, 'nothing to carry')
+
+def deps_text(deps, src, show=4):
+    """One sentence for the definitions a function depends on that differ from those of a source variant (dep_diffs)."""
+    part = lambda d: '%s %s (here %s, there %s)' % (d['kind'], d['name'], d['here'], d['there'])
+    return 'definitions the function depends on differ from those of %s - no hunk of the function carries them: %s%s' % (src, '; '.join(part(d) for d in deps[:show]), ' ... (+%d)' % (len(deps) - show) if len(deps) > show else '')
+
 def error_lines(errs, shown=None):
     """Text lines for the compile errors of a run (errs = [err_record]): the count by reason, then one example per reason - where the
     compiler stopped, what it said and which candidate it was - for the `shown` most frequent reasons (ERR_SHOWN)."""
@@ -1291,7 +1521,7 @@ def family_of(S, all_=False):
         if S in ts: out += [t for t in ts if t != S and t not in out and t in core.TARGETS]
     return out
 
-def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24, out=print, save=True, limit=None, any_state=False, helpers=True, check=True, depth=3, fresh=True, semantic=True, lines=True, code_stage=True):
+def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24, out=print, save=True, limit=None, any_state=False, helpers=True, check=True, depth=3, fresh=True, semantic=True, lines=True, code_stage=True, deps=True):
     """-> dict(found=[...improvements], tried, pairs, changes, stats, na, reasons, errors, nobase, unported, skipped, skip, lines). Nothing is applied.
     skipped = the (function of the destination that does not match, source) pairs no candidate was made for, each with its reason
     (SKIPS; skip_records) - above all source-differs: the same-named function does not match in the source either, so the default
@@ -1310,12 +1540,20 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     rows that differ in the source variant - 0 = its line table agrees) and ok = the line table of the function agrees. The counts
     of that stage are in lines of the result: dict(on, targets = {target: dict(differ = functions whose code matches and whose line
     table differs, sourced = how many of them got candidates from a variant whose line table agrees or differs in fewer rows)},
-    pairs, helpers, candidates, tried, stats, na, reasons)."""
+    pairs, helpers, candidates, tried, stats, na, reasons).
+    deps (the stage `dependencies`; False switches it off): the macros, typedefs and prototypes a function of a pair uses that the
+    source variant writes differently (dep_diffs) are told with the pair - unported[].deps = [dict(src, deps = [dict(name, kind,
+    here, there, carry)], tried = {verdict: n})], skipped[].deps for a pair left out as same-text - and the macro / typedef
+    definitions among them are tried as candidates (kind 'dep': hunk '...+dep(NAME)' = the fullest change of the function with
+    them, 'dep(NAME)' = the definitions alone; found[].deps = the names). deps of the result = dict(on, pairs, candidates, stats)."""
     from . import audit, lint
     con = db(); sources = sources or list(core.TARGETS); only = set(funcs) if funcs else None
+    AL = alias_groups(); ALIAS = {}                   # [crossport] alias: one function under several names; (S, T) -> {name in S: name in T}
+    if only: only |= {n for g in AL if only & set(g) for n in g}      # (a function asked for by one of its names: by all of them)
     plan = {}                                         # (T, fnT) -> [item]; item = one change at its place in the destination: dict(c, en (edited function), fname, a, b, L, cands, H)
     nchg = 0; npair = 0; nhelp = 0; FT = {}; TI = {}; NOW = {}; TAB = {}
     LINE = set(); LF = {}; lpair = 0; lhelp = 0; ltgt = {}      # the line-table stage: its destinations (keys of plan), (bad, clean) per target, counts
+    LSAME = []                                        # the line-table stage: (T, function, S) whose text and layout are the same in both variants
     SKIP = []; DST = {}; SRCN = {}                    # what got no candidate (skip_records); (T, base name) -> symbol of the functions looked at; T -> the function names its source variants have
     lines = bool(lines and fresh and frm in ('current', 'both'))
     def line_of(t):
@@ -1356,27 +1594,34 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         nos = not_sources(con, S, oks, now_of(S), only) if (code_stage and not any_state) else {}
         xall = backup_changes(S, set(nos), True, False, ok={b: v[0] for b, v in nos.items()}) if (nos and frm in ('backups', 'both')) else []
         xchg = collections.Counter(c['name'] for c in xall); xlast = {c['name']: c['when'] for c in xall}      # (the chain is read in time order: the last change of a name stays)
+        oks0, nos0, chg0, xchg0, xlast0 = oks, nos, chg, xchg, xlast
         for T in tg:
+            am = alias_map(AL, _own_rows(con, S), _own_rows(con, T)) if AL else {}
+            oks, nos, chg, xchg, xlast = oks0, nos0, chg0, xchg0, xlast0
+            if am:                                               # the functions of S under the names T has for them (texts read with those names)
+                ALIAS[(S, T)] = am; oks = _ren_keys(oks0, am); nos = _ren_keys(nos0, am); chg = [_ren_change(c, am) for c in chg0]; xchg = _ren_keys(xchg0, am); xlast = _ren_keys(xlast0, am)
             if code_stage: SRCN.setdefault(T, set()).update(oks, nos)
             if not chg and not xchg and frm == 'backups': continue
             ft = FT[T] = FT.get(T) or search.read_src(T); ti = TI[T] = TI.get(T) or info(T, ft)
             rows = _diff_funcs(con, T, now_of(T)) if code_stage else {}
             own = _own_rows(con, T)
             sk = {}; got = set(); cur_on = frm in ('current', 'both') and code_stage
-            lst = [(c, rows, False) for c in chg if c['name'] in rows] + [(c, rows, False) for c in (current_changes(S, T, only, any_state, helpers, ok=oks, bad=rows, skip=sk) if cur_on else [])]
+            lst = [(c, rows, False) for c in chg if c['name'] in rows] + [(c, rows, False) for c in (current_changes(S, T, only, any_state, helpers, ok=oks, bad=rows, skip=sk, ren=am) if cur_on else [])]
             if lines:                                            # the line-table stage: code matches in both, the line table differs here and agrees there
-                lbad, _, nt_ = line_of(T); sbad, lok, ns_ = line_of(S)
+                lbad, _, nt_ = line_of(T); sbad, lok, ns_ = (_ren_keys(x, am) for x in line_of(S))
                 part = {b: f for b, f in sbad.items() if b in lbad and ns_[b] < nt_[b]}          # not clean there either, but fewer rows differ: its text is tried as well
                 if T not in ltgt: ltgt[T] = dict(differ=len(lbad), sourced=set())
+                lsk = {}
                 if lbad and (lok or part):
-                    for c in current_changes(S, T, only, False, helpers, ok=dict(lok, **part), bad=lbad, layout=True):
+                    for c in current_changes(S, T, only, False, helpers, ok=dict(lok, **part), bad=lbad, layout=True, skip=lsk, ren=am):
                         if c['name'] in part: c['label'] = 'text whose line table differs in fewer rows now (%d here, %d there)%s' % (nt_[c['name']], ns_[c['name']], ' (helper)' if c.get('hname') else ''); c['src_rows'] = ns_[c['name']]
                         lst.append((c, lbad, True))
-            for c, rows, lay in lst:
-                fnT = rows.get(c['name'])
+                    LSAME += [(T, lbad[b], S) for b, w in lsk.items() if w == 'same-text' and b in lbad]      # the text and its layout are those of the source, the rows are not: what differs lies outside the function (dependencies)
+            for c, rws, lay in lst:                             # (rws: the destinations of the stage of this change - the functions that do not match, or those whose rows differ)
+                fnT = rws.get(c['name'])
                 if not fnT: continue
                 en = c.get('hname') or core.src_name(T, fnT)
-                if c.get('hname') and en in own: continue        # the helper has a body of its own here: it is ported as itself
+                if c.get('hname') and en in own and not (lay and en not in rws and en not in rows): continue        # the helper has a body of its own here: it is ported as itself - unless (line-table stage) it is no destination itself: an inline function of a header whose own code and rows agree and whose text decides the rows of the functions it is inlined into
                 pos = _locate(ti, en)
                 if not pos: continue
                 fname, all_lines, a, b = pos; L = all_lines[a:b + 1]
@@ -1394,7 +1639,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
             if code_stage:                                       # the pairs of this source that got no candidate, with the reason
                 mine = {b: f for b, f in rows.items() if not only or b in only}; xrel = {}
                 xbad = {b: f for b, f in mine.items() if b in nos}
-                if xbad and cur_on: current_changes(S, T, None, True, False, ok={b: nos[b][0] for b in xbad}, bad=xbad, skip=xrel)
+                if xbad and cur_on: current_changes(S, T, None, True, False, ok={b: nos[b][0] for b in xbad}, bad=xbad, skip=xrel, ren=am)
                 has = {c['name'] for c in chg if c['name'] in rows} | ({b for b in mine if b in oks and b not in sk} if cur_on else set())
                 SKIP += skip_records(S, T, mine, oks, nos, got, has, sk, frm, xchg, set(xbad) - set(xrel) if cur_on else (), xrel, xlast=xlast)
                 DST.update(((T, b), f) for b, f in mine.items())
@@ -1405,6 +1650,48 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         for it in items: it['dead'] |= {h for h, callee in it['arity'].items() if callee not in ens}
     ctxs = {}
     for (T, fnT) in plan: ctxs[(T, fnT)] = (core.base_dir(T), FT[T], table_of(T)[fnT][1])
+    # what the functions depend on outside their own text: the macros, typedefs and prototypes they use that the source variant
+    # writes differently (dep_diffs). A hunk of the function does not carry them; they are told with the pair and tried as
+    # candidates of their own further down (the stage `dependencies`). A pair left out as same-text - the function does not match
+    # here, matches there, and reads the same - is looked at too: there the difference can only come from outside the text.
+    DEFS = {}; DEPS = {}; DEPONLY = []; LDEPS = []
+    def defs_of_t(t):
+        if t not in DEFS:
+            if t not in FT: FT[t] = search.read_src(t)
+            DEFS[t] = file_defs(FT[t])
+        return DEFS[t]
+    if deps:
+        for (T, fnT), items in plan.items():
+            for it in items:
+                try: d = dep_diffs([it['L']], [it['c']['after']], defs_of_t(T), defs_of_t(it['c']['src']))
+                except Exception: d = []
+                it['deps'] = d
+                if d: DEPS.setdefault((T, fnT), {}).setdefault(it['c']['src'], [])[:] = d + [x for x in DEPS.get((T, fnT), {}).get(it['c']['src'], []) if x['name'] not in {y['name'] for y in d}]
+        for rec in SKIP:
+            if rec.get('reason') != 'same-text' or not rec.get('src'): continue
+            T, fnT, S = rec['target'], rec['func'], rec['src']
+            try:
+                am = ALIAS.get((S, T)) or {}; back = {v: k for k, v in am.items()}
+                pt = _locate(TI[T], rec['name']); ps = _locate(info(S), back.get(rec['name'], rec['name']))
+                d = dep_diffs([pt[1][pt[2]:pt[3] + 1]], [alias_lines(ps[1][ps[2]:ps[3] + 1], am)], defs_of_t(T), defs_of_t(S)) if (pt and ps) else []
+            except Exception: d = []
+            if not d: continue
+            rec['deps'] = [{k: x[k] for k in ('name', 'kind', 'here', 'there', 'carry')} for x in d]
+            if any(x['carry'] for x in d) and (not limit or len(DEPONLY) < limit):
+                DEPONLY.append((T, fnT, S, d))
+                if (T, fnT) not in ctxs: ctxs[(T, fnT)] = (core.base_dir(T), FT[T], table_of(T)[fnT][1])
+        for T, fnT, S in LSAME:                           # the line-table stage: a function whose code matches, whose rows differ and whose text stands as in the source - a definition it depends on (the type of a parameter of an inline function it calls) decides the rows
+            if (T, fnT) in plan and (T, fnT) not in LINE: continue
+            try:
+                am = ALIAS.get((S, T)) or {}; back = {v: k for k, v in am.items()}; nm_ = core.src_name(T, fnT)
+                pt = _locate(TI[T], nm_); ps = _locate(info(S), back.get(nm_, nm_))
+                d = dep_diffs([pt[1][pt[2]:pt[3] + 1]], [alias_lines(ps[1][ps[2]:ps[3] + 1], am)], defs_of_t(T), defs_of_t(S)) if (pt and ps) else []
+            except Exception: d = []
+            if not d: continue
+            LDEPS.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), src=S, deps=[{k: x[k] for k in ('name', 'kind', 'here', 'there', 'carry')} for x in d]))
+            if any(x['carry'] for x in d) and (not limit or len(DEPONLY) < limit):
+                DEPONLY.append((T, fnT, S, d)); LINE.add((T, fnT))
+                if (T, fnT) not in ctxs: ctxs[(T, fnT)] = (core.base_dir(T), FT[T], table_of(T)[fnT][1])
     def text_of(T, fnT, state):
         """{file: text} of the destination with the edits of a state {edited function: (item, new lines)} written in (bottom up per file)."""
         F = dict(ctxs[(T, fnT)][1]); byf = {}
@@ -1524,6 +1811,15 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     if code_stage: out('crossport: %d sources, %d backup changes, %d portable (destination function, change) pairs (%d of helpers), %d candidates: %d scored (%d parallel jobs), %d not applicable' % (
         len(sources), nchg, npair, nhelp, len(cfirst), njob, J, sum(1 for e in cfirst if e['na'])))
     for l in skip_lines(SKIP): out(l)
+    sd = [x for x in SKIP if x.get('deps')]
+    if sd:
+        out('  same-text: %d (function, source) pair(s) read the same in both variants and depend on definitions the two write differently (macros, typedefs, prototypes) - %d with a macro / typedef that is tried below with the definition of the source (dependencies):' % (len(sd), len(DEPONLY)))
+        for x in sd[:SKIP_SHOWN]: out('      %-16s %-30s ← %-16s %s' % (x['target'], x['name'][:30], x['src'], '; '.join('%s %s (here %s, there %s)' % (d['kind'], d['name'], d['here'], d['there']) for d in x['deps'][:3]) + (' ...' if len(x['deps']) > 3 else '')))
+        if len(sd) > SKIP_SHOWN: out('      … %d more (skipped[].deps of --json)' % (len(sd) - SKIP_SHOWN))
+    if LDEPS:
+        out('  line tables, same text: %d (function, source) pair(s) whose code matches, whose rows differ and whose text stands as in the source - they depend on definitions the two variants write differently (a macro, a typedef, a prototype, the head of a function they call); those a candidate can take are tried below (dependencies):' % len(LDEPS))
+        for x in LDEPS[:SKIP_SHOWN]: out('      %-16s %-30s ← %-16s %s' % (x['target'], x['name'][:30], x['src'], '; '.join('%s %s (here %s, there %s)' % (d['kind'], d['name'], d['here'], d['there']) for d in x['deps'][:3]) + (' ...' if len(x['deps']) > 3 else '')))
+        if len(LDEPS) > SKIP_SHOWN: out('      … %d more (lines.same_text of --json)' % (len(LDEPS) - SKIP_SHOWN))
     for t, v in ltgt.items(): v['sourced'] = len(v['sourced'])
     if lines and (LINE or not code_stage):
         out('line tables: %d function(s) whose code matches and whose line table differs - or the call lines of their inlined calls in the debug information - (%s), %d with a source whose line table agrees or differs less - %d (function, source) pairs (%d of helpers), %d candidates: %d scored, %d not applicable' % (
@@ -1653,6 +1949,51 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         out('definitions: %d candidate(s) the compiler rejected for a call of a function the source variant defines otherwise, tried again with that definition next to the one here (%s)' % (
             len(db_), ' '.join('%s=%d' % kv for kv in sorted(collections.Counter(e.get('cls') or '-' for e in db_).items()))))
 
+    # dependencies: the definitions a function depends on that the source variant writes differently (DEPS: a macro, a typedef)
+    # are no part of its text, so no hunk carries them - a candidate that needs the macro of the source is judged `code` or
+    # `worse` without it, and a function whose text is the same in both variants gets no candidate at all. Each such pair is
+    # tried once more: the fullest candidate of that source with the definitions of the source written over the ones here
+    # (with_deps: on the line of the definition, no line of the header moves), and the definitions alone. A definition in a
+    # header reaches every function that uses it: the candidate is scored on the CU of the function like every other one, and
+    # `apply-patch` builds the whole target before it writes anything.
+    dq = []; ndep = collections.Counter()
+    def dep_submit(T, fnT, S, ds, e=None):
+        cu = ctxs[(T, fnT)][2]; carry = [d for d in ds if d['carry']]
+        for sub in ([carry] + ([[d] for d in carry[:3]] if len(carry) > 1 else [])):
+            if ndep[(T, fnT)] >= max(2, maxc // 4): return
+            F2, what = with_deps(e['F'] if e else ctxs[(T, fnT)][1], sub)
+            if F2 is None: continue
+            mods = search.diff_files(ctxs[(T, fnT)][1], F2); h = search.jhash(T, cu, mods, fnT)
+            if not mods or (T, fnT, h) in seen: continue
+            seen.add((T, fnT, h)); ndep[(T, fnT)] += 1; pv = 'definitions of %s: %s' % (S, '; '.join('%s %s' % (d['kind'], d['name']) for d in sub))
+            if e is not None:
+                e2 = dict(e, F=F2, mods=mods, h=h, lab=e['lab'] + '+dep(%s)' % ','.join(what), kind='dep', pv=(e['pv'] + ' ; + ' + pv)[:300], deps=what, na=pins_fail(T, mods))
+                for k_ in ('r', 'cls', 'sem', 'needs', 'li', 'key', 'dr', 'nm', 'tc', 'atom'): e2.pop(k_, None)
+            else:
+                e2 = dict(T=T, fnT=fnT, parts=[], lab='dep(%s)' % ','.join(what), kind='dep', F=F2, mods=mods, h=h, na=pins_fail(T, mods), line=(T, fnT) in LINE, kept=[], pv=pv[:300], via='current', deps=what,
+                          c=dict(src=S, when='now', via='current', label='definitions of the source variant (the text of the function is not changed)'))
+            E.append(e2); dq.append(e2)
+    for (T, fnT), bysrc in DEPS.items():
+        own = core.src_name(T, fnT)
+        for S, ds in bysrc.items():
+            if not any(d['carry'] for d in ds): continue
+            es = [e for e in E if (e['T'], e['fnT']) == (T, fnT) and e['c']['src'] == S and not e['na'] and e.get('cls') is not None and e.get('kind') != 'dep' and len(e['parts']) == 1 and e['parts'][0][0]['en'] == own]
+            if es:
+                e = max(es, key=lambda e: (len(e['parts'][0][1]), e['parts'][0][0]['H'].order.index(e['parts'][0][2]) if e['parts'][0][2] in e['parts'][0][0]['H'].order else 0))      # the whole change, in the form closest to the source
+                dep_submit(T, fnT, S, ds, e)
+            if (BL if (T, fnT) in LINE else B).get((T, ctxs[(T, fnT)][2])) is not None: dep_submit(T, fnT, S, ds)
+    for T, fnT, S, ds in DEPONLY:
+        if (BL if (T, fnT) in LINE else B).get((T, ctxs[(T, fnT)][2])) is not None: dep_submit(T, fnT, S, ds)
+    DEPTRY = {}
+    if dq:
+        score(dq)
+        for e in dq: DEPTRY.setdefault((e['T'], e['fnT'], e['c']['src']), collections.Counter())[e.get('cls') or '-'] += 1
+        out('dependencies: %d candidate(s) with the definitions of the source variant that the function depends on and this variant writes differently - a macro, a typedef, a prototype, the head of a function it calls (parameter and return types); with the fullest change of the function and alone (%s)' % (
+            len(dq), ' '.join('%s=%d' % kv for kv in sorted(collections.Counter(e.get('cls') or '-' for e in dq).items()))))
+    for x in LDEPS:                                       # the same-text pairs of the line-table stage: what their dependency candidates came to
+        x['tried'] = dict(DEPTRY.get((x['target'], x['func'], x['src']), {}))
+        if x['tried']: out('      %-16s %-30s ← %-16s with the definitions of the source (%s): %s' % (x['target'], x['name'][:30], x['src'], ', '.join(dict.fromkeys(d['name'] for d in x['deps'] if d['carry'])), ' '.join('%s=%d' % kv for kv in sorted(x['tried'].items()))))
+
     found = []
     for e in E:
         if not good(e): continue
@@ -1663,7 +2004,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
                           num_d=r['numgap'] - b['numgap'], line_d=r['line'] - b['line'], newmatch=[core.src_name(T, k) for k in e['nm']], helpers=sorted({it['en'] for it, ks, form in e['parts'] if it['c'].get('hname')}),
                           rows=dict(lost=rd['lost'], back=rd['back'], new=rd['new'], gone=rd['gone'], known='rows' in r and 'rows' in b and core.feat(T, 'lines'),
                                     funcs={core.base_name(f): d for f, d in rd['funcs'].items()}), rows_lost=search.rows_text(rd),
-                          semantic=e.get('sem') or [], _mods=e['mods'], _key=e['key'], hash=e['h'], kind='line' if e['line'] else 'code', defs=e.get('defs') or []))
+                          semantic=e.get('sem') or [], _mods=e['mods'], _key=e['key'], hash=e['h'], kind='line' if e['line'] else 'code', defs=e.get('defs') or [], deps=e.get('deps') or []))
         if e['line']:                                            # the line table of the function agrees = ok; the rows that differ, before and after
             li = e['li']; found[-1].update(ok=li['after'] == 0 and not (li.get('fcalls') or [0, 0])[1], lines=dict(before=li['before'], after=li['after'], cu_before=li['cu_before'], cu_after=li['cu_after'], lost=li['lost'], code='same', src_rows=c.get('src_rows', 0),
                                                                           fixed=[core.base_name(f) for f in li['fixed']], worse=[core.base_name(f) for f in li['worse']],
@@ -1709,6 +2050,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
                 x['judge'], ' (+%d more candidates)' % x['others'] if x['others'] else ''))
             out('      change: %s' % x['preview'][:200]); out('      from: %s %s' % (x['when'], x['label']))
             if x.get('defs'): out('      ! with a definition of %s the destination did not have: %s - written on the line of the definition that is there; give it the lines it has in %s (the declaration line shows in the debug scopes)' % (x['src'], ', '.join(x['defs']), x['src']))
+            if x.get('deps'): out(DEP_NOTE % (x['src'], ', '.join(x['deps']), ', '.join(f for f in x['files'])))
             if len(ln['fixed']) > (1 if x['ok'] else 0): out('      line tables that agree now: %s' % ', '.join(ln['fixed'][:8]))
             if ln['worse']: out('      ! more rows differ in: %s' % ', '.join(ln['worse'][:8]))
             if ln.get('calls') and ln['calls'][0] != ln['calls'][1]: out('      debug scopes (inlined call sites, lexical blocks: entries that differ from the original): %d→%d in the function, %d→%d over the CU' % tuple((ln.get('fcalls') or [0, 0]) + ln['calls']))
@@ -1720,6 +2062,7 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
             x['num_d'], x['line_d'], ('rows -%d/+%d ' % (rw['lost'], rw['new'])) if rw['known'] else '', x['judge'], ' (+%d more candidates)' % x['others'] if x['others'] else ''))
         out('      change: %s' % x['preview'][:200]); out('      from: %s %s' % (x['when'], x['label']))
         if x.get('defs'): out('      ! with a definition of %s the destination did not have: %s - written on the line of the definition that is there; give it the lines it has in %s' % (x['src'], ', '.join(x['defs']), x['src']))
+        if x.get('deps'): out(DEP_NOTE % (x['src'], ', '.join(x['deps']), ', '.join(f for f in x['files'])))
         if rw['lost']: out('      ! line rows of the original lost: %s  (%d lost, %d regained; rows the original does not have: %d new, %d gone) - the line breaks of the source variant differ here: check them against the line table of this original' % (
             x['rows_lost'], rw['lost'], rw['back'], rw['new'], rw['gone']))
         for fn, ks in x['semantic'][:4]: out('      moves away from the original: %s - %s' % (core.base_name(fn), audit.fmt_keys([tuple(k) for k in ks])))
@@ -1745,12 +2088,16 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
         if (T, fnT) in best: continue
         w = whyno.get((T, fnT), collections.Counter()); src = sorted({it['c']['src'] for it in items})
         tl = tally.get((T, fnT), {}); line = (T, fnT) in LINE
-        unported.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), src=src, tried=dict(tl), reasons=dict(w), kind='line' if line else 'code', heads=heads.get((T, fnT), [])))
+        dp = [dict(src=S, deps=[{k: d[k] for k in ('name', 'kind', 'here', 'there', 'carry')} for d in ds], tried=dict(DEPTRY.get((T, fnT, S), {}))) for S, ds in DEPS.get((T, fnT), {}).items()]
+        unported.append(dict(target=T, func=fnT, name=core.src_name(T, fnT), src=src, tried=dict(tl), reasons=dict(w), kind='line' if line else 'code', heads=heads.get((T, fnT), []), deps=dp))
         if line and not lhead: line_block(); lhead = True
         out('  %-16s %-30s ← %-16s no %simprovement (%s)%s' % (T, core.src_name(T, fnT)[:30], ','.join(src), 'line-table ' if line else '', ' '.join('%s=%d' % kv for kv in sorted(tl.items())) or 'nothing tried',
                                                                ('; ' + _reasons(w)) if w else ''))
         for nd in ({n['text']: (n, e['c']['src']) for e in E if (e['T'], e['fnT']) == (T, fnT) for n in e.get('needs') or ()}).values():
             out('      needs a definition: %s' % needs_text(*nd))
+        for x in dp:                                                 # the header differs: the macros / typedefs / prototypes the function uses that the source variant writes otherwise
+            out('      ! %s%s' % (deps_text(x['deps'], x['src']), ' - tried with the definitions of the source a candidate can take: %s' % ' '.join('%s=%d' % kv for kv in sorted(x['tried'].items())) if x['tried'] else
+                                   ('' if any(d['carry'] for d in x['deps']) else ' (none of them is a single macro, plain typedef, prototype or function head a candidate could take - a struct, a name defined several times: compare them by hand)')))
         if not line: manual(T, fnT)
     if not lhead: line_block()
     if not res and not unported and code_stage: out('  no match or improvement')
@@ -1758,5 +2105,6 @@ def run(sources=None, to=None, funcs=None, frm='both', all_=False, J=12, maxc=24
     return dict(found=res, tried=sum(1 for e in E if 'r' in e and not e['line']), pairs=npair, changes=nchg, stats=dict(stats), sources=sources,
                 na=sum(nar.values()), reasons=dict(na=dict(nar), error=dict(err)), errors=errs + lerrs, nobase=nobase, unported=unported, review=list(review.values()),
                 skipped=SKIP, skip=dict(collections.Counter(x['reason'] for x in SKIP)),
-                lines=dict(on=lines, targets=ltgt, pairs=lpair, helpers=lhelp, candidates=sum(1 for e in E if e['line']), tried=sum(1 for e in E if 'r' in e and e['line']), stats=dict(lstats),
+                deps=dict(on=bool(deps), pairs=sum(len(v) for v in DEPS.values()) + len([x for x in SKIP if x.get('deps')]), candidates=len(dq), stats=dict(collections.Counter(e.get('cls') or '-' for e in dq))),
+                lines=dict(on=lines, targets=ltgt, pairs=lpair, helpers=lhelp, same_text=LDEPS, candidates=sum(1 for e in E if e['line']), tried=sum(1 for e in E if 'r' in e and e['line']), stats=dict(lstats),
                            na=sum(lnar.values()), reasons=dict(na=dict(lnar), error=dict(lerr))))

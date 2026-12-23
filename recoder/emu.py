@@ -285,7 +285,7 @@ class Image:
         return False
 
     # ---- symbols
-    def _sym(self, name, addr, size, typ, bind, defined=True):
+    def _sym(self, name, addr, size, typ, bind, defined=True, absolute=False):
         if '@' in name: name = name.split('@', 1)[0]      # (a symbol version of the linked file - `name@@VERSION` - is no part of the name: a .o has the plain name)
         if name[:1] == '$':
             if name[:2] in ('$a', '$t', '$d'): self.maps.append((addr, name[:2]))
@@ -297,7 +297,10 @@ class Image:
             k = (len(name) - len(name.lstrip('_')), name.startswith('_IO_'), bind == 'STB_LOCAL', len(name), name)     # of the aliases at one address the plainest name
             if a not in self._nk or k < self._nk[a]: self._nk[a] = k; self.names[a] = name
         elif typ in ('STT_OBJECT', 'STT_TLS', 'STT_COMMON') and size: self.objs.append((addr, size, name))
-        elif typ == 'STT_NOTYPE' and bind != 'STB_LOCAL' and not size and name not in self.funcs: self.names.setdefault(addr & ~1, name)
+        elif typ == 'STT_NOTYPE' and bind != 'STB_LOCAL' and not size and name not in self.funcs and not absolute: self.names.setdefault(addr & ~1, name)
+        # (an absolute symbol - SHN_ABS: a flag of the C library with the value 1 - is a number, no place of
+        #  the file: it names no address. Taken as one it gave address 0 a name in the linked file, and a call through a pointer
+        #  that holds 1 - a Thumb jump to 0 - was a call of that symbol there and a fault in an object, which has no such symbol)
 
     def _load_linked(self, f):
         dyn = f['e_type'] == 'ET_DYN'; lo = min([s['p_vaddr'] for s in f.iter_segments() if s['p_type'] == 'PT_LOAD'] or [0])
@@ -314,7 +317,7 @@ class Image:
             if st is None: continue
             for s in st.iter_symbols():
                 if s.name[:1] == '$' and s['st_shndx'] not in xsec: continue        # (a mapping symbol of a section that is no code - debug frames - says nothing about code)
-                self._sym(s.name, s['st_value'] + (bias if s['st_shndx'] != 'SHN_UNDEF' else 0), s['st_size'], s['st_info']['type'], s['st_info']['bind'], s['st_shndx'] != 'SHN_UNDEF')
+                self._sym(s.name, s['st_value'] + (bias if s['st_shndx'] not in ('SHN_UNDEF', 'SHN_ABS') else 0), s['st_size'], s['st_info']['type'], s['st_info']['bind'], s['st_shndx'] != 'SHN_UNDEF', s['st_shndx'] == 'SHN_ABS')
         self.patch = []                                 # (address, word) written over the image: GOT slots of calls that leave the file
         nx = [(max([a + s for a, s, _, _, _ in self.segs] + [0]) + 0xffff) & ~0xffff]
         def slot(name, data=False):
@@ -1160,7 +1163,7 @@ class Cpu:
                 for lo, hi in img.tramp:
                     if lo <= pc < hi: fr = (lo, hi); break
             if fr is None:
-                nm = img.names.get(pc)
+                nm = img.names.get(pc) if pc >= 0x1000 else None      # (the first page is no code in either kind of file: a jump there is a call through a null pointer, whatever symbol has that number)
                 if nm is not None and nm != self.fn and nm in img.funcs and img.funcs[nm][1] and ((self.follow and (nm in self.follow or norm_name(nm) in self.follow or ('*' in self.follow and nm not in img.ext) or any(x in self.follow for x in src_names(nm)))) or (clone_of(nm) != clone_of(self.fn) and norm_name(nm) == norm_name(self.fn) and 'part' in clone_of(nm)) or '.cold' in nm and norm_name(nm) == norm_name(self.fn)):
                     a, sz, t = img.funcs[nm]; self.ranges.append((a, a + sz)); self.sweep(a, a + sz, t); fr = (a, a + sz)
             if fr is None:

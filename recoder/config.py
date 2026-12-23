@@ -10,15 +10,25 @@ entry) and the values of the [vars] table (a [vars] value can be overridden per 
   [toolchain.<name>]  kind = docker | wine | local | script, cc, cxx, c_flags, cxx_flags, image, note, caps ...
   [template.<name>]   shared values that targets and build units inherit with `template = "<name>"`
   [target.<name>]     target of single-CU compilation and scoring (search adapter)
+                      env = { NAME = "value" }: more environment for its full builds; `{root}` (the directory the build runs in -
+                      the copy) and `{out}` are filled in as in build.env - a build script that takes its source directory
+                      from a variable must get `{root}` there, else the gate builds the current sources (BUILD BLIND)
+                      build_files = ["build.sh"]: files of the target directory outside its sources that `recoder apply-patch`
+                      may write through the gate (the build script - a link line); none by default
   [unit.<name>]       unit of the full build / SHA report (status)
   [families]  crossport groups          [[rule]]  rules for the skill documents
+  [crossport] evidence, evidence_mark, evidence_words (comments that cite the original of the source variant - crossport.evidence_cfg);
+              alias = [["name", "other name"], ...]: groups of names one function carries in different variants - crossport
+              pairs a function of the destination with the function of the source that is in its group (crossport.alias_map)
   [probe] [diag] [provenance] [tests] [scrub] [knowledge]
   [exec] and [[exec.func]]   settings and per-function drivers of `recoder exec` (read by execcmp.options from the raw table);
               bool_returns = false: a call out whose callee is declared to return bool gets any value of the world, not 0 / 1 only;
               bool_protos = [globs]: more files to read such declarations from (besides `protos` and the sources of the unit)
   [wait]      limit = seconds one `recoder wait` takes at most (it then ends with exit code 3 and is called again; cli.wait_limit);
               mine = true: `recoder wait <word>` / --any look at the commands of this session only - the ones with the same
-              RECODER_CONTAINER_PREFIX in their environment (cli.wait_mine; --all on the command line looks at every one)
+              RECODER_CONTAINER_PREFIX in their environment (cli.wait_mine; --all on the command line looks at every one);
+              words = false: `recoder wait <word>` is an error with the usage - processes are waited for by number only
+              (--pid; cli.wait_words, RECODER_WAIT_WORDS overrides)
 The keys are described in docs/ko/config.md (Korean) and README.md."""
 import os, re, fnmatch, tomllib
 
@@ -184,6 +194,13 @@ class Config:
         T['build'] = dict(cmd=list(b.get('cmd', ['sh', '{root}/build.sh'])), env=dict(b.get('env', {'OUT': '{out}'})), cwd=b.get('cwd'), out=b.get('out', 'abs'))
         T.setdefault('aux', [])
         T.setdefault('line_defsym', [])
+        # build_files: files of the target directory outside its sources that `recoder apply-patch` may write through the gate
+        # (the build script: a link line) - paths relative to the target directory; none unless the configuration names them
+        bf = T.get('build_files') or ()
+        if isinstance(bf, str): bf = (bf,)
+        for x in bf:
+            if os.path.isabs(x) or '..' in x.replace('\\', '/').split('/'): raise ConfigError('configuration: [target.%s] build_files: %r is not a path below the target directory' % (n, x))
+        T['build_files'] = tuple(os.path.normpath(x).replace('\\', '/') for x in bf)
         return T
 
     def _unit(self, n, d, S):

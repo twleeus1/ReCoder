@@ -82,6 +82,46 @@ def gen_one(t, srcpath, dstpath, name):
         shutil.copyfile(srcpath, dstpath); return None
     return _linepad.generate(TARGETS[t]['linepad'](n), srcpath, dstpath)
 
+def pin_directives(t, F):
+    """The directive pins of edited source texts ({file: text}; `@#N`: count the next line as N, `@#`: back to the lines of
+    the generated file - tools.linepad.directives) turned into `#line` directives, each .src with the line generator method
+    of its file -> ({file: text}, None) - the same dict when no text uses them - or (None, why they do not fit)."""
+    if not any(f.endswith('.src') and _linepad.has_directive_pins(s) for f, s in F.items()): return F, None
+    G = dict(F)
+    for f, s in F.items():
+        if not f.endswith('.src') or not _linepad.has_directive_pins(s): continue
+        try: G[f] = _linepad.directives(TARGETS[t]['linepad'](gen_name(t, f)), s, f)
+        except (_linepad.LinepadError, ValueError, IndexError) as e: return None, 'directive pins of %s: %s' % (f, str(e) or type(e).__name__)
+    return G, None
+
+PIN_HINT = ' - a pin `@N` is a line of the generated file and cannot go back; to count a block that stands later in the file as earlier lines write `@#N` in front of it (a `#line N` is generated) and `@#` behind it, or let the next pin return (docs: variants, directive pins)'
+def pin_hint(err):
+    """PIN_HINT when a generator message says that a pin lies behind the line the text has reached, else ''."""
+    return PIN_HINT if ('unreachable (already' in err or 'already passed' in err) else ''
+
+def target_key(name):
+    """A search target by what it may be called -> its name in the configuration, or None: the name itself, the label of the
+    build unit of that name, the file name of its original or of its product (`prog.exe` for the target `prog`) - also
+    without regard to case. A name that fits several targets is none of them."""
+    if name in TARGETS: return name
+    if not isinstance(name, str) or not name: return None
+    low = name.lower(); hit = []
+    lab = {u['name']: str(u.get('label', '')).lower() for u in getattr(C, 'units', ()) or ()}
+    for t, T in TARGETS.items():
+        names = {t.lower(), lab.get(t, ''), os.path.basename(T.get('orig') or '').lower(), os.path.basename(str(T.get('product') or '')).lower()} - {''}
+        if low in names: hit.append(t)
+    return hit[0] if len(hit) == 1 else None
+
+def unit_key(name):
+    """A build unit by what it may be called -> its name, or None: the name, its label, the file name of its original - also
+    without regard to case; a name that fits several units is none of them."""
+    us = list(getattr(C, 'units', ()) or ())
+    if any(u['name'] == name for u in us): return name
+    if not isinstance(name, str) or not name: return None
+    low = name.lower()
+    hit = [u['name'] for u in us if low in {u['name'].lower(), str(u.get('label', '')).lower()} | {os.path.basename(o).lower() for o, p in u['prod']}]
+    return hit[0] if len(hit) == 1 else None
+
 def line_map(t, f, lines, method=None):
     """The line numbers of source file f (name in src) of target t whose text is lines -> srctext.LineMap: for every line its number in
     the generated file and the (file, line) the compiler counts. A .src goes through the line generator of the target itself (the
@@ -181,6 +221,25 @@ def line_dist(A, B):
     import difflib
     return sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes() if tag != 'equal')
 
+PLACES_MAX = 80
+def row_places(A, B):
+    """Two row lists of one function whose code is the same (linetable.fmt: offset:[file:]line[/dN][!]; A the original's, B the
+    rebuild's), place by place -> dict(n = rows that differ place by place (line_dist), pairs = [[row of the original | '', row of
+    the rebuild | '']] the stretches that differ, aligned - at most PLACES_MAX). A table with the rows of the original, each as
+    often, can still have them at other offsets: the multiset measure says 0 and this names the offsets."""
+    import difflib
+    out = []; n = 0
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes():
+        if tag == 'equal': continue
+        k = max(i2 - i1, j2 - j1); n += k
+        out += [[A[i1 + d] if i1 + d < i2 else '', B[j1 + d] if j1 + d < j2 else ''] for d in range(k)]
+    return dict(n=n, pairs=out[:PLACES_MAX])
+
+def place_text(p, show=12):
+    """row_places as text: `+0x1a 1234 | +0x1e 1234; +0x1e 1240/d1 | -` (offset and row of the original | of the rebuild)."""
+    one = lambda x: '-' if not x else '+%#x %s' % (int(x.split(':', 1)[0]), x.split(':', 1)[1])
+    return '; '.join('%s | %s' % (one(a), one(b)) for a, b in p['pairs'][:show]) + (' ... (+%d)' % (p['n'] - show) if p['n'] > show else '')
+
 def row_bag(L):
     """The rows of a function (linetable.fmt: offset:[file:]line[/d<discriminator>][!]) without their offsets, as a multiset
     {'[file:]line[/dN][!]': how many}. The offsets follow the code; which rows there are, and how many of each, follows the source
@@ -214,13 +273,14 @@ def _linestate(t, o, ok, pairs=None, named=(), dist=None, sig=None):
     sig (a dict, when given) receives for every paired function dict(n = its rows, dist = rows by which its row multiset differs from
            that of the original (bag_dist: line, discriminator and the `!` of a row that is no statement start, each row as often
            as it is there - finer than rows, which is a set of lines), dig = digest of its row list with the offsets, bag = the
-           multiset, obag = that of the original) - what the apply path compares before and after an edit for the functions the edit
-           does not touch (search.rows_state), and the row distance `recoder variants` shows."""
+           multiset, obag = that of the original[, places = row_places: the rows that stand at another offset, original against
+           rebuild - for a function of ok whose table differs]) - what the apply path compares before and after an edit for the
+           functions the edit does not touch (search.rows_state), and the row distance `recoder variants` shows."""
     from . import fcmp
     ds = tuple(TARGETS[t].get('line_defsym', ())); main = _line_main(t); thumb = feat(t, 'thumb_lines', False)
     Ro, Fo = _orig_lines(t); Ko = [r[0] for r in Ro]
     Rx = sorted(_lt.rows(o, ds), key=lambda r: r[0]); Fx = _lt.funcs(o, ds); Kx = [r[0] for r in Rx]
-    bad = []
+    bad = []; okset = set(ok)
     for f in ok:
         if f not in Fo or f not in Fx: continue
         A = _lt.fmt(Ro, Ko, *Fo[f], main=main); B = _lt.fmt(Rx, Kx, *Fx[f], main=main)
@@ -241,6 +301,7 @@ def _linestate(t, o, ok, pairs=None, named=(), dist=None, sig=None):
             A = _lt.fmt(Ro, Ko, a & ~1, s, main=main); B = _lt.fmt(Rx, Kx, Fx[f][0] & ~1, Fx[f][1], main=main)
             if thumb: A = [x for x in A if not x.startswith('%d:' % (s - 1))]; B = [x for x in B if not x.startswith('%d:' % (Fx[f][1] - 1))]
             bg = row_bag(B); ob = row_bag(A); sig[f] = dict(n=len(B), dist=bag_dist(ob, bg), dig=hashlib.sha1('\n'.join(B).encode()).hexdigest()[:10], bag=bg, obag=ob)
+            if f in okset and A != B: sig[f]['places'] = row_places(A, B)      # (the code matches: the offsets of the two tables are the same code - which row stands at which offset)
     return bad, rows
 
 _SCOPES = {}
@@ -264,6 +325,23 @@ def scope_state(t, o, r, named=()):
     want = named if named is True else {fcmp.nclone(x) for x in named}
     return ({f: _scopes.short(d) for f, d in sc['funcs'].items()},
             {f: _scopes.lines(d, head=False)[:_scopes.DETAIL] for f, d in sc['funcs'].items() if want is True or fcmp.nclone(f) in want})
+
+def line_funcs(t, o, r=None):
+    """The functions of a rebuilt .o whose code matches the original and whose line table differs from it row by row - the
+    `line` of apply-patch and of variants (score: linebad) - -> {function: [rows by which its row multiset - line, discriminator,
+    statement flag - differs from the original's (bag_dist: the `rows` of variants and of apply-patch), rows that differ place by
+    place with the offsets (line_dist; never 0 here: the same rows at other offsets differ too)]}; None for a target whose line
+    tables are not compared. r = the result of the comparer for the pair, when it is at hand."""
+    from . import fcmp
+    if not feat(t, 'lines'): return None
+    r = r or fcmp.compare_obj(orig(t), o); ok = []; pairs = {}
+    for x in r['funcs']:
+        if x['grade'] in ('missing', 'extra') or x.get('foreign'): continue
+        pairs[x['name']] = (x['oname'], x.get('oaddr'), x['osize'])
+        if not x['renum'] and x['grade'] in ('match', 'align'): ok.append(x['name'])
+    rel = fcmp.load(orig(t)).rel; dist = {}; sig = {}
+    bad, _ = _linestate(t, o, ok, {k: (on, None if rel else oa, osz) for k, (on, oa, osz) in pairs.items()}, (), dist, sig)
+    return {f: [(sig.get(f) or {}).get('dist', dist.get(f, 0)), dist.get(f, 0)] for f in bad}
 
 def fullname(names, short):
     """Turn a truncated name (prefix) back into the full symbol."""
@@ -317,15 +395,22 @@ def score(t, o, cu, fns=(), lines=True, rownames=None, rowsig=False):
         for fn, v in fcmp.difflines(orig(t), o, list(fns), res['fpick']).items(): res['fdiff'][fn] = v  # (orig, rec, diff lines)
     return res
 
-CODE_VERSION = 7        # form of code_state (part of the cache key of the results that carry it)
-def code_state(o):
+CODE_VERSION = 13       # form of code_state (part of the cache key of the results that carry it); 8: with the digest of the numbered symbol names (search.place_state numsig), 9: and those whose name is not that of the original (numnames), 10 - 12: the attributes of the entries of .debug_info (dies.state v5), the rows of a function place by place (rowbag places), 13: a compile result carries the digest of the whole object too (code_state obj=True)
+ORDER_VERSION = 2       # how the num of a target scored by function order is counted (tools.funcorder; part of the cache key of its compile results); 2: one symbol table, the copy below the FILE symbol of the object
+def code_state(o, obj=False):
     """What a relocatable object loads, as digests: dict(all = one digest over every section that is loaded (SHF_ALLOC: code, literal
     pools, data, read-only data, unwind tables - not the debug sections, not the symbol table) with its relocations, funcs = {function
     symbol: digest of its bytes and of the relocations inside it}). Two compiles of one CU with the same state have the same code: a
     change of the source that only moves line rows leaves it as it is. A relocation is taken with the name of its symbol (of a section
     symbol the name of the section), so a symbol that merely moves in the symbol table does not count.
     order = the function symbols in the order the compiler emitted them (by section, then by address: with -ffunction-sections the
-    order of the .text.* sections) - what the linker lays out, and what an edit in one function can change for another."""
+    order of the .text.* sections) - what the linker lays out, and what an edit in one function can change for another.
+    With obj=True also obj = one digest over the object as a whole: `all`, and the bytes of every section that is not loaded
+    - the line number programs, the frame entries, the range and location lists, the symbol table, the relocations - except
+    the sections that carry the directory the compiler ran in (OBJ_SKIP: `.debug_info`, `.debug_str` and what relocates
+    them), so that two compiles of the same source in two work directories still agree. An edit that leaves the code as it
+    is and moves line rows changes it: what search.build_seen holds a full build against when the code says nothing. (Asked
+    for, not part of the state itself: two objects with the same code have the same state whatever their debug sections say.)"""
     from . import fcmp
     O = fcmp.load(o); H = hashlib.sha1(); funcs = {}
     def rname(si):
@@ -344,7 +429,17 @@ def code_state(o):
         a = v & ~1; h = hashlib.sha1(O.sdata(sh)[a:a + sz]); h.update(repr([(off - a, ty, rn, ad) for off, ty, rn, ad in rel.get(sh, []) if a <= off < a + sz]).encode())
         funcs[n] = hashlib.sha1((funcs.get(n, '') + h.hexdigest()).encode()).hexdigest()[:12]      # (a name defined twice: both bodies)
         place.append((sh, a, n))
-    return dict(all=H.hexdigest()[:16], funcs=funcs, order=list(dict.fromkeys(n for _, _, n in sorted(place))))
+    out = dict(all=H.hexdigest()[:16], funcs=funcs, order=list(dict.fromkeys(n for _, _, n in sorted(place))))
+    if obj:
+        W = hashlib.sha1(H.digest())
+        for s in O.secs:
+            n = s.name; b = n[5:] if n.startswith('.rela.') else (n[4:] if n.startswith('.rel.') else n)
+            if (s['sh_flags'] & 2) or not s['sh_size'] or s['sh_type'] in ('SHT_NOBITS', 'SHT_NULL') or b in OBJ_SKIP: continue
+            W.update(('%s|%d|%s|' % (n, s['sh_size'], s['sh_type'])).encode()); W.update(s.data())
+        out['obj'] = W.hexdigest()[:16]
+    return out
+
+OBJ_SKIP = ('.debug_info', '.debug_str', '.debug_line_str', '.debug_types')       # sections of an object that carry the directory it was compiled in (DW_AT_comp_dir, directly or as a string offset): left out of the digest of the whole object (code_state obj)
 
 def fn_cu(t, fn):
     """Function -> CU from the functions table of the DB."""

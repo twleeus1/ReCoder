@@ -75,10 +75,11 @@ def evaluate(job):
     t, cu, mods, fns, extra, base = job[:6]; sem = len(job) > 6 and job[6] == 'lint'; cod = len(job) > 6 and job[6] == 'code'
     keep = job[7] if len(job) > 7 else None
     from . import fcmp
-    h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d' % fcmp.VERSION)   # a new comparer version invalidates the cache
+    nv = '|ord%d' % core.ORDER_VERSION if core.feat(t, 'numgap') == 'order' else ''     # (a target whose num is the function order: a result counted the old way is not taken)
+    h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d' % fcmp.VERSION + nv)   # a new comparer version invalidates the cache
     if sem:
-        from . import lint; h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|lint%d' % (fcmp.VERSION, lint.VERSION))
-    if cod: h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|code%d' % (fcmp.VERSION, core.CODE_VERSION))
+        from . import lint; h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|lint%d' % (fcmp.VERSION, lint.VERSION) + nv)
+    if cod: h = jhash(t, cu, mods, extra + '|' + ','.join(fns) + '|' + os.path.basename(base) + '|fcmp%d|code%d' % (fcmp.VERSION, core.CODE_VERSION) + nv)
     c = core.db().execute('select result from cache where hash=?', (h,)).fetchone()
     if c and not (keep and not kept_is(keep, h)):
         r = json.loads(c[0])
@@ -115,7 +116,7 @@ def evaluate(job):
                 try: r['lint'] = lint.state(core.orig(t), o)
                 except Exception as ex: r['lint_error'] = repr(ex)[:200]
             if cod:
-                r['code'] = core.code_state(o); r['linedist'] = s['linedist']; r.update(row_state(s, fns))
+                r['code'] = core.code_state(o, obj=True); r['linedist'] = s['linedist']; r.update(row_state(s, fns))      # (obj: the digest of the whole object - what build_seen asks where the code says nothing)
                 r.update(place_state(t, o, cu))                              # where things stand against the original: the order of the functions, of the entries of .debug_info
                 try:
                     from . import signs
@@ -146,8 +147,19 @@ def place_state(t, o, cu):
     dies = dies.state of the object against the unit of the original with its name: the entries directly below the unit of
            .debug_info that stand at another place - the abstract instances of inlined functions come in the order the compiler
            first inlines them, which changes with the order the early passes take the functions in - None without debug
-           information). What an edit in one function does to these shows in no function's bytes."""
-    out = dict(ordgap=None, dies=None)
+           information),
+    numsig = digest of the names of the numbered local symbols of the object (tools.numsyms.numbered) - two variants with the
+           same code and other numbers are not the same variant: `recoder variants` keeps them apart,
+    numnames = [numbered local symbols of the object whose name is not the original's, the first of them as `original -> object`]
+           (tools.numsyms.name_diff_obj; None: no FILE symbols to pair by) - a count the gap measure `num` does not have: every
+           number of a unit shifted alike leaves the gaps as they are).
+    What an edit in one function does to these shows in no function's bytes."""
+    out = dict(ordgap=None, dies=None, numsig=None, numnames=None)
+    try:                                                          # the numbered local symbols of the object by name (`CSWTCH.N`, static locals, clones), as a digest - and those whose name is not the original's
+        out['numsig'] = hashlib.sha1(repr(core._numsyms.numbered(o)).encode()).hexdigest()[:10]
+        nd = core._numsyms.name_diff_obj(core.orig(t), o)
+        if nd is not None: out['numnames'] = [len(nd), ['%s -> %s' % (a or '-', b or '-') for a, b in nd[:6]]]
+    except Exception: pass
     if core.feat(t, 'numgap') != 'order':
         try:
             from . import layout
@@ -162,14 +174,15 @@ def place_state(t, o, cu):
 def row_state(s, fns=()):
     """The rows of every function of a scored CU (core.score with rowsig=True) as a compile result keeps them -> dict(rowsig = {function:
     [rows, rows by which its row multiset (line, discriminator, statement flag) differs from the original's, digest of its row
-    list]}, rowbag = {function: dict(bag, missing[], surplus[])} for the functions fns - the multiset itself and, by name, the rows the
-    original has more of / fewer of). {} for a target without line tables."""
+    list]}, rowbag = {function: dict(bag, missing[], surplus[][, places])} for the functions fns - the multiset itself and, by name, the rows the
+    original has more of / fewer of; places (core.row_places) = for a function whose code matches the rows that stand at another
+    offset than in the original, original against rebuild). {} for a target without line tables."""
     from . import fcmp
     sg = s.get('rowsig')
     if sg is None: return {}
     want = {fcmp.nclone(x) for x in fns}
     return dict(rowsig={f: [v['n'], v['dist'], v['dig']] for f, v in sg.items()},
-                rowbag={f: dict(bag=v['bag'], missing=core.bag_less(v['obag'], v['bag']), surplus=core.bag_less(v['bag'], v['obag'])) for f, v in sg.items() if fcmp.nclone(f) in want})
+                rowbag={f: dict(dict(bag=v['bag'], missing=core.bag_less(v['obag'], v['bag']), surplus=core.bag_less(v['bag'], v['obag'])), **({'places': v['places']} if v.get('places') else {})) for f, v in sg.items() if fcmp.nclone(f) in want})
 
 DUMP_NAME = re.compile(r'\.\d{3}[tri]\.[\w-]+$')       # a dump file of GCC: <source>.<pass number><t | r | i>.<pass>
 
@@ -386,9 +399,17 @@ def scopes_delta(b, r):
     """What a candidate r does to the scope trees against the baseline b, per function
     -> dict(known, before / after = [functions whose tree differs from the original, entries that differ],
             worse / closer = [(function, entries before, entries after, kinds after)] for the functions that end farther from / closer
-            to the original, moved = functions with as many entries as before in another tree).
+            to the original, moved = functions with as many entries as before in another tree, blind = [(function, extents of the
+            baseline)] - the functions among `worse` whose sum of entries did not rise because their extents are no longer compared,
+            shown = [(function, extents of the candidate)] - the functions among `closer` whose sum did not fall because their
+            extents are compared now and were not).
+    Farther / closer is read from the tree first (call sites, blocks, declaration lines: scope_tree) and from the extents only
+    between two trees with as many entries there. The sum of all four alone (the rule before) reads two cases the wrong way
+    round, both because the extents are compared only where the tree agrees: a tree whose call sites come to differ loses
+    its extent count (5 -> 2: farther, the sum falls), and a tree whose call sites come to agree gets its extents compared
+    for the first time (2 -> 4: closer, the sum rises - the extents that differ were there before and were not counted).
     known is False (and the lists empty) when either result carries no trees."""
-    out = dict(known=False, before=[0, 0], after=[0, 0], worse=[], closer=[], moved=[])
+    out = dict(known=False, before=[0, 0], after=[0, 0], worse=[], closer=[], moved=[], blind=[], shown=[])
     sb, sr = b.get('scopes'), r.get('scopes')
     if sb is None or sr is None or 'funcs' not in r: return out
     out.update(known=True, before=[len(sb), sum(sum(v[:4]) for v in sb.values())], after=[len(sr), sum(sum(v[:4]) for v in sr.values())])
@@ -396,10 +417,27 @@ def scopes_delta(b, r):
     for fr in sorted(set(sr) | {link.get(f, f) for f in sb}):
         fb = back.get(fr, fr); x = sb.get(fb); y = sr.get(fr); nx = sum(x[:4]) if x else 0; ny = sum(y[:4]) if y else 0
         if fb not in (b.get('funcs') or {}) or fr not in r['funcs']: continue          # a function one side alone has: nothing to compare
-        if ny > nx: out['worse'].append((fr, nx, ny, y[4]))
-        elif ny < nx: out['closer'].append((fr, nx, ny, y[4] if y else []))
+        # The extents of a tree are compared only where its call sites and blocks agree (scopes.diff): a tree whose call sites
+        # come to differ loses its extent count, and the sum falls although nothing got better. So the tree itself - call
+        # sites, blocks, declaration lines - is read first, the extents only between two trees that agree in it.
+        tx, ty = scope_tree(x), scope_tree(y)
+        if ty > tx or (ty == tx and ny > nx): out['worse'].append((fr, nx, ny, y[4]))
+        elif ty < tx or ny < nx: out['closer'].append((fr, nx, ny, y[4] if y else []))
         elif x and y and x[5] != y[5]: out['moved'].append(fr)
+        if ty > tx and ny <= nx and x and x[2]: out['blind'].append((fr, x[2]))        # (fewer entries in the sum, by the extents that are no longer compared)
+        if ty < tx and ny >= nx and y and y[2]: out['shown'].append((fr, y[2]))        # (no fewer entries in the sum, by the extents that are compared now)
     return out
+
+def scope_tree(v):
+    """The entries of a scope tree (its short form [calls, blocks, extents, decls, ...]) that differ in the tree itself: call
+    sites, lexical blocks, declaration lines - without the extents, which are compared only where these agree."""
+    return (v[0] + v[1] + v[3]) if v else 0
+
+def scopes_blind(b, r):
+    """The functions of a candidate r whose scope tree comes to differ from the original in its call sites or blocks while the
+    baseline b differed in extents only: their extents are not compared any more, so the count of entries falls without a
+    gain -> [(function, extents of the baseline)]."""
+    return scopes_delta(b, r)['blind']
 
 def scopes_text(sd, r=None, n=3):
     """scopes_delta -> one line naming the functions whose scope tree ends farther from the original (the first n), with the first line
@@ -692,7 +730,8 @@ def fullbuild(t, root, lint=False, score=True, keep=None):
     loaded sections) - what the apply path holds an edit to (layout.compare) - and res['num'] = {CU: num} (the parts of numgap).
     res['order'] = the functions of the linked file that stand at another place among the others than in the original (link_order),
     res['dies'] = the entries of its .debug_info that do (link_dies: dies.state - the abstract instances of inlined functions, whose
-    order no size shows); None where the two cannot be compared.
+    order no size shows); None where the two cannot be compared. res['names'] = the numbered local symbols of its symbol table whose
+    name is not the original's (link_names).
     score=False: the link check alone - size, identical, layout, num / numgap; no function is compared (`recoder variants`).
     keep: a path the linked file is copied to before the output directory is removed (res['kept'] = the path; res['keep_error']
     when it could not be written) - the file `recoder exec <unit> --rebuilt <path> <function...>` runs."""
@@ -701,10 +740,10 @@ def fullbuild(t, root, lint=False, score=True, keep=None):
     fm = dict(root=root, out=bd if B['out'] == 'rel' else out)            # out='rel': a toolchain whose wrapper mounts only the current directory -> relative path
     cmd = [c.format(**fm) for c in B['cmd']]; env.update({k: v.format(**fm) for k, v in B['env'].items()})
     cwd = B['cwd'].format(**fm) if B.get('cwd') else None
-    env.update(TARGETS[t].get('env', {}))      # extra environment variables of the target (location of prebuilt libraries and the like)
+    env.update({k: str(x).replace('{root}', fm['root']).replace('{out}', fm['out']) for k, x in TARGETS[t].get('env', {}).items()})      # extra environment variables of the target (location of prebuilt libraries and the like; `{root}` = the directory the build runs in - the copy -, `{out}` as for build.env)
     r = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd, errors='replace', stdin=subprocess.DEVNULL)
     lib = out + '/' + core.product(t)
-    if not os.path.exists(lib): return dict(error=(r.stdout + r.stderr)[-400:])
+    if not os.path.exists(lib): return dict(error=(r.stdout + r.stderr)[-400:].strip() or 'the build command ended with exit code %s and left no product (%s); it printed nothing' % (r.returncode, core.product(t)))      # (never empty: the callers tell a failed build by this text)
     res = dict(size=os.path.getsize(lib), identical=open(lib, 'rb').read() == open(core.orig(t), 'rb').read(), cu={})
     if keep:
         e = keep_linked(lib, keep)
@@ -715,7 +754,12 @@ def fullbuild(t, root, lint=False, score=True, keep=None):
         try: layout.slim(res['layout'], layout.full(core.orig(t)))
         except Exception: pass
     except Exception as e: res['layout_error'] = repr(e)[:200]
-    res['order'] = link_order(t, lib); res['dies'] = link_dies(t, lib)
+    res['order'] = link_order(t, lib); res['dies'] = link_dies(t, lib); res['names'] = link_names(t, lib)
+    res['code_all'] = {}; res['obj_all'] = {}                    # per CU a digest of what its object loads, and one of the object as a whole - line rows, debug sections, symbol table - (core.code_state all / obj): what build_seen holds against the CU compiled alone - did this build compile the sources of the copy?
+    for cu in TARGETS[t]['cus']:
+        try: st = core.code_state(out + '/%s.o' % cu, obj=True) if os.path.exists(out + '/%s.o' % cu) else {}
+        except Exception: st = {}
+        res['code_all'][cu] = st.get('all'); res['obj_all'][cu] = st.get('obj')
     if not score:
         res['num'] = {}
         for cu in TARGETS[t]['cus']:
@@ -749,10 +793,22 @@ def fullbuild(t, root, lint=False, score=True, keep=None):
 
 def link_order(t, lib):
     """The order of the functions of a linked file of target t against the original's (layout.order) -> dict(funcs, moved = how
-    many stand at another place among the others, first = [dict(func, by)] the first of them) - None when it cannot be read."""
+    many stand at another place among the others, first = [dict(func, by)] the first of them, glue = how many stubs of the linker
+    - interworking stubs, veneers: layout.is_glue - stand at another place, glue_first = the first of them; they are counted apart,
+    no source moves them) - None when it cannot be read."""
     try:
         from . import layout
-        od = layout.order(core.orig(t), lib); return dict(funcs=od['funcs'], moved=len(od['moved']), first=od['moved'][:6])
+        od = layout.order(core.orig(t), lib); return dict(funcs=od['funcs'], moved=len(od['moved']), first=od['moved'][:6], glue=len(od.get('glue') or ()), glue_first=(od.get('glue') or [])[:4])
+    except Exception: return None
+
+def link_names(t, lib):
+    """The numbered local symbols of a linked file of target t whose name is not the original's (tools.numsyms.name_diff:
+    `CSWTCH.N`, static locals, clones, per FILE symbol) -> dict(n, differ, first = ['unit: name in the original -> name in the
+    rebuild']) - None when the files carry no FILE symbols."""
+    try:
+        nd = core._numsyms.name_diff(core.orig(t), lib)
+        if nd is None: return None
+        return dict(n=nd['n'], differ=nd['differ'], first=['%s: %s -> %s' % (cu, o or '-', r or '-') for cu, rows in nd['cus'].items() for o, r in rows][:8])
     except Exception: return None
 
 def link_dies(t, lib):
@@ -762,10 +818,12 @@ def link_dies(t, lib):
         return dies.state(core.orig(t), lib)
     except Exception: return None
 
-def verify_copy(t, F=None, lint=False, slot=0, score=True, keep=None):
+def verify_copy(t, F=None, lint=False, slot=0, score=True, keep=None, build=None):
     """Copy the target directory to a work directory (replacing src when asked) and run the full build.
     slot: which verify copy (0: the one every command shares; link checks that run side by side take one each - verify_1, ...);
-    score=False: the link check alone (fullbuild); keep: a path the linked file is left at (fullbuild)."""
+    score=False: the link check alone (fullbuild); keep: a path the linked file is left at (fullbuild).
+    build: {path below the target directory: text} - files outside the sources that are replaced in the copy as well (the
+    build script of an `apply-patch` that edits it: `build_files` of the target)."""
     from . import status
     sfx = '_%d' % slot if slot else ''
     V = SP + '/verify' + sfx; status.link_project_dirs(V)
@@ -779,14 +837,116 @@ def verify_copy(t, F=None, lint=False, slot=0, score=True, keep=None):
         if F:
             for f, s in F.items():
                 with open(core.srcroot(t, root) + '/' + f, 'w', errors='surrogateescape', newline='') as fh: fh.write(s)
+        for f, s in (build or {}).items():                        # (open for writing keeps the mode of the file: a script stays executable)
+            with open(root + '/' + f, 'w', errors='surrogateescape', newline='') as fh: fh.write(s)
         status.copy_aux(V, TARGETS[t].get('aux', ()))
         return fullbuild(t, root, lint=lint, score=score, keep=keep)
 
-LINK_KEYS = ('size', 'identical', 'layout', 'num', 'numgap', 'order', 'dies')
+LINK_KEYS = ('size', 'identical', 'layout', 'num', 'numgap', 'order', 'dies', 'names', 'code_all', 'obj_all')
+
+def seen_verdict(a0, a1, cb, cv, objs=None):
+    """Did a full build in a copy compile an edit? Per CU four digests of what its object loads (core.code_state 'all'):
+    a0 / a1 = the CU compiled alone by the toolchain of the configuration, from the current sources / with the edit;
+    cb / cv = its object in the full build (the build script, run in a copy) of the current sources / of the edit.
+    objs = the same four for the object as a whole (core.code_state 'obj': with the line rows, the debug sections, the symbol
+    table), (alone current, alone edit, build before, build after) - asked where the code says nothing: an edit that leaves
+    the code as it is and moves line rows is judged by them the same way ('seen' / 'other' / 'blind' / 'suspect').
+    -> {CU: verdict} for the CUs of a1:
+      'unchanged'  the edit does not change the code of the CU (a0 == a1) - nor, where objs gives all four, anything else
+                   of its object: nothing to see
+      'seen'       the full build made the code the edit makes (cv == a1)
+      'other'      the full build changed the object, to another code than the single compile makes: it saw an edit
+      'blind'      the two ways of compiling agree on the current sources (a0 == cb), the edit changes the code (a1 != a0),
+                   and the object of the full build is still that of the current sources (cv == cb): the build script did
+                   not compile the file of the copy - it reads sources from somewhere else
+      'suspect'    the same, but the two ways of compiling do not agree on the current sources either: not shown
+      'unknown'    a digest is missing"""
+    out = {}
+    for cu in a1:
+        x0, x1, y0, y1 = (a0 or {}).get(cu), a1.get(cu), (cb or {}).get(cu), (cv or {}).get(cu)
+        if None in (x0, x1, y0, y1): out[cu] = 'unknown'
+        elif x0 == x1:
+            p0, p1, q0, q1 = [(d or {}).get(cu) for d in (objs or (None,) * 4)]
+            if None in (p0, p1, q0, q1) or p0 == p1: out[cu] = 'unchanged'
+            elif q0 != q1: out[cu] = 'seen' if q1 == p1 else 'other'
+            else: out[cu] = 'blind' if p0 == q0 else 'suspect'
+        elif y1 == x1: out[cu] = 'seen'
+        elif y0 != y1: out[cu] = 'other'
+        else: out[cu] = 'blind' if x0 == y0 else 'suspect'
+    return out
+
+SEEN_CUS = 4           # how many CUs build_seen compiles alone for one edit (the CUs whose own source file the edit writes first)
+SEEN_WIDE = 16         # how many it compiles at most when none of those shows anything and the edit writes a file that is no CU's own (a header): on from there, one CU at a time, until the edit changes one
+
+def build_seen(t, mods, b, v, limit=SEEN_CUS, wide=SEEN_WIDE):
+    """The check behind every figure of the apply path: did the full build of the edit (v; b = that of the current sources,
+    both search.fullbuild results of a copy) compile the edited sources at all? A build script that reads its sources from
+    outside the directory it is run in - a path of the project written into it or into a script it calls, a variable for the
+    source directory that the build of the target does not set - builds the current sources twice: every function matches as
+    before, the linked file is the one of before (IDENTICAL, where the target is finished), and an edit that breaks a
+    function passes every gate. So the CUs the edit writes are compiled alone, the way `recoder variants` and `run` compile -
+    current sources and edit, search.evaluate - and held against the objects of the two full builds (seen_verdict): by
+    the digest of what the object loads and, where the edit leaves the code as it is, by the digest of the whole object
+    (line rows, debug sections - via[CU] = 'debug').
+    Which CUs: those whose own source file the edit writes, the first `limit` of them; an edit that writes a file that is
+    no CU's own (a header) goes on through the other CUs of the target. When none of the first `limit` shows anything
+    (every one `unchanged` or `unknown`) it goes on one CU at a time until one does - `wide` CUs at most.
+    -> dict(known (a CU was judged: seen / other / blind / suspect), cus = {CU: verdict}, blind = [CUs], suspect = [CUs],
+    seen = [CUs], via = {judged CU: 'code' | 'debug'}, errors = {CU: why it could not be compiled alone}, tried = CUs
+    compiled, left = CUs that could have been and were not (the bound `wide`),
+    unjudged = None, or why NO CU was judged although the edit writes files - nothing then says that the build compiled
+    them (the apply path says so: cli._seen_check): 'no-digests' (a full build carries no digests of its objects), 'unknown'
+    (a CU could not be compiled alone: errors), 'limit' (the edit changes none of the `wide` CUs compiled, `left` more
+    were not), 'unchanged' (compiled alone the edit changes no object it could change)."""
+    out = dict(known=False, cus={}, blind=[], suspect=[], seen=[], via={}, errors={}, tried=0, left=0, unjudged=None)
+    cb, cv = (b or {}).get('code_all'), (v or {}).get('code_all')
+    if not mods: return out
+    if not cb or not cv: out['unjudged'] = 'no-digests'; return out
+    T = TARGETS[t]; gen = {os.path.normpath(g): f for f, g in core.src_files(t)}; srcs = {gen.get(os.path.normpath(p)) for p in T['cus'].values()}
+    own = [cu for cu, p in T['cus'].items() if gen.get(os.path.normpath(p)) in mods]
+    cands = own + ([cu for cu in T['cus'] if cu not in own] if not own or any(f not in srcs for f in mods) else [])
+    base = core.base_dir(t); real = ('seen', 'other', 'blind', 'suspect'); objs = ({}, {}, (b or {}).get('obj_all') or {}, (v or {}).get('obj_all') or {})
+    for k, cu in enumerate(cands):
+        if k >= limit and (k >= wide or any(x in real for x in out['cus'].values())): break
+        a = [None, None]
+        for i, m in enumerate(({}, mods)):
+            try:
+                r = evaluate((t, cu, m, (), '', base, 'code'))[1]; c = r.get('code') or {}; a[i] = c.get('all'); objs[i][cu] = c.get('obj')
+                if a[i] is None: out['errors'].setdefault(cu, '%s: %s' % ('the edit' if i else 'the current sources', str(r.get('error') or 'no code state')[-160:]))
+            except Exception as e: out['errors'].setdefault(cu, ('%s: %r' % ('the edit' if i else 'the current sources', e))[:200])
+        out['cus'].update(seen_verdict({cu: a[0]}, {cu: a[1]}, cb, cv, objs)); out['tried'] += 1
+        if out['cus'][cu] in real: out['via'][cu] = 'code' if a[0] != a[1] else 'debug'
+    out['left'] = len(cands) - out['tried']; out['known'] = any(x in real for x in out['cus'].values())
+    for k in ('blind', 'suspect', 'seen'): out[k] = [cu for cu, x in out['cus'].items() if x == k]
+    if not out['known']: out['unjudged'] = 'unknown' if 'unknown' in out['cus'].values() else ('limit' if out['left'] else 'unchanged')
+    return out
+
+def build_sig(t):
+    """What the full build of target t is made with besides the sources, as one digest: the build command, its environment
+    and working directory as the configuration gives them (build = {cmd, env, cwd, out} and env of the target), and the
+    text of the files the build runs - `build_files` of the target, the scripts its command names in the target directory,
+    the scripts of other targets it calls (aux). Part of the cache key of a link check (link_key): a result made by another
+    script or with other settings - a build that was BUILD BLIND until the configuration gave it the copy - is not taken."""
+    T = TARGETS[t]; B = T.get('build') or {}
+    h = hashlib.sha1(json.dumps([list(B.get('cmd') or ()), sorted((str(k), str(x)) for k, x in (B.get('env') or {}).items()), B.get('cwd'), B.get('out'),
+                                 sorted((str(k), str(x)) for k, x in (T.get('env') or {}).items())]).encode())
+    files = {f: core.tdir(t) + '/' + f for f in T.get('build_files') or ()}
+    for c in B.get('cmd') or ():
+        n = os.path.basename(str(c).replace('{root}', '').replace('{out}', ''))
+        if n and os.path.isfile(core.tdir(t) + '/' + n): files.setdefault(n, core.tdir(t) + '/' + n)
+    for rel in T.get('aux') or (): files.setdefault('aux:' + rel, core.C.sources + '/' + rel)
+    for f in sorted(files):
+        h.update(('|%s|' % f).encode())
+        try:
+            with open(files[f], 'rb') as fh: h.update(hashlib.sha1(fh.read()).digest())
+        except OSError: h.update(b'-')
+    return h.hexdigest()[:12]
+
 def link_key(t, mods):
-    """Cache key of the link check of the current sources with the files of mods replaced."""
-    from . import layout
-    return jhash(t, '(link)', mods, 'link%d|%s' % (layout.VERSION, os.path.basename(core.base_dir(t))))
+    """Cache key of the link check of the current sources with the files of mods replaced: the sources, the form of what is
+    read from the linked file, and what the build is made with besides the sources (build_sig)."""
+    from . import layout, dies
+    return jhash(t, '(link)', mods, 'link%d|dies%d|%s|build%s' % (layout.VERSION, dies.VERSION, os.path.basename(core.base_dir(t)), build_sig(t)))
 
 def link_states(t, jobs, J=1, tick=None, keep=None):
     """The link check (verify_copy with score=False: the whole target built in a copy, the linked file read - layout.read) for each
@@ -885,16 +1045,17 @@ def scopes_state(b, v):
     """The scope trees of the debug information in two full builds (fullbuild results with lint=True): before b, after v
     -> None when either carries none (a target whose original has no debug information), else dict(before / after = [functions whose
     tree differs from the original, entries that differ], worse / closer = [dict(cu, func, before, after, kinds, detail[lines])] for
-    the functions that end farther from / closer to the original, moved = [dict(cu, func, n)] (as many entries, another tree))."""
+    the functions that end farther from / closer to the original (a closer one with shown = N when its entries did not fall
+    because N extents are compared now that were not - scopes_delta), moved = [dict(cu, func, n)] (as many entries, another tree))."""
     rb, rv = b.get('rows'), v.get('rows')
     if not rb or not rv or not any('scopes' in x for x in rb.values()) or not any('scopes' in x for x in rv.values()): return None
     out = dict(before=[0, 0], after=[0, 0], worse=[], closer=[], moved=[])
     for cu, x in rb.items():
         y = rv.get(cu)
         if not y or 'scopes' not in x or 'scopes' not in y: continue
-        sd = scopes_delta(x, y)
+        sd = scopes_delta(x, y); sh = dict(sd.get('shown') or ())
         for k in ('before', 'after'): out[k] = [out[k][0] + sd[k][0], out[k][1] + sd[k][1]]
-        for k in ('worse', 'closer'): out[k] += [dict(cu=cu, func=f, before=p, after=q, kinds=ks, detail=(y.get('scoped') or {}).get(f) or []) for f, p, q, ks in sd[k]]
+        for k in ('worse', 'closer'): out[k] += [dict(dict(cu=cu, func=f, before=p, after=q, kinds=ks, detail=(y.get('scoped') or {}).get(f) or []), **({'shown': sh[f]} if k == 'closer' and f in sh else {})) for f, p, q, ks in sd[k]]
         out['moved'] += [dict(cu=cu, func=f, n=sum(y['scopes'][f][:4])) for f in sd['moved']]
     return out
 

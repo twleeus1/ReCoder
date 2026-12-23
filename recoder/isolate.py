@@ -578,7 +578,7 @@ class Session:
     def __init__(self, t, fn, J=8, out=print, keep=None, level=None, refs=None, fresh=False, progress=None, stay=True):
         from . import variants as V
         self.fresh = fresh; self.progress = progress; self._nat = None; self.ex = None; self.stay = stay; self.kept = None; self.base_mods = {}       # base_mods: what the copy has in place of the sources even without a marker (plain_continues)
-        self.t0 = time.time(); self.ndone = 0; self.nhit = 0; self.csec = None; self.phase = 'starting'; self.cur = None; self.last_said = self.last_result = self.t0; self._beat = None; self._beat_stop = None      # (what the progress lines count over the whole run)
+        self.t0 = time.time(); self.ndone = 0; self.nhit = 0; self.csec = None; self.phase = 'starting'; self.cur = None; self.last_said = self.t_result = self.t0; self._beat = None; self._beat_stop = None      # (what the progress lines count over the whole run)
         if t not in core.TARGETS: raise SystemExit('no target %s (targets: %s)' % (t, ' '.join(core.TARGETS)))
         self.t = t; self.J = J; self.out = out; self.keep = keep; self.want_level = level; self.refs = refs       # refs: {CU: reference object} shared by the functions of one run (survey)
         self.fn = search.resolve(t, fn); self.base = core.base_dir(t)
@@ -631,7 +631,7 @@ class Session:
             what = '%s: %d/%d compile(s)%s' % (c['label'], n, N, '' if rest is None else ', about %s left' % _hms(rest))
         else: what = self.phase
         return '  [isolate %s] still running - %s; %d compile(s) done in all, %s elapsed, the last result %s ago%s' % (
-            self.res['name'], what, self.ndone, _hms(now - self.t0), _hms(now - self.last_result), ' (a compile takes about %.1f s here, -j %d)' % (self.csec, self.J) if self.csec else '')
+            self.res['name'], what, self.ndone, _hms(now - self.t0), _hms(now - self.t_result), ' (a compile takes about %.1f s here, -j %d)' % (self.csec, self.J) if self.csec else '')
 
     def eta(self, n):
         """Seconds n compiles take at the pace of this run (None before a compile was timed)."""
@@ -646,7 +646,7 @@ class Session:
         if not jobs: return []
         t0 = time.time(); st = dict(n=0, last=t0, said=False); left = collections.Counter(groups or ()); ng = len(left); gdone = [0]
         if getattr(self, 't0', None) is None:                # (a session that was not set up by __init__: the counters of the run start here)
-            self.t0 = t0; self.ndone = 0; self.nhit = 0; self.csec = None; self.last_said = self.last_result = t0
+            self.t0 = t0; self.ndone = 0; self.nhit = 0; self.csec = None; self.last_said = self.t_result = t0
         say = lambda line: Session.say(self, line)
         self.cur = cur = dict(label=label or getattr(self, 'phase', ''), n=0, N=len(jobs), t0=t0)
         if self.progress and label:
@@ -655,7 +655,7 @@ class Session:
                 say('  [isolate %s] %s: %d compile(s) to do%s, about %s at %.1f s a compile with -j %d (less for what the cache holds) - so far %d compile(s), %s elapsed' % (
                     self.res['name'], label, len(jobs), ' for %d branch(es)' % ng if groups else '', _hms(est), self.csec, self.J, self.ndone, _hms(t0 - self.t0)))
         def tick(i, r):
-            now = time.time(); st['n'] += 1; cur['n'] = st['n']; self.ndone += 1; self.last_result = now
+            now = time.time(); st['n'] += 1; cur['n'] = st['n']; self.ndone += 1; self.t_result = now
             if r is not None and r[1].get('cached'): st['hit'] = st.get('hit', 0) + 1; self.nhit += 1
             elif r is not None and 'error' not in r[1] and r[1].get('sec'): self.csec = r[1]['sec'] if self.csec is None else 0.8 * self.csec + 0.2 * r[1]['sec']      # (the pace: seconds of a compile that was made, smoothed)
             if groups:

@@ -673,6 +673,44 @@ def e22_a_callee_that_returns_bool():
     bl = emulib.bool_results(open(FX + '/bo.h').read()); assert bl == {'ready': {True}, 'level': {False}, 'note': {False}}, bl
     return ['gate: %d world(s) differ without the declaration, 0 with `bool ready(int)` (0 / 1 only), %d with bool_returns off; gate_level (int): %d' % (a['differ'], c['differ'], d['differ'])]
 
+@test
+def e23_coverage_and_the_instructions_an_edit_changes():
+    """The exec line of `apply-patch --exec` / `variants --exec`: per function the instructions the worlds ran of all (original and
+    rebuild), and whether the instructions the edit changes were among them - read from the two builds (fcmp.changed_in) and the
+    ranges of the rebuild no world reached (`unreached` of the result)."""
+    from .. import fcmp, cli, core, variants as V
+    x = _cmp('beh_o_arm.o', 'beh_r_arm.o', 'd_parse'); u = x['unreached']
+    assert set(u) == {'orig', 'rebuilt'} and all(lo <= hi for k in u for lo, hi in u[k]) and x['cov']['rebuilt'][0] + sum((hi - lo) // 4 + 1 for lo, hi in u['rebuilt']) == x['cov']['rebuilt'][1], (x['cov'], u)
+    c = fcmp.changed_in(FX + '/beh_o_arm.o', FX + '/beh_r_arm.o', 'd_parse'); s = fcmp.changed_in(FX + '/beh_o_arm.o', FX + '/beh_o_arm.o', 'd_parse')
+    assert c['changed'] and all(0 <= o < c['size'][1] for o in c['changed']) and s == dict(changed=[], gone=[], size=[c['size'][0]] * 2) and fcmp.changed_in(FX + '/beh_o_arm.o', FX + '/beh_r_arm.o', 'nosuch') is None, (c, s)
+    row = lambda **kw: dict(dict(name='d_parse', sym='d_parse', verdict='no difference', worlds=300, same=300, differ=0, cut=0, weak=False, cov=x['cov'], unreached=u['rebuilt']), **kw)
+    r = cli._edit_cover(FX + '/beh_o_arm.o', FX + '/beh_r_arm.o', [row()])[0]; e = r['edit']
+    assert 'unreached' not in r and e['changed'] == len(c['changed']) and e['reached'] + len(e['missed']) == e['changed'] and e['size'] == c['size'], e
+    miss = cli._edit_cover(FX + '/beh_o_arm.o', FX + '/beh_r_arm.o', [row(unreached=[[0, c['size'][1]]])])[0]['edit']        # no world reached any of it
+    assert miss['reached'] == 0 and miss['missed'][0] == '+0x%x' % c['changed'][0]
+    same = cli._edit_cover(FX + '/beh_o_arm.o', FX + '/beh_o_arm.o', [row()])[0]['edit']; assert same['changed'] == 0 and same['gone'] == 0
+    assert cli._edit_cover(None, FX + '/beh_r_arm.o', [row()])[0]['edit'] is None and cli._edit_cover(FX + '/beh_o_arm.o', FX + '/beh_r_arm.o', [row(sym='nosuch')])[0]['edit'] is None
+    pc = lambda v: '%d/%d (%d%%)' % (v[0], v[1], 100 * v[0] // v[1]); head = 'coverage (instructions run / all): d_parse original %s rebuilt %s' % (pc(x['cov']['orig']), pc(x['cov']['rebuilt']))
+    assert V.exec_cover([dict(row(), edit=same)]) == head + ', the edit changes no instruction of it' and V.exec_cover([dict(row(), edit=miss)]).startswith(head + ', the edit changes %d instruction(s): 0 reached - THE EDIT WAS NOT RUN' % miss['changed'])
+    assert V.exec_cover([dict(row(), edit=dict(changed=3, reached=2, missed=['+0x1c'], gone=0, size=[8, 8]))]) == head + ', the edit changes 3 instruction(s): 2 reached (not reached: +0x1c)' and V.exec_cover([dict(name='f', verdict='not run')]) == ''
+    line = V._fmt_exec(dict(funcs=[dict(row(), edit=miss, weak=True)])); assert line.startswith('exec: no difference in 1 function(s), 300 worlds; coverage (instructions run / all): d_parse original') and line.endswith('[weak coverage: d_parse]'), line
+    # the runs of `apply-patch --exec` and `variants --exec`: the run on a linked file keeps the ranges no world reached, and each function is
+    # handed to _edit_cover with the linked file of the current sources and that of the edit (the emulator stubbed with the result above)
+    keep = (X.main, core.orig, cli.resolve); ran = []
+    try:
+        def fake(a, out=print): ran.append(a.rebuilt); return dict(funcs=[dict(name='d_parse', func='d_parse', same=300, differ=0, worlds=300, cov=x['cov'], unreached=dict(orig=list(u['orig']), rebuilt=list(u['rebuilt'])))], differ=0, not_compared=0, not_run=0)
+        X.main = fake; core.orig = lambda t: FX + '/beh_o_arm.o'; cli.resolve = lambda t, f: f
+        xl = cli._exec_linked('t', FX + '/beh_r_arm.o', ['d_parse'])
+        assert xl['error'] is None and xl['funcs'][0]['unreached'] == u['rebuilt'] and xl['funcs'][0]['cov'] == x['cov'] and ran == [FX + '/beh_r_arm.o'], (xl, ran)
+        EXr = cli._edit_exec('t', {}, {}, 'd_parse', dict(kept=FX + '/beh_o_arm.o'), dict(kept=FX + '/beh_r_arm.o')); f = EXr['edit']['funcs'][0]
+        assert EXr['error'] is None and f['edit'] == e and 'unreached' not in f, EXr
+        res = dict(linked={'(base)': FX + '/beh_o_arm.o', 'v1': FX + '/beh_r_arm.o', 'v0': FX + '/beh_o_arm.o'}, watched=['d_parse'], base={}, variants=[dict(name='v1'), dict(name='v0'), dict(name='not linked')])
+        cli._variants_exec('t', res); ev = [r.get('exec') for r in res['variants']]
+        assert ev[0]['funcs'][0]['edit'] == e and ev[1]['funcs'][0]['edit']['changed'] == 0 and ev[2] is None and 'unreached' not in res['base']['exec']['funcs'][0] and 'unreached' not in ev[0]['funcs'][0], ev
+    finally: X.main, core.orig, cli.resolve = keep
+    g = fcmp.changed_in(FX + '/beh_o_arm.o', FX + '/beh_r_arm.o', 's_follow'); assert g['changed'] and g['gone'] and g['size'][0] > g['size'][1], g      # (instructions taken away: the place is told)
+    return ['d_parse: %d instruction(s) changed between the two builds, %d reached' % (e['changed'], e['reached'])]
+
 def run(verbose=False, out=print):
     if not emu.HAVE:
         out('       -- exec tests skipped: the Python packages capstone and pyelftools are not installed (pip install "recoder[exec]")'); return 0, 0

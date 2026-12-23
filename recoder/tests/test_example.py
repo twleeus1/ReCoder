@@ -205,6 +205,65 @@ def x4_forced_regression_is_reverted():
     d = demo.cli(p, 'apply-patch', 'demo', patch, '--force', '--strict'); assert d['exit'] != 0 and d['ok'] is False, d            # --strict has no --force
     os.unlink(patch)
 
+def x4b_build_script_through_the_gate():
+    """apply-patch takes an edit of the build script - a file outside the sources - when `build_files` of the target names it: the
+    same gate (full build in a copy before and after, link layout and SHA-256 of the linked file, backup, rebuild in place); without
+    the key it is refused with the key said, --strict refuses it, a script that does not build is a build error and nothing is written."""
+    import difflib
+    p = _p(); bs = p + '/src/demo/build.sh'; old = open(bs).read(); w = p + '/bedit'; os.makedirs(w + '/dir', exist_ok=True)
+    swap = old.replace('/out/util.o /out/codec.o /out/main.o', '/out/codec.o /out/util.o /out/main.o'); assert swap != old
+    open(w + '/build.sh', 'w').write(swap)
+    d = demo.cli(p, 'apply-patch', 'demo', w + '/build.sh', '--dry-run'); r = d['result']                       # not allowed by the configuration: said, with the key
+    assert r['applied'] is False and r['reason'] == 'build-file-not-allowed' and r['input'] == 'build.sh' and any('build_files = ["build.sh"] in [target.demo]' in l for l in r['text']), r
+    cfg = open(p + '/recoder.toml').read(); assert 'bakskip = ["_build", "_rcbuild"]' in cfg
+    open(p + '/recoder.toml', 'w').write(cfg.replace('bakskip = ["_build", "_rcbuild"]', 'bakskip = ["_build", "_rcbuild"]\nbuild_files = ["build.sh"]', 1))
+    d = demo.cli(p, 'apply-patch', 'demo', w + '/build.sh', '--dry-run'); r = d['result']                       # the link line with two objects in the other order: built, the linked file is another one, nothing written
+    assert r['reason'] == 'dry-run' and r['files'] == [] and r['build_files'] == ['build.sh'] and r['after']['match'] == r['before']['match'] and r['layout']['sha'][0] != r['layout']['sha'][1], r
+    assert any(l.startswith('changed build files (outside the sources') for l in r['text']) and any(l.strip().startswith('+$CC -nostdlib') for l in r['text']) and r['place']['order'][1] > r['place']['order'][0], r['text']
+    assert open(bs).read() == old and demo.src_state(p) == P['base']
+    d = demo.cli(p, 'apply-patch', 'demo', w + '/build.sh', '--dry-run', '--strict'); assert d['result']['reason'] == 'build-file-strict' and d['result']['build_files'] == ['build.sh'], d['result']
+    open(w + '/b.patch', 'w').write(''.join(difflib.unified_diff(old.splitlines(True), swap.splitlines(True), 'a/src/demo/build.sh', 'b/src/demo/build.sh')))      # a diff that names the file
+    d = demo.cli(p, 'apply-patch', 'demo', w + '/b.patch', '--dry-run'); assert d['result']['reason'] == 'dry-run' and d['result']['build_files'] == ['build.sh'], d['result']
+    note = old.replace('set -e\ncd ', '# a comment of the test\nset -e\ncd ', 1); assert note != old
+    open(w + '/dir/build.sh', 'w').write(note)                                                                # a directory of edited copies; a change that leaves the linked file as it is: applied, with a backup
+    d = demo.cli(p, 'apply-patch', 'demo', w + '/dir', '--note', 'build comment'); r = d['result']
+    assert r['applied'] is True and r['build_files'] == ['build.sh'] and r['layout']['sha'][0] == r['layout']['sha'][1] and open(bs).read() == note and open(r['backup'] + '/build.sh').read() == old and os.access(bs, os.R_OK), r
+    open(w + '/dir/build.sh', 'w').write(old.replace('set -e\ncd ', 'set -e\nexit 3\ncd ', 1))               # a script that does not build
+    d = demo.cli(p, 'apply-patch', 'demo', w + '/dir'); r = d['result']; assert r['applied'] is False and r['reason'] == 'build-error' and r['broken'] == 'edit' and open(bs).read() == note, r
+    d = demo.cli(p, 'apply-patch', 'demo', w + '/keep.sh', '--as', 'build.sh') if not open(w + '/keep.sh', 'w').write(old) is None else None      # back to the script of the example, by a copy under another name
+    assert d['result']['applied'] is True and open(bs).read() == old and demo.src_state(p) == P['base'], d['result']
+    shutil.rmtree(w, ignore_errors=True)
+
+def x4c_a_build_that_reads_other_sources_is_blind():
+    """A build script that compiles the sources of another directory than the one it is run in (here: the project's own, by an absolute
+    path) builds the current sources also in the copy the apply path builds an edit in: every figure would be that of before. The apply
+    path says BUILD BLIND and judges nothing - with --dry-run, without it, with --force; with the script as it was the same edit is
+    judged (the match count drops). An edit that leaves the code as it is and moves line rows is told the same way, by the object
+    as a whole; and an edit that changes no object at all - a comment - cannot show whether the build compiles the copy: that is
+    said (BUILD NOT CHECKED), and the edit is judged as it is."""
+    p = _p(); bs = p + '/src/demo/build.sh'; old = open(bs).read(); patch = p + '/blind.patch'; rows = p + '/blind_rows.patch'; note = p + '/blind_note.patch'
+    open(patch, 'w').write(demo.edit_patch(p, [('\tif (v < lo) return lo;', '\tif (v <= lo) return lo;')], 'util.c'))
+    open(rows, 'w').write(demo.edit_patch(p, [('\tint i;\n\n\tfor (i = 0; i < n; i++) {', '\tint i;\n\tfor (i = 0; i < n; i++) {')]))      # find_slot: the loop one line up - the same code, other line rows
+    open(note, 'w').write(demo.edit_patch(p, [('\tif (v < lo) return lo;', '\tif (v < lo) return lo;   /* as it was */')], 'util.c'))
+    blind = old.replace('cd "$(dirname "$0")"', 'cd "%s/src/demo"' % p); assert blind != old
+    try:
+        open(bs, 'w').write(blind)
+        d = demo.cli(p, 'apply-patch', 'demo', patch, '--dry-run'); r = d['result']
+        assert r['applied'] is False and r['reason'] == 'build-blind' and r['build_seen']['blind'] == ['util'] and d['exit'] == 7 and any(l.startswith('! BUILD BLIND:') for l in r['text']) and not any(l.startswith('now match') for l in r['text']), (d['exit'], r)
+        d = demo.cli(p, 'apply-patch', 'demo', patch, '--force'); r = d['result']
+        assert r['applied'] is False and r['reason'] == 'build-blind' and demo.src_state(p) == P['base'], r                # nothing is written, also with --force
+        d = demo.cli(p, 'apply-patch', 'demo', rows, '--dry-run'); r = d['result']; S = r['build_seen']                    # the code stays, the line rows move: blind all the same
+        assert r['reason'] == 'build-blind' and d['exit'] == 7 and S['blind'] == ['codec'] and S['via'] == {'codec': 'debug'} and any('changes what its object carries besides the code' in l for l in r['text']), (d['exit'], r)
+    finally: open(bs, 'w').write(old)
+    d = demo.cli(p, 'apply-patch', 'demo', rows, '--dry-run'); r = d['result']; S = r['build_seen']                         # ... and seen by the script of the example (the object of the full build is the one the CU compiled alone gives)
+    assert r['reason'] != 'build-blind' and S['cus'] == {'codec': 'seen'} and S['via'] == {'codec': 'debug'} and S['unjudged'] is None and S['warning'] == '' and d['exit'] == 0, r
+    d = demo.cli(p, 'apply-patch', 'demo', note, '--dry-run'); r = d['result']; S = r['build_seen']                         # a comment: no object changes - nothing shows that the build compiled the copy, and that is said
+    assert S['cus'] == {'util': 'unchanged'} and S['unjudged'] == 'unchanged' and S['warning'].startswith('BUILD NOT CHECKED: ') and any(l.startswith('warning: BUILD NOT CHECKED: ') for l in r['text']) and r['reason'] != 'build-blind' and d['exit'] == 0, r
+    os.unlink(rows); os.unlink(note)
+    d = demo.cli(p, 'apply-patch', 'demo', patch, '--dry-run'); r = d['result']                                             # the script of the example: the edit is seen, and judged
+    assert r['reason'] == 'match-decreased' and r['after']['match'] == r['before']['match'] - 1 and d['exit'] == 0, r
+    os.unlink(patch)
+
 def x5_run_finds_variants():
     """run: single_return makes find_slot match and cond_split makes pick_entry match (CU 2 -> 3 each, diff -> 0), judged better."""
     d = demo.cli(_p(), 'run', 'demo', 'find_slot', 'pick_entry'); c = {(x['func'], x['variant']): x for x in d['result']['candidates']}
@@ -235,7 +294,7 @@ def x8_identical_finish():
     """status --all at the end: SHA identical, 14 of 14 functions match, nothing missing / extra / renumbered; the generated source differs from the original source only in names."""
     p = _p(); d = demo.cli(p, 'status', '--all'); r = _row(d)
     zero = dict(calls=[0, 0], blocks=[0, 0], extents=[0, 0], decls=[0, 0])                 # (the original has debug information: the scope trees - inlined call sites, blocks - agree as well)
-    assert r['sha_ok'] == 1 and r['total'] == dict(match=14, align=0, diff=0, missing=0, renum=0, foreign=0, extra=0, scopes=zero, dies=0) and r['scopes'] == [] and d['result']['sha_ok'] == 1, r      # (dies: the entries of .debug_info stand in the order of the original)
+    assert r['sha_ok'] == 1 and r['total'] == dict(match=14, align=0, diff=0, missing=0, renum=0, foreign=0, extra=0, scopes=zero, dies=0, attrs=0) and r['scopes'] == [] and d['result']['sha_ok'] == 1, r      # (dies: the entries of .debug_info stand in the order of the original; attrs: their attributes are the original's)
     h = lambda f: hashlib.sha256(open(f, 'rb').read()).hexdigest()
     built = p + '/.recoder/work/status/src/demo/_build/demo.elf'; assert h(built) == h(p + '/orig/demo.elf') == h(demo.fix('demo.elf'))
     d = demo.cli(p, 'lint', 'demo'); assert d['result']['findings'] == [], d['result']['findings']
@@ -314,7 +373,7 @@ def x3g_why_and_isolate():
     d = demo.cli(p, 'isolate', 'demo', 'no_such_function'); assert d['exit'] == 1, d
     assert demo.src_state(p) == P['base'] and not [x for x in os.listdir(p + '/.recoder/work/search/work/demo') if x.startswith(('iso_', 'isow_', 'isoref_'))], os.listdir(p + '/.recoder/work/search/work/demo')
 
-TESTS = [x1_env_verify, x2_status_baseline, x3_scan_todo_lint, x3b_candidate_semantic_state, x3c_candidate_line_rows, x3d_variants, x3e_variants_rows_keep_and_cmp_names, x3f_type_variants, x3g_why_and_isolate, x4_forced_regression_is_reverted, x5_run_finds_variants, x6_apply_variants, x7_patches_to_identical, x8_identical_finish]
+TESTS = [x1_env_verify, x2_status_baseline, x3_scan_todo_lint, x3b_candidate_semantic_state, x3c_candidate_line_rows, x3d_variants, x3e_variants_rows_keep_and_cmp_names, x3f_type_variants, x3g_why_and_isolate, x4_forced_regression_is_reverted, x4b_build_script_through_the_gate, x4c_a_build_that_reads_other_sources_is_blind, x5_run_finds_variants, x6_apply_variants, x7_patches_to_identical, x8_identical_finish]
 
 def run(verbose=False, out=print, toolchain=True):
     if not demo.example_dir():

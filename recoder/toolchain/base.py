@@ -1,5 +1,5 @@
 """Shared part of the toolchain plug-ins: the registry and the assembly of the compile command."""
-import os, re
+import os, re, time, shutil
 from .. import exc_text
 
 REG = {}
@@ -28,6 +28,15 @@ def _proper(src):
         _PROPER.clear()
         with open(src, 'rb') as f: _PROPER[k] = f.read()
     return _PROPER[k]
+
+def save_temps(extra):
+    """The extra options of a compile -> (the options as the compiler gets them, are the temporary files of the driver wanted).
+    `-save-temps=obj` is handed on as plain `-save-temps`: with an output path that is relative (`-o out/x.o`) GCC 4.6 looks for
+    the dump files of the same compile in `out/out/` and the compile fails ("could not open dump file"). The files are moved
+    next to the object afterwards (Toolchain.move_temps), which is what the option asks for."""
+    toks = (extra or '').split(); want = any(x == '-save-temps' or x.startswith('-save-temps=') for x in toks)
+    if not want: return extra, False
+    return ' '.join('-save-temps' if (x == '-save-temps' or x.startswith('-save-temps=')) else x for x in toks), True
 
 class Toolchain:
     kind = 'abstract'
@@ -182,12 +191,26 @@ class Toolchain:
         except Exception as e:                           # (the message of an error this step raises itself; of anything else the class and the place - str() of a KeyError is a bare value, of an assert nothing)
             from ..tools import expectpatch
             return None, 'expect-patch: %s' % (str(e) if isinstance(e, (OSError, expectpatch.ExpectPatchError)) and str(e).strip() else exc_text(e))
+        extra, temps = save_temps(extra); t0 = time.time()
         r = self.run(T, w, self.command(T, cu, extra))
+        if temps: self.move_temps(T, w, cu, t0)
         self.last_output = (getattr(r, 'stdout', '') or '') + (getattr(r, 'stderr', '') or '')        # (what the compiler said in the last compile of this process: kept with the object by `recoder variants --keep`)
         if r.returncode or not os.path.exists(o):
             err = r.stderr or ''
             return None, ' / '.join([l for l in err.splitlines() if 'error' in l][:2])[:300] or err.strip()[-300:] or 'compile fail rc=%s (no compiler output)' % r.returncode
         return o, None
+
+    def move_temps(self, T, w, cu, since):
+        """-save-temps: the files the driver keeps - <source>.s, .i, .ii - are written where the compiler runs (the work
+        directory); they are moved next to the object as out/<CU>.s ..., the place `-save-temps=obj` names, so that whoever
+        keeps what a compile made (`recoder variants --keep`) finds them with the dump files. -> the files moved."""
+        stem = os.path.splitext(os.path.basename(self.src_path(T, cu)))[0]; out = []
+        for ext in ('.s', '.i', '.ii'):
+            p = '%s/%s%s' % (w, stem, ext)
+            try:
+                if os.path.isfile(p) and not os.path.islink(p) and os.stat(p).st_mtime >= since - 2: shutil.move(p, '%s/out/%s%s' % (w, cu, ext)); out.append(cu + ext)
+            except OSError: pass
+        return out
 
     def describe(self):
         return dict(name=self.name, kind=self.kind, cc=self.cc, cxx=self.cxx, note=self.note)

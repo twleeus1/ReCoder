@@ -181,7 +181,33 @@ def grade(t, origf, prodrel, root=None):
         if sc is not None and sc['total'] is None: sc = None
     funcs = [(x.get('cuname') or x.get('_cu') or '', x['name'], 'foreign' if x.get('foreign') else ('renum' if x['renum'] else x['grade']), x.get('osize'), x.get('rsize')) for x in rows]
     funcs += [('(target)', n, 'missing', None, None) for n in (ms if (t.get('objs') and not O.rel and not getattr(O, '_cu_dwarf', False)) else [])]
-    return dict(total=tot, cu=cu, unver=unver, bad=bad, funcs=funcs, scopes=sc, num=unit_num(t, origf, res))
+    return dict(total=tot, cu=cu, unver=unver, bad=bad, funcs=funcs, scopes=sc, num=unit_num(t, origf, res), line=unit_lines(t, origf, res))
+
+def unit_lines(t, origf, res):
+    """The `line` of a unit, as the apply path counts it (core.line_funcs per CU: the functions whose code matches the original
+    and whose line table differs from it row by row) -> {CU: {function: [rows that differ as a multiset - the `rows` of variants
+    and apply-patch -, rows that differ place by place]}} for the CUs of the search target of
+    the same name and original; None when the unit is no such target or its line tables are not compared. res = [(CU, object,
+    result of the comparer)]."""
+    T = core.TARGETS.get(t['name'])
+    if not T or not t.get('objs') or os.path.basename(T['orig']) != os.path.basename(origf) or not core.feat(t['name'], 'lines'): return None
+    out = {}
+    for name, o, r in res:
+        if name not in T['cus']: continue
+        try: out[name] = core.line_funcs(t['name'], o, r) or {}
+        except Exception as e: out[name] = None
+    return out
+
+def line_text(ln, show=5):
+    """unit_lines in one clause: `line 2 over 9 CU(s), 5 row(s) differ (main: draw 3, ...)` - the count is the `line`
+    of apply-patch, the rows those of its row measure (line, discriminator, statement flag as a multiset: what `variants`
+    shows as `rows N`); a function with the rows of the original at other offsets reads `0 (... at other places: N)`.
+    show: how many functions are named (None: all of them - `status -v`)."""
+    if ln is None: return ''
+    parts = [(cu, f, n if isinstance(n, (list, tuple)) else [n, n]) for cu, d in ln.items() for f, n in (d or {}).items()]; err = [cu for cu, d in ln.items() if d is None]
+    one = lambda n: '%d' % n[0] if n[0] else '0 (the rows of the original at other places: %d)' % n[1]
+    return 'line %d over %d CU(s)%s%s' % (len(parts), len(ln), ', %d row(s) differ (%s%s)' % (sum(n[0] for _, _, n in parts), ', '.join('%s: %s %s' % (cu, core.base_name(f)[:40], one(n)) for cu, f, n in (parts if show is None else parts[:show])), ' ...' if (show is not None and len(parts) > show) else '') if parts else '',
+                                         '; not read: %s' % ', '.join(err) if err else '')
 
 def unit_num(t, origf, res):
     """The `num` of a unit, as the apply path counts it (search.fullbuild: core._numgap per CU - the numbered symbols whose gap
@@ -200,10 +226,12 @@ def link_info(orig, prod, identical=False, objs=None):
     """The linked file of a unit against the original (layout.py) -> dict(sha, orig_sha, size, identical, rows = the figures of
     layout.compare without a build before (`.text`, LOAD segments, size of the file), sections = other loaded sections whose size
     is not the original's, order = dict(funcs, moved (functions out of place), first[names with their shift], only_orig,
-    only_rebuilt), unwind = layout.unwind (ARM unwind tables, entry by entry) | None, m / o = {figure: value} of the rebuild / the
+    only_rebuilt, glue = stubs of the linker out of place - counted apart from the functions: no source moves them -, glue_first), unwind = layout.unwind (ARM unwind tables, entry by entry) | None, m / o = {figure: value} of the rebuild / the
     original - kept in the record so that the next status can say what moved away, dies = dies.state: the entries of
     .debug_info that do not stand at the place of the original, per compilation unit - the abstract instances of inlined
-    functions among them, whose order no size and no function shows | None: no debug information). A file that is the original:
+    functions among them, whose order no size and no function shows | None: no debug information, names = numsyms.name_diff:
+    the numbered local symbols - `CSWTCH.N`, static locals, clones - whose name is not the original's, per FILE symbol; what
+    `num` does not see for a target scored by function order, nor when every number of a unit is shifted alike). A file that is the original:
     only the digests and the figures. objs: the objects the file was linked from - a function of order.first then carries
     `cu`, the object that defines it (layout.owners: a local function that several units define under one name is told apart)."""
     from . import layout, dies
@@ -211,7 +239,7 @@ def link_info(orig, prod, identical=False, objs=None):
     out = dict(sha=R['sha'], orig_sha=O['sha'], size=R['size'], identical=R['sha'] == O['sha'], rows=c['rows'], sections=c['sections'][:12], m=layout.measures(R), o=layout.measures(O), order=None, unwind=None, dies=None)
     if out['identical'] or not R.get('elf') or not O.get('elf'): return out
     try:
-        od = layout.order(orig, prod); out['order'] = dict(funcs=od['funcs'], moved=len(od['moved']), first=od['moved'][:8], only_orig=od['only_orig'], only_rebuilt=od['only_rebuilt'])
+        od = layout.order(orig, prod); out['order'] = dict(funcs=od['funcs'], moved=len(od['moved']), first=od['moved'][:8], only_orig=od['only_orig'], only_rebuilt=od['only_rebuilt'], glue=len(od.get('glue') or ()), glue_first=(od.get('glue') or [])[:6])
         if od['moved'] and objs:
             own = layout.owners(prod, objs)
             for m in out['order']['first']:
@@ -220,10 +248,37 @@ def link_info(orig, prod, identical=False, objs=None):
     try: out['dies'] = dies.state(orig, prod)
     except Exception as e: out['dies_error'] = repr(e)[:160]
     try:
+        from .tools import numsyms
+        nd = numsyms.name_diff(orig, prod)
+        if nd is not None: out['names'] = dict(n=nd['n'], differ=nd['differ'], cus={cu: rows[:12] for cu, rows in list(nd['cus'].items())[:12]})
+    except Exception as e: out['names_error'] = repr(e)[:160]
+    try:
         u = layout.unwind(orig, prod)
         if u is not None: out['unwind'] = dict(u, differ=u['differ'][:40])
     except Exception as e: out['unwind_error'] = repr(e)[:160]
+    try:                                                          # where the bytes differ, section by section, and what kind of difference it is - what the grades of the functions do not say (secdiff.py)
+        from . import secdiff
+        w = secdiff.diff(orig, prod)
+        if w is not None: out['why'] = w
+    except Exception as e: out['why_error'] = repr(e)[:160]
     return out
+
+WHY_FEW = 3            # `status` says where the bytes of a unit differ (one line) when at most this many of its functions do not match
+
+def why_lines(rows, few=WHY_FEW):
+    """The default output of `status`: one line per unit whose linked file is not the original while (nearly) every function
+    matches - the sections whose bytes differ with the first difference, and the kind of difference the function grades do not
+    show: the strings of `.rodata` in another order (with the function that references the string that moved), the stubs of
+    the linker in another order, the build-id (secdiff.summary). -> text lines."""
+    from . import secdiff
+    L = []
+    for key, label, done, cur, prev, note in rows:
+        lk = cur.get('link') or {}; c = cur.get('total') or {}
+        if not cur.get('built') or cur.get('sha_ok') or not lk.get('why'): continue
+        bad = sum(c.get(k, 0) or 0 for k in ('align', 'diff', 'missing', 'renum'))
+        if bad > few: continue
+        L.append('  %-20s %s, sha256 differs - %s' % (label, 'every function matches' if not bad else '%d function(s) do not match' % bad, secdiff.summary(lk['why'])))
+    return L
 
 def _has_dwarf(path):
     from . import dies
@@ -232,8 +287,10 @@ def _has_dwarf(path):
 def link_lines(rows):
     """`status -v`: the linked file of each unit - SHA-256 next to the original's, the layout figures (`=`: the original's), the
     order of its functions (each function out of place with the CU that defines it), the entries of .debug_info out of place,
-    the unwind tables, and the num of the unit as apply-patch counts it -> text lines."""
+    the unwind tables, the num of the unit as apply-patch counts it, its `line` (functions whose code matches and whose line
+    table differs, with the rows that do - unit_lines) and the numbered symbols with another name (names) -> text lines."""
     from . import layout, dies
+    from .tools import numsyms
     L = []
     for key, label, done, cur, prev, note in rows:
         lk = cur.get('link')
@@ -246,14 +303,22 @@ def link_lines(rows):
         if lk.get('sections'): L.append(pad + 'other loaded sections: ' + ', '.join('%s %s (original %s)' % (s['name'], '-' if s['after'] is None else '%#x' % s['after'], '-' if s['orig'] is None else '%#x' % s['orig']) for s in lk['sections']))
         od = lk.get('order'); x = ''
         if od: x = 'order: %d functions both have, %s' % (od['funcs'], 'in the order of the original' if not od['moved'] else '%d out of place (%s%s)' % (od['moved'], ', '.join('%s%s %+d' % ('%s: ' % m['cu'] if m.get('cu') else '', m['func'][:40], m['by']) for m in od['first'][:5]), ' ...' if od['moved'] > 5 else '')) + \
-                   ('; only in the original %d, only in the rebuild %d' % (od['only_orig'], od['only_rebuilt']) if od['only_orig'] or od['only_rebuilt'] else '')
+                   ('; only in the original %d, only in the rebuild %d' % (od['only_orig'], od['only_rebuilt']) if od['only_orig'] or od['only_rebuilt'] else '') + \
+                   ('; ' + layout.glue_text(od.get('glue_first') or [], od['glue']) if od.get('glue') else '')
         nm = cur.get('num')
         if nm is not None:
             parts = ['%s %s' % (cu, v) for cu, v in nm.items() if v]
             x += ('   ' if x else '') + 'num %d over %d CU(s)%s' % (sum(v or 0 for v in nm.values()), len(nm), ' (%s)' % ', '.join(parts[:8]) + (' ...' if len(parts) > 8 else '') if parts else '')
+        lt = line_text(cur.get('line'), show=None)              # (-v: every function, none cut)
+        if lt: x += ('   ' if x else '') + lt
         if x: L.append(pad + x)
-        if lk.get('dies'): L.append(pad + 'dies: ' + dies.text(lk['dies']))
+        if lk.get('names') and lk['names'].get('differ'): L.append(pad + 'names: ' + numsyms.name_text(lk['names'], 5) + ' - the symbol table of the linked file differs by them (`num` counts gaps between the numbers, or the function order: it does not see a name)')
+        if lk.get('dies'): L.append(pad + 'dies: ' + dies.text(lk['dies']) + ('; attrs: ' + dies.attrs_text(lk['dies'], 12) if lk['dies'].get('attrs') else ('; attrs: every attribute of the paired entries is the original\'s' if lk['dies'].get('attrs') == 0 else '')))
         if lk.get('unwind'): L.append(pad + 'unwind: ' + layout.unwind_text(lk['unwind']))
+        if lk.get('why'):                                         # (-v: where the bytes differ, every section - secdiff.lines)
+            from . import secdiff
+            sl = secdiff.lines(lk['why'])
+            if sl: L.append(pad + 'bytes that differ, section by section (first difference as +offset in the section = address; a section of another size: everything behind the first difference may only be shifted):'); L += [pad + '  ' + x for x in sl]
     return L
 
 SCHEMA = core.SCHEMA
@@ -284,6 +349,8 @@ def worse(prev, cur):
             if ps and cs and cs[k][1] > ps[k][1]: w.append('%s %d → %d' % (what, ps[k][1], cs[k][1]))
         if isinstance(p.get('dies'), int) and isinstance(c.get('dies'), int) and c['dies'] > p['dies']:      # the entries of .debug_info (dies.py): more of them out of place than in the previous record
             w.append('entries of .debug_info out of place (the order of the abstract instances of inlined functions, ...) %d → %d' % (p['dies'], c['dies']))
+        if isinstance(p.get('attrs'), int) and isinstance(c.get('attrs'), int) and c['attrs'] > p['attrs']:   # the attributes of the entries of .debug_info (DW_AT_inline, a type, a declaration line): more of them differ
+            w.append('attributes of entries of .debug_info that differ from the original (DW_AT_inline, a type, a declaration line, ...) %d → %d' % (p['attrs'], c['attrs']))
     pl, cl = prev.get('link'), cur.get('link')             # the linked file: a figure (`.text`, a LOAD segment, the size) further from the original's than in the previous record
     if p and c:
         if pl and cl and cl.get('m') and cl.get('o') and pl.get('m') and not cur.get('sha_ok'):
@@ -293,6 +360,17 @@ def worse(prev, cur):
                     f = (lambda v: '%d' % v) if n == 'size' else (lambda v: '%#x' % v)
                     w.append('link layout: %s %s → %s, further from the original (%s)' % (n, f(b), f(a), f(o)))
     return w
+
+SOFT = ('link layout:',)          # how the warnings begin that are no regression of a build, a SHA, a function or the debug information
+
+def soft(text):
+    """Is a warning of worse() / run_all() a soft one: a layout figure of the linked file (`.text`, a LOAD segment, the size
+    of the file) further from the original than in the previous record - which an edit that brings one function to the
+    original can cause by the functions it does not alter (the link gate of `apply-patch` lets such an edit pass and says so).
+    `recoder status --lenient` ends with exit code 0 when every warning is soft; every other warning - a build that failed,
+    a SHA that was equal, fewer matches, more functions that differ or are missing, more debug-information entries that
+    differ, a unit marked done that differs, a --no-build copy that is not of the current sources - is a failure."""
+    return str(text).startswith(SOFT)
 
 def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
     """Build the targets (all when empty) -> compare -> record. -> (rows, warnings)
@@ -322,10 +400,12 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
                 cur['link'] = link_info(orig, prod, objs=objs_of(t, root) if t.get('objs') else None)
             except Exception as e: cur['link'] = dict(error=repr(e)[:160])
             try:
-                g = grade(t, origf, prodrel, root); cur['total'] = g['total']; cur['cu'] = g['cu']; cur['bad'] = g['bad']; cur['unver'] = g['unver']; cur['funcs'] = g['funcs']; cur['num'] = g.get('num')
+                g = grade(t, origf, prodrel, root); cur['total'] = g['total']; cur['cu'] = g['cu']; cur['bad'] = g['bad']; cur['unver'] = g['unver']; cur['funcs'] = g['funcs']; cur['num'] = g.get('num'); cur['line'] = g.get('line')
                 ds = (cur.get('link') or {}).get('dies')    # (kept in the record with the grade counts: total['dies'] = entries of .debug_info out of place; a file that is the original has none)
-                if ds is not None: cur['total']['dies'] = ds['dist']
-                elif cur['sha_ok'] and _has_dwarf(orig): cur['total']['dies'] = 0
+                if ds is not None:
+                    cur['total']['dies'] = ds['dist']
+                    if ds.get('attrs') is not None: cur['total']['attrs'] = ds['attrs']      # (the attributes of the paired entries that differ - dies.attr_diff)
+                elif cur['sha_ok'] and _has_dwarf(orig): cur['total']['dies'] = 0; cur['total']['attrs'] = 0
                 if g.get('scopes'):                         # (kept in the record with the grade counts: total['scopes'], and per CU where something differs)
                     cur['scopes'] = g['scopes']; cur['total']['scopes'] = g['scopes']['total']
                     for n_, T in g['scopes']['cu'].items():
@@ -352,7 +432,9 @@ def run_all(names=None, J=8, do_build=True, record=True, verbose=False):
 
 def table(rows, verbose=False):
     from . import scopes
-    L = ['%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s %4s  %-16s %s' % ('target', 'state', 'SHA', 'match', 'align', 'diff', 'missing', 'renum', 'foreign', 'extra', 'calls', 'blk/d/x', 'dies', 'prov confirmed/bytes/unverified', 'vs previous')]
+    dcell = lambda c: ('%d (attrs %d)' % (c['dies'], c['attrs']) if c.get('attrs') else '%d' % c['dies']) if isinstance(c.get('dies'), int) else '-'      # `dies N (attrs M)`: entries out of place, and attributes of paired entries that differ
+    dw = max([4] + [len(dcell(cur['total'])) for key, label, done, cur, prev, note in rows])
+    L = ['%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s %*s  %-16s %s' % ('target', 'state', 'SHA', 'match', 'align', 'diff', 'missing', 'renum', 'foreign', 'extra', 'calls', 'blk/d/x', dw, 'dies', 'prov confirmed/bytes/unverified', 'vs previous')]
     try: from . import prov
     except Exception: prov = None
     for key, label, done, cur, prev, note in rows:
@@ -362,23 +444,27 @@ def table(rows, verbose=False):
             ps, cs = prev['total'].get('scopes'), c.get('scopes')
             if ps and cs: dd += ['%s%+d' % (k, cs[k][1] - ps[k][1]) for k in scopes.COUNTS if cs[k][1] != ps[k][1]]
             if isinstance(prev['total'].get('dies'), int) and isinstance(c.get('dies'), int) and c['dies'] != prev['total']['dies']: dd.append('dies%+d' % (c['dies'] - prev['total']['dies']))
+            if isinstance(prev['total'].get('attrs'), int) and isinstance(c.get('attrs'), int) and c['attrs'] != prev['total']['attrs']: dd.append('attrs%+d' % (c['attrs'] - prev['total']['attrs']))
             if bool(prev['sha_ok']) != bool(cur['sha_ok']): dd.append('SHA changed')
             d = ' '.join(dd) or 'same'
         elif prev is None: d = '(first record)'
         elif prev is False: d = ''
-        L.append('%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s %4s  %-16s %s%s' % ((label, 'done' if done else 'wip', ('same' if cur['sha_ok'] else 'DIFF') if cur['built'] else 'no-build',
+        L.append('%-22s %-4s %-6s %6s %6s %5s %7s %6s %7s %6s %8s %8s %*s  %-16s %s%s' % ((label, 'done' if done else 'wip', ('same' if cur['sha_ok'] else 'DIFF') if cur['built'] else 'no-build',
                  c.get('match', '-'), c.get('align', '-'), c.get('diff', '-'), c.get('missing', '-'), c.get('renum', '-'), c.get('foreign', '-'), c.get('extra', '-')) + scopes.cells(c.get('scopes')) +
-                 (c['dies'] if isinstance(c.get('dies'), int) else '-', (prov.short(key) if prov else '') or '-', d, ('  ' + note) if note else '')))
+                 (dw, dcell(c), (prov.short(key) if prov else '') or '-', d, ('  ' + note) if note else '')))
         if verbose:
             for n, v in cur['cu'].items():
                 if any(v.get(k) for k in ('align', 'diff', 'missing', 'renum')) or v.get('scopes'):
                     L.append('      %-24s match %d align %d diff %d missing %d renum %d%s' % (n, v['match'], v['align'], v['diff'], v['missing'], v['renum'], '   calls %s blk/d/x %s' % scopes.cells(v['scopes']) if v.get('scopes') else ''))
+    from . import report
+    if report.brief(): return '\n'.join(L)                        # (--brief / RECODER_BRIEF: the table without its legends)
     if any(cur['total'].get('scopes') for key, label, done, cur, prev, note in rows):
         L.append('(calls F/N: functions whose inlined call sites differ from the original in the debug information - call line, order, nesting - / sites that do;'
                  ' blk/d/x: functions whose lexical blocks / declaration lines / inline extents differ. `status -v` and `cmp <unit> --calls` name them)')
     if any(isinstance(cur['total'].get('dies'), int) for key, label, done, cur, prev, note in rows):
         L.append('(dies: entries directly below the compilation units of .debug_info that do not stand at the place of the original - the abstract instances of inlined functions'
-                 ' are written in the order the compiler first inlines them, which no function and no size shows. `status -v` and `recoder dies <unit>` name them)')
+                 ' are written in the order the compiler first inlines them, which no function and no size shows; `(attrs M)`: attributes of entries the two files pair that are not the original\'s -'
+                 ' DW_AT_inline, a type, a declaration line; what follows from the code is left out. `status -v` and `recoder dies <unit>` name them)')
     return '\n'.join(L)
 
 def scope_lines(rows, detail=3):

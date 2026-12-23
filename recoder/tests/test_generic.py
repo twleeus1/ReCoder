@@ -34,6 +34,10 @@ def _ctx(L=SAMPLE):
 def _tmp(prefix):
     os.makedirs(C.tests_tmp, exist_ok=True); return tempfile.mkdtemp(prefix=prefix, dir=C.tests_tmp)
 
+def _has(d, want):
+    """Does dict d hold every item of want (a result that carries more keys than a test names)?"""
+    return isinstance(d, dict) and all(k in d and d[k] == v for k, v in want.items())
+
 # ---------------------------------------------------------------- case guards of label groups that are entered in several ways
 ROUTE = """int route(int v)
 {
@@ -1448,7 +1452,7 @@ def h17_line_layout():
         finally: shutil.rmtree(d_, ignore_errors=True)
     assert "x['patch'] = x['diff'] if x['kind'] == 'line' else d" in inspect.getsource(crossport.run) and "patch=x.get('diff') or x['patch']" in inspect.getsource(cli.p_crossport)
     src = inspect.getsource(crossport.run)
-    for k in ("current_changes(S, T, only, False, helpers, ok=dict(lok, **part), bad=lbad, layout=True)", "search.line_judge(b, r, fnT)", "('code',) if e['line'] else ()", "kind='line' if e['line'] else 'code'", "'crossport%s:%s:%s:%s' % ('-line'"): assert k in src, k
+    for k in ("current_changes(S, T, only, False, helpers, ok=dict(lok, **part), bad=lbad, layout=True, skip=lsk, ren=am)", "search.line_judge(b, r, fnT)", "('code',) if e['line'] else ()", "kind='line' if e['line'] else 'code'", "'crossport%s:%s:%s:%s' % ('-line'"): assert k in src, k
     a = cli.build_parser().parse_args(['crossport', '--only-lines']); assert a.only_lines and not a.no_lines and "lines=not getattr(a, 'no_lines', False)" in inspect.getsource(cli.p_crossport)
     for k in ('kind (code | line)', 'lines{before, after', 'lines{on, targets'): assert k in contracts.CONTRACTS['crossport'][2], k
 
@@ -1576,7 +1580,8 @@ def h18_line_judge():
             fn = min((s['st_value'] & ~1, s.name) for s in e.get_section_by_name('.symtab').iter_symbols() if s['st_info']['type'] == 'STT_FUNC' and s['st_size'] and e.get_section(s['st_shndx']).name == tx.name)[1]
         def poke(path, off):
             raw = bytearray(open(o, 'rb').read()); raw[off] ^= 0x40; open(path, 'wb').write(bytes(raw)); return core.code_state(path)
-        assert poke(d_ + '/lines.obj', off_l) == st                                                                                 # another line table: the same code
+        assert poke(d_ + '/lines.obj', off_l) == st and 'obj' not in st                                                             # another line table: the same code
+        so, sl = core.code_state(o, obj=True), core.code_state(d_ + '/lines.obj', obj=True); assert {k: v for k, v in so.items() if k != 'obj'} == st and so['all'] == sl['all'] and so['obj'] != sl['obj'] and len(so['obj']) == 16      # ... and, asked for, another object (obj: what tells a build that did not compile an edit of line rows)
         t = poke(d_ + '/text.obj', off_t); assert t['all'] != st['all'] and [k for k in st['funcs'] if st['funcs'][k] != t['funcs'][k]] == [fn], fn      # one byte of the first function
     finally: shutil.rmtree(d_, ignore_errors=True)
 
@@ -3183,8 +3188,11 @@ def k4_wait_finds_commands_by_their_own_arguments():
     assert r['ended'] == [] and 'not running' in buf.getvalue() and 'nothing to wait for' in buf.getvalue(), buf.getvalue()
     with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', '--pid', str(os.getpid()), '--interval', '0.2', '--timeout', '0.5']))
     assert r['timeout'] and r['_exit'] == 3 and r['left'] == [os.getpid()] and 'timeout after' in buf.getvalue(), r
-    with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', 'no-such-command-word-xyzzy']))
-    assert r == dict(waited=r['waited'], ended=[], left=[], timeout=False, mine=r['mine'], skipped=[]) and 'nothing to wait for' in buf.getvalue()
+    with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', 'crossport', 'no-such-target-xyzzy']))            # a recoder command by its name, none of them running
+    assert r == dict(waited=r['waited'], ended=[], gone=[], left=[], timeout=False, mine=r['mine'], skipped=[]) and 'nothing to wait for' in buf.getvalue()
+    with report.capture() as buf: r = cli.p_wait(ps.parse_args(['wait', 'no-such-command-word-xyzzy']))                   # a word that is no recoder command and that none carries: refused with the usage (it used to end with "nothing to wait for")
+    if cli.wait_words(): assert r.get('_exit') == 2 and 'names no recoder command' in buf.getvalue() and cli.WAIT_USAGE in buf.getvalue(), (r, buf.getvalue())
+    else: assert r.get('_exit') == 2 and 'are switched off here' in buf.getvalue() and cli.WAIT_USAGE in buf.getvalue(), (r, buf.getvalue())      # (a project that takes no words refuses every one)
 
 def j3_variants_tell_function_order_and_lost_matches():
     """`recoder variants` says what a variant does to the functions it does not watch: `num A→B` when the functions of a CU are
@@ -3954,8 +3962,12 @@ def n3_variants_link_check_and_num_labels():
         assert b['judge'] == 'mixed' and b['judge_unlinked'] == 'better' and b['link_away'] == ['.text', 'RX filesz', 'RX memsz'] and b['link']['dnum'] == 1 and 'link' not in c
         assert d['judge'] == 'match' and d['link']['identical'] and d['link']['equal']
         assert any('link check: 3 variant(s) judged match / better and the current sources' in s for s in said) and any('build(s)' in s and 'left' in s for s in said), said
-        assert V._link_tail(b)[0].startswith('   LINK AWAY: .text 0x38 -> 0x30 (original 0x40)') and 'num(all CUs) 3→4' in V._link_tail(b)[1] and V._link_tail(d) == ('', '   link: IDENTICAL to the original') and V._link_tail(c) == ('', '')
-        assert V._link_tail(a)[1].startswith('   link: .text 0x3c (original 0x40, -4; before 0x38: closer)')
+        assert V._link_tail(b)[0].startswith('   LINK AWAY: .text 0x38 -> 0x30 (original 0x40)') and 'num(all CUs) 3→4' in V._link_tail(b)[1] and V._link_tail(d) == ('', '   link: IDENTICAL to the original (sha256 s40)') and V._link_tail(c) == ('', '')
+        assert V._link_tail(a)[1].startswith('   link: .text 0x3c (original 0x40, -4; before 0x38: closer)') and V._link_tail(a)[1].endswith('   sha256 s3c (another file than the baseline\'s s38; original s40)')      # (the digest of the variant, of the baseline, of the original - every time)
+        assert a['link']['base_sha'] == 's38' and a['link']['orig_sha'] == 's40' and '   sha256 s30 (another file than the baseline\'s s38; original s40)' in V._link_tail(b)[1]
+        same = dict(link=dict(a['link'], changed=[], held=[], away=[], sha='s38', dnum=0))                                     # the figures of the baseline: the digest says whether the bytes are too
+        assert V._link_tail(same) == ('', '   link = (the figures of the baseline)   sha256 s38 (the file of the baseline, byte for byte; original s40)')
+        assert V._link_tail(dict(link=dict(same['link'], sha='s39')))[1] == '   link = (the figures of the baseline)   sha256 s39 (another file than the baseline\'s s38; original s40)'
         asked.clear(); r2 = [dict(name='z', judge='worse', _mods={'f': '2'}, _vargs=(False, False, 0, False, 3, False, False, False, False, False))]; V.link_check(tn,r2, dict(), 'auto', 1, []); assert asked == [] and 'link' not in r2[0]      # nothing qualifies: nothing is built
         V.link_check(tn,r2, dict(), 'all', 1, []); assert asked == [[None, '2']] and r2[0]['judge'] == 'worse' and r2[0]['link_away']
         asked.clear(); V.link_check(tn,[dict(rows[0], judge='better')], dict(), 'none', 1, []); assert asked == []
@@ -3977,7 +3989,7 @@ def n4_isolate_says_what_it_is_at():
     L = IS.plan_lines('f', 4, 3, 9, 9, True, 2.0, 4); assert len(L) == 1 and '4 branch(es) x 9 probabilities = 36 compile(s), about 0:18 at 2.0 s a compile with -j 4' in L[0], L
     assert 'about' not in IS.plan_lines('f', 4, 3, 9, 29, False, None, 4)[0] and '232 compile(s)' in IS.plan_lines('f', 4, 3, 9, 29, True, None, 4, both=True)[0]
     S = IS.Session.__new__(IS.Session); said = []; now = time.time()
-    S.progress = said.append; S.res = dict(name='f', jobs=0); S.J = 2; S.t0 = now - 100; S.ndone = 7; S.nhit = 0; S.csec = 2.0; S.phase = 'placing the markers of 646 branch(es)'; S.cur = None; S.last_said = S.last_result = now - 70; S._beat = S._beat_stop = None
+    S.progress = said.append; S.res = dict(name='f', jobs=0); S.J = 2; S.t0 = now - 100; S.ndone = 7; S.nhit = 0; S.csec = 2.0; S.phase = 'placing the markers of 646 branch(es)'; S.cur = None; S.last_said = S.t_result = now - 70; S._beat = S._beat_stop = None
     b = S.beat_line(now); assert 'still running - placing the markers of 646 branch(es); 7 compile(s) done in all, 1:40 elapsed, the last result 1:10 ago' in b and 'a compile takes about 2.0 s here, -j 2' in b, b
     S.cur = dict(label='grid, pass 1 of 3 (1, 50, 99 %)', n=10, N=40, t0=now - 20); b = S.beat_line(now); assert 'grid, pass 1 of 3 (1, 50, 99 %): 10/40 compile(s), about 1:00 left' in b, b
     S.cur = dict(label='control', n=0, N=40, t0=now - 20); assert 'control: 0/40 compile(s), about 0:40 left' in S.beat_line(now)                      # nothing came back yet: at the pace so far
@@ -4000,7 +4012,7 @@ def n4_isolate_says_what_it_is_at():
     src = inspect.getsource(IS.run); assert 'plan_lines(' in src and "S.at('the reference compile" in src and "S.at('the grid of" in src
     assert IS.HEARTBEAT >= 3 * IS.PROGRESS_EVERY and '_beat_stop.set()' in inspect.getsource(IS.Session.close) and 'progress=say' in inspect.getsource(cli.p_isolate)
     S2 = IS.Session.__new__(IS.Session); out2 = []; S2.progress = out2.append; S2.res = dict(name='g', jobs=0); S2.J = 1; S2.t0 = time.time() - 5; S2.ndone = 0; S2.nhit = 0; S2.csec = None; S2.phase = 'x'; S2.cur = None; S2._beat = S2._beat_stop = None
-    S2.last_said = S2.last_result = time.time() - 2 * IS.HEARTBEAT; keepb = IS.HEARTBEAT
+    S2.last_said = S2.t_result = time.time() - 2 * IS.HEARTBEAT; keepb = IS.HEARTBEAT
     try:
         IS.HEARTBEAT = 0.2; S2.last_said = time.time() - 1; S2.at('the profile dump'); deadline = time.time() + 5
         while not out2 and time.time() < deadline: time.sleep(0.05)
@@ -4334,7 +4346,7 @@ def n8_link_layout_taken_apart():
     finally: V.search.link_states, LY.read = keep
     a, f = rows
     assert a['judge'] == 'match' and 'link_away' not in a and a['link']['held'] == [] and a['link']['away'] == ['RX filesz', 'RX memsz', 'RW offset', 'size'] and a['link']['explained'][0] == '.ARM.extab' and a['link']['breakdown'][0].startswith('link parts: ok - nothing the variant alters'), a['link']
-    assert V._link_tail(a) == ('', '   link: ' + '  '.join(LY.cell(x) for x in a['link']['rows'] if x['name'] in a['link']['changed'])) and 'further, by parts the change does not alter' in V._link_tail(a)[1] and 'AWAY' not in V._link_tail(a)[1]
+    assert V._link_tail(a)[0] == '' and V._link_tail(a)[1].startswith('   link: ' + '  '.join(LY.cell(x) for x in a['link']['rows'] if x['name'] in a['link']['changed']) + '   sha256 ') and 'further, by parts the change does not alter' in V._link_tail(a)[1] and 'AWAY' not in V._link_tail(a)[1]
     assert f['judge'] == 'mixed' and f['judge_unlinked'] == 'better' and f['link_away'][0] == '.text padding' and V._link_tail(f)[0].startswith('   LINK AWAY: .text padding 20 -> 24 (original 12), .text 0x2bc -> 0x2c4 (original 0x2bc)'), (f['judge'], V._link_tail(f))
     for k in ('held[]', 'explained[]', 'breakdown[]'): assert k in contracts.CONTRACTS['apply-patch'][2] and k in contracts.CONTRACTS['variants'][2], k
 
@@ -4353,8 +4365,8 @@ def n9_where_things_stand():
     assert D.seq_diff(o, o)['dist'] == 0 and D.seq_diff(o, list(reversed(o)))['dist'] == len(o) - 1 and D.seq_diff(['a', 'b'], ['b'])['only_orig'] == ['a']
     sb = dict(v=1, cus=2, dist=0, abs=0, state={'m.c': [0, 'aa', 0], 'n.c': [0, 'bb', 0]}, first=[], differ={}); sa = dict(v=1, cus=2, dist=3, abs=2, state={'m.c': [3, 'cc', 2], 'n.c': [0, 'bb', 0]}, first=[['m.c', 'memcpy', -12, 'abstract'], ['m.c', 'key_up', 4, 'abstract'], ['m.c', 'x', 'rebuild only', 'subprogram']], differ={'m.c': [2, 0, 1]})
     same_n = dict(sa, state={'m.c': [3, 'dd', 2], 'n.c': [0, 'bb', 0]}); fn_only = dict(sb, dist=1, state={'m.c': [1, 'ee', 0], 'n.c': [0, 'bb', 0]}, first=[['m.c', 'probe', 'rebuild only', 'subprogram']])
-    assert D.delta(sb, sa) == dict(away=['m.c'], closer=[], changed=['m.c'], before=0, after=3, abs=[0, 2]) and D.delta(sa, same_n) == dict(away=[], closer=[], changed=['m.c'], before=3, after=3, abs=[2, 2]) and D.delta({}, sa) is None
-    assert D.delta(sb, fn_only) == dict(away=[], closer=[], changed=['m.c'], before=0, after=1, abs=[0, 0]) and D.delta(fn_only, sb)['closer'] == ['m.c']      # a function with code the rebuild alone has: counted, not what an edit is held to
+    assert _has(D.delta(sb, sa), dict(away=['m.c'], closer=[], changed=['m.c'], before=0, after=3, abs=[0, 2], attrs=None, attrs_away=[])) and _has(D.delta(sa, same_n), dict(away=[], closer=[], changed=['m.c'], before=3, after=3, abs=[2, 2])) and D.delta({}, sa) is None
+    assert _has(D.delta(sb, fn_only), dict(away=[], closer=[], changed=['m.c'], before=0, after=1, abs=[0, 0])) and D.delta(fn_only, sb)['closer'] == ['m.c']      # a function with code the rebuild alone has: counted, not what an edit is held to
     assert D.delta(dict(state={'m.c': [0, 'aa']}), dict(state={'m.c': [2, 'bb']}))['away'] == ['m.c']                                                # (a state kept before the abstract instances were counted apart: every entry)
     assert D.text(sa) == '3 entries of .debug_info not at the place of the original in 1 of 2 unit(s): m.c: memcpy -12 (abstract instance), m.c: key_up +4 (abstract instance), m.c: x rebuild only' and D.text(None) == '' and 'order of the original (2 unit(s) compared)' in D.text(sb), D.text(sa)
     assert D.away_text(sb, sa) == 'm.c 0 -> 2 abstract instance(s) of .debug_info out of place (memcpy -12 (abstract instance), key_up +4 (abstract instance))', D.away_text(sb, sa)
@@ -4404,9 +4416,9 @@ def n9_where_things_stand():
     # ... what a compiled CU carries, summed, and what a line says of it
     mk = lambda og, dd, dig, first=(), ab=None: dict(ordgap=og, dies=None if dd is None else dict(dist=dd, abs=dd if ab is None else ab, state={'m.c': [dd, dig, dd if ab is None else ab]}, first=[list(f) for f in first]))
     B = {'m': mk([5, ['_Z2k1v +1', '_Z2k2v +2']], 0, 'aa')}; R = {'m': mk([0, []], 2, 'bb', [('m.c', 'memcpy', -12, 'abstract'), ('m.c', 'strncat', 3, 'abstract')])}
-    pb = V._place(B, ['m']); pr = V._place(R, ['m']); assert pb == dict(ord=5, ord_first=['_Z2k1v +1', '_Z2k2v +2'], dies=0, dies_first=[], dies_abs=0) and pr['ord'] == 0 and pr['dies'] == 2 and pr['dies_abs'] == 2 and pr['dies_first'] == ['memcpy -12 (abstract instance)', 'strncat +3 (abstract instance)'], (pb, pr)
+    pb = V._place(B, ['m']); pr = V._place(R, ['m']); assert pb == dict(ord=5, ord_first=['_Z2k1v +1', '_Z2k2v +2'], dies=0, dies_first=[], dies_abs=0, names=None, names_first=[], attrs=None, attrs_first=[]) and pr['ord'] == 0 and pr['dies'] == 2 and pr['dies_abs'] == 2 and pr['dies_first'] == ['memcpy -12 (abstract instance)', 'strncat +3 (abstract instance)'], (pb, pr)
     assert V._place({'m': mk([0, []], 5, 'cc', [('m.c', '@k1', -5, 'concrete')], ab=0)}, ['m'])['dies_abs'] == 0                                  # (entries that follow the functions: counted in dies, not in what the verdict reads)
-    assert V._place({'m': mk(None, None, '')}, ['m']) == dict(ord=None, ord_first=[], dies=None, dies_first=[], dies_abs=None) and V._dies_dig(B['m']) != V._dies_dig(R['m']) and V._dies_dig({}) is None
+    assert V._place({'m': mk(None, None, '')}, ['m']) == dict(ord=None, ord_first=[], dies=None, dies_first=[], dies_abs=None, names=None, names_first=[], attrs=None, attrs_first=[]) and V._dies_dig(B['m']) != V._dies_dig(R['m']) and V._dies_dig({}) is None
     row = dict(pr, dord=-5, ddies=2, dieschg=['m']); short = lambda s_: s_.replace('_Z2', '').replace('v', '')
     assert V._place_tail(row, pb, short) == '   order 5→0   dies 0→2 (memcpy -12 (abstract instance), strncat +3 (abstract instance))', V._place_tail(row, pb, short)
     assert V._place_tail(dict(pr, dord=0, ddies=0, dieschg=['m']), dict(pb, dies=2), short) == '   dies 2, in another order than the baseline (memcpy -12 (abstract instance), strncat +3 (abstract instance))' and V._place_tail(dict(pb, dord=0, ddies=0, dieschg=[]), pb, short) == ''
@@ -4433,8 +4445,8 @@ def n9_where_things_stand():
     a_, c_, n_, s_ = rows
     assert asked == [[None, 'a', 'c']] and 'link' not in n_ and 'link' not in s_ and base['link']['place'] == {'order': [None, 1, ['g +2']], 'dies': [None, 3, ['m.c: memcpy -12 (abstract instance)', 'm.c: key_up +4 (abstract instance)', 'm.c: x rebuild only'], None, 2]}, (asked, base['link'].get('place'))
     assert a_['link']['place']['order'][:2] == [1, 3] and a_['judge'] == 'mixed' and a_['judge_unlinked'] == 'better' and a_['link_away'] == ['the order of the functions of the linked file'] and V._link_tail(a_)[0] == '   LINK AWAY: order 1→3 (g +2 ...)', (a_['judge'], a_.get('link_away'), V._link_tail(a_))
-    assert c_['link']['place']['dies'][:2] == [3, 0] and c_['link']['place']['dies'][3:] == [2, 0] and V._place_away(dict(dies=[0, 1, [], 0, 0], order=[2, 2, []])) == [] and V._place_away(dict(dies=[1, 1, [], 0, 1])) == ['dies'] and c_['judge'] == 'dies-only' and 'link_away' not in c_ and V._link_tail(c_) == ('', '   link = (the figures of the baseline)  dies 3→0'), V._link_tail(c_)
-    assert V._place_text(base['link']['place'], base=True).startswith('  order 1 (g +2)  dies 3 (m.c: memcpy -12 (abstract instance), ') and V._link_tail(a_)[1] == ''
+    assert c_['link']['place']['dies'][:2] == [3, 0] and c_['link']['place']['dies'][3:] == [2, 0] and V._place_away(dict(dies=[0, 1, [], 0, 0], order=[2, 2, []])) == [] and V._place_away(dict(dies=[1, 1, [], 0, 1])) == ['dies'] and c_['judge'] == 'dies-only' and 'link_away' not in c_ and V._link_tail(c_)[0] == '' and V._link_tail(c_)[1].startswith('   link = (the figures of the baseline)  dies 3→0   sha256 '), V._link_tail(c_)
+    assert V._place_text(base['link']['place'], base=True).startswith('  order 1 (g +2)  dies 3 (m.c: memcpy -12 (abstract instance), ') and V._link_tail(a_)[1].startswith('   sha256 ')
     for k in ('dies-only (code, rows and scope trees of the baseline', 'ord, dord, ord_first[], dies, ddies', 'place{order: [before, after, names]'): assert k in contracts.CONTRACTS['variants'][2], k
     assert 'dies-only' in V.__doc__ and '`order N`' in V.__doc__
 
@@ -4458,10 +4470,1174 @@ def n10_names_of_clones_and_an_object_of_ones_own():
         try: cli.p_early(ps.parse_args(bad)); assert False, bad
         except SystemExit as e: assert str(e.code).startswith('early: --'), e.code
 
+_RE_SYM = '%6d: %08x %5d %-7s %-6s DEFAULT %4s %s'
+def _readelf_syms(tables):
+    """Text as `readelf -sW` prints it: tables = [(table name, [(value, size, type, bind, section index, name)])]."""
+    out = []
+    for tn, rows in tables:
+        out += ['', "Symbol table '%s' contains %d entries:" % (tn, len(rows) + 1), '   Num:    Value  Size Type    Bind   Vis      Ndx Name', _RE_SYM % (0, 0, 0, 'NOTYPE', 'LOCAL', 'UND', '')]
+        out += [_RE_SYM % ((i + 1,) + r) for i, r in enumerate(rows)]
+    return '\n'.join(out) + '\n'
+
+def o1_function_order_reads_one_symbol_table():
+    """num of a target scored by function order (tools.funcorder): `readelf -sW` prints `.dynsym` and `.symtab`, so a global
+    function stood twice in the list and was taken for a name with several addresses - the range of the object was then read
+    from its local functions alone, and of a local function several units define under one name (a `static` helper of a
+    header) the copy of another unit was picked: the count stayed where it was whatever order the object had. One symbol
+    table is read now (`.symtab`, else `.dynsym`), and such a function is the copy below the FILE symbol of the object."""
+    from ..tools import funcorder as FO
+    F = lambda v, name, bind='GLOBAL', ty='FUNC', sec='7', size=16: (v, size, ty, bind, sec, name)
+    dyn = [F(0x3000, 'g_one'), F(0x3400, 'g_two'), F(0x3800, 'g_three'), F(0x100, 'other')]
+    sym = [F(0, 'a.c', 'LOCAL', 'FILE', 'ABS', 0), F(0x200, 'helper', 'LOCAL'), F(0x240, 'twin', 'LOCAL'),
+           F(0, 'b.c', 'LOCAL', 'FILE', 'ABS', 0), F(0x3200, 'only_b', 'LOCAL'), F(0x4000, 'helper', 'LOCAL'), F(0x4040, 'twin', 'LOCAL'),
+           F(0x100, 'other'), F(0x3000, 'g_one'), F(0x3400, 'g_two'), F(0x3800, 'g_three')]
+    orig = _readelf_syms([('.dynsym', dyn), ('.symtab', sym)])
+    def obj(order):
+        secs = '\n'.join('  [%2d] .text.%-16s PROGBITS        00000000 000034 000010 00  AX  0   0  4' % (i + 1, n) for i, n in enumerate(order))
+        return secs, _readelf_syms([('.symtab', [F(0, 'b.c', 'LOCAL', 'FILE', 'ABS', 0)] + [F(0, n, 'LOCAL' if n in ('helper', 'twin', 'only_b') else 'GLOBAL', sec=str(i + 1)) for i, n in enumerate(order)])])
+    cur = {}
+    box = [orig]
+    def sh(*a): return box[0] if a[2] == 'orig' else cur['o'][0 if a[1] == '-SW' else 1]
+    old = FO._sh; FO._sh = sh
+    try:
+        S = [x for x in FO.symbols('orig') if x[4]]; assert len(S) == len(sym) - 2 and [x for x in S if x[4] == 'helper'] == [(0x200, 'FUNC', 'LOCAL', '7', 'helper', 'a.c'), (0x4000, 'FUNC', 'LOCAL', '7', 'helper', 'b.c')] and [x[5] for x in S if x[4] == 'g_one'] == [None], S
+        right = ['g_one', 'only_b', 'g_two', 'g_three', 'helper', 'twin']                    # the order of the original: the copies of b.c stand behind its global functions
+        cur['o'] = obj(right); ok, mine, ref = FO.order('orig', 'o'); assert ok and mine == ref == right and FO.diff_count('orig', 'o') == 0, (mine, ref)
+        cur['o'] = obj(['helper', 'twin', 'g_one', 'only_b', 'g_two', 'g_three'])            # (what the count took for the order of the original before: the copies of a.c, in front)
+        ok, mine, ref = FO.order('orig', 'o'); assert not ok and ref == right and FO.diff_count('orig', 'o') == 4, (mine, ref, FO.diff_count('orig', 'o'))
+        cur['o'] = obj(['g_one', 'only_b', 'g_two', 'g_three', 'twin', 'helper']); assert FO.diff_count('orig', 'o') == 2                 # two functions exchanged: counted
+        box[0] = _readelf_syms([('.dynsym', dyn)])                                               # a file without `.symtab`: the dynamic symbols
+        assert [x[4] for x in FO.symbols('orig') if x[4]] == ['g_one', 'g_two', 'g_three', 'other']; box[0] = orig
+    finally: FO._sh = old
+    src = inspect.getsource(search.evaluate); assert "core.ORDER_VERSION" in src and core.ORDER_VERSION >= 2 and core.CODE_VERSION >= 8      # (a compile result counted the old way is not taken from the cache)
+    from .. import layout; assert layout.VERSION >= 6 and 'layout.VERSION' in inspect.getsource(search.link_key)
+
+def o2_stubs_of_the_linker_are_no_functions():
+    """The order of the functions of a linked file (layout.order): the stubs the linker makes itself - ARM / Thumb interworking
+    stubs `__f_from_thumb`, veneers - were counted as functions out of place; no source line says where they stand. They are
+    counted apart (glue), said with what they are, and no variant or edit is held to them. The apply path says the order of the
+    functions every time (cli._order_line) - `0 -> 0, in the order of the original` too -, so no `status -v` is needed for it."""
+    from .. import layout as LY, variants as V, status
+    for n in ('__fill_from_thumb', '___done_from_thumb', '__f_from_arm', '__f_veneer', '__f_change_to_arm', '__bx_r3', '__move_from_thumb#2'): assert LY.is_glue(n), n
+    for n in ('memset', '__libc_csu_fini', 'from_thumb', '__aeabi_from_thumbs', '_Z4mainv', '__veneer'): assert not LY.is_glue(n), n
+    A = ['a', 'b', 'c', '__x_from_thumb', '__y_from_thumb', '__z_from_thumb', 'd', 'e']
+    old = LY._funcs
+    def fake(order): return lambda path: [(n, 0, 0x100 * i, 8) for i, n in enumerate(order[path])]
+    try:
+        LY._funcs = fake(dict(o=A, r=['a', 'b', 'c', '__z_from_thumb', '__y_from_thumb', '__x_from_thumb', 'd', 'e']))
+        od = LY.order('o', 'r'); assert od['funcs'] == 5 and od['moved'] == [] and od['same'] and od['nglue'] == 3 and [m['func'] for m in od['glue']] in (['__z_from_thumb', '__y_from_thumb'], ['__y_from_thumb', '__x_from_thumb'], ['__z_from_thumb', '__x_from_thumb']), od
+        LY._funcs = fake(dict(o=A, r=['a', 'c', 'b', '__x_from_thumb', '__y_from_thumb', '__z_from_thumb', 'e', 'd']))
+        od = LY.order('o', 'r'); assert od['funcs'] == 5 and len(od['moved']) == 2 and od['glue'] == [] and not od['same'], od            # functions exchanged, the stubs in place
+        LY._funcs = fake(dict(o=A, r=['__x_from_thumb', 'a', 'b', 'c', '__y_from_thumb', '__z_from_thumb', 'd', 'e']))
+        od = LY.order('o', 'r'); assert od['moved'] == [] and od['glue'] == [dict(func='__x_from_thumb', by=-3)], od                      # a stub in front of functions it stood behind
+        LY._funcs = fake(dict(o=A, r=A)); od = LY.order('o', 'r'); assert od['same'] and od['glue'] == [] and od['nglue'] == 3
+    finally: LY._funcs = old
+    t = LY.glue_text([dict(func='__fill_from_thumb', by=-2), dict(func='__move_from_thumb', by=0)]); assert t.startswith('2 stub(s) of the linker out of place (__fill_from_thumb -2, __move_from_thumb +0)') and 'no edit moves them' in t and LY.glue_text([]) == ''
+    lb = dict(order=dict(moved=0, first=[], glue=2, glue_first=[dict(func='__a_from_thumb', by=1)])); lv = dict(order=dict(moved=0, first=[], glue=3, glue_first=[dict(func='__a_from_thumb', by=1)]))
+    pl = V._link_place(lb, lv); assert pl['glue'] == [2, 3, ['__a_from_thumb +1']] and pl['order'][:2] == [0, 0] and V._place_away(pl) == [] and 'linker stubs 2→3' in V._place_text(pl), pl      # more stubs out of place: told, held against nothing
+    assert V._place_away(dict(order=[0, 1, []], glue=[0, 5, []])) == ['order'] and 'glue' not in V._link_place(None, dict(order=dict(moved=0, first=[])))
+    O = lambda moved, first=(), glue=0, gf=(): dict(funcs=40, moved=moved, first=list(first), glue=glue, glue_first=list(gf))
+    L = cli._order_line(O(0), O(0)); assert L == 'function order of the linked file: 0 -> 0, in the order of the original (40 functions)', L
+    L = cli._order_line(O(2, [dict(func='f', by=1), dict(func='g', by=-1)]), O(0)); assert '2 -> 0' in L and 'stand in the order of the original now' in L, L
+    L = cli._order_line(O(0), O(1, [dict(func='f', by=3)])); assert '0 -> 1 (f +3)' in L and 'ORDER AWAY' in L, L
+    L = cli._order_line(O(1, [dict(func='f', by=3)]), O(1, [dict(func='f', by=3)]), 'edit'); assert '1 -> 1, the edit does not change it' in L and '(f +3)' in L, L
+    L = cli._order_line(O(0, glue=2, gf=[dict(func='__m_from_thumb', by=-2)]), O(0, glue=2, gf=[dict(func='__m_from_thumb', by=-2)])); assert 'in the order of the original' in L and '2 stub(s) of the linker out of place (__m_from_thumb -2 ...)' in L and 'no edit moves them' in L, L
+    src = inspect.getsource(cli._place_check); assert '_order_line(ob, ov, what)' in src and "out['glue']" in src and 'glue=len(' in inspect.getsource(search.link_order) and 'glue_text' in inspect.getsource(status.link_lines)
+    for k in ('glue, glue_first', 'no source moves them'): assert k in contracts.CONTRACTS['status'][2], k
+
+def o3_numbered_names_lines_and_what_status_says():
+    """`recoder status -v`: (1) the numbered local symbols whose NAME is not the original's (tools.numsyms.name_diff: `CSWTCH.25`
+    here, `CSWTCH.30` there) - a target scored by function order has no count for them, and the gap count of the others does
+    not see a unit whose numbers are all shifted alike; (2) the `line` of the unit as apply-patch counts it, with the functions
+    and the rows that differ (status.unit_lines, core.line_funcs). The apply path says the names too (search.link_names)."""
+    from ..tools import numsyms as NS
+    from .. import status
+    R = lambda name, ty='OBJECT', bind='LOCAL', sec='3': (0x10, 4, ty, bind, sec, name)
+    FILE = lambda n: (0, 0, 'FILE', 'LOCAL', 'ABS', n)
+    a = _readelf_syms([('.dynsym', [R('shared.9', bind='GLOBAL')]), ('.symtab', [FILE('a.c'), R('CSWTCH.25'), R('buf.101'), R('f.part.3', 'FUNC'), R('plain'), FILE('b.c'), R('tab.7'), R('tab.9'), R('gone.4'), R('g.12', bind='GLOBAL')])])
+    b = _readelf_syms([('.symtab', [FILE('a.c'), R('buf.101'), R('CSWTCH.30'), R('f.part.3', 'FUNC'), FILE('b.c'), R('tab.9'), R('tab.8'), R('$d.5', 'NOTYPE')])])
+    class _P:
+        def __init__(self, t): self.stdout = t
+    old = NS.subprocess.run; NS.subprocess.run = lambda cmd, **kw: _P({'o': a, 'r': b, 'n': _readelf_syms([('.symtab', [R('x.1')])])}[cmd[-1]])
+    try:
+        assert NS.numbered('o') == [('a.c', [('CSWTCH', 25, 'OBJECT'), ('buf', 101, 'OBJECT'), ('f.part', 3, 'FUNC')]), ('b.c', [('tab', 7, 'OBJECT'), ('tab', 9, 'OBJECT'), ('gone', 4, 'OBJECT')])], NS.numbered('o')
+        d = NS.name_diff('o', 'r'); assert d == dict(n=6, differ=3, cus={'a.c': [['CSWTCH.25', 'CSWTCH.30']], 'b.c': [['tab.7', 'tab.8'], ['gone.4', None]]}), d      # (a name both have is no difference wherever it stands: buf.101, tab.9)
+        assert NS.name_diff('o', 'o')['differ'] == 0 and NS.name_text(NS.name_diff('o', 'o')) == '' and NS.name_diff('o', 'n') is None                               # (no FILE symbols: nothing to pair by)
+        t = NS.name_text(d, 2); assert t == '3 numbered symbol name(s) differ (a.c: CSWTCH.25 -> CSWTCH.30, b.c: tab.7 -> tab.8 ...)', t
+        assert NS.name_text(d).endswith('b.c: gone.4 only in the original)')
+    finally: NS.subprocess.run = old
+    ln = {'main': {'_Z4drawiPc': [3, 2], 'init': [1, 1], 'late': [0, 4]}, 'util': {}, 'bad': None}
+    t = status.line_text(ln); assert t == 'line 3 over 3 CU(s), 4 row(s) differ (main: draw 3, main: init 1, main: late 0 (the rows of the original at other places: 4)); not read: bad', t
+    assert status.line_text({'a': {}, 'b': {}}) == 'line 0 over 2 CU(s)' and status.line_text(None) == ''
+    lk = dict(sha='a' * 64, orig_sha='b' * 64, identical=False, size=10, rows=[], sections=[], m={}, o={}, order=dict(funcs=9, moved=0, first=[], only_orig=0, only_rebuilt=0, glue=1, glue_first=[dict(func='__f_from_thumb', by=-1)]),
+              names=dict(n=6, differ=1, cus={'a.c': [['CSWTCH.25', 'CSWTCH.30']]}), dies=None, unwind=None)
+    L = status.link_lines([('k', 'unit', False, dict(link=lk, num={'main': 0}, line={'main': {'init': [2, 2]}}), None, '')]); T = '\n'.join(L)
+    assert 'order: 9 functions both have, in the order of the original; 1 stub(s) of the linker out of place (__f_from_thumb -1)' in T and 'num 0 over 1 CU(s)   line 1 over 1 CU(s), 2 row(s) differ (main: init 2)' in T, T
+    assert 'names: 1 numbered symbol name(s) differ (a.c: CSWTCH.25 -> CSWTCH.30)' in T and '`num` counts gaps' in T, T
+    L = status.link_lines([('k', 'unit', False, dict(link=dict(lk, names=dict(n=6, differ=0, cus={}), order=dict(lk['order'], glue=0)), num=None, line=None), None, '')]); assert 'names:' not in '\n'.join(L) and 'line ' not in '\n'.join(L) and 'stub' not in '\n'.join(L)
+    for f, k in ((status.grade, 'line=unit_lines('), (status.unit_lines, 'core.line_funcs('), (status.link_info, 'numsyms.name_diff('), (search.fullbuild, "res['names'] = link_names("), (cli._place_check, "out['names']"), (cli.p_status, 'line=c.get')):
+        assert k in inspect.getsource(f), (f.__name__, k)
+    assert 'names' in search.LINK_KEYS and 'line{CU: {function: [rows that differ as a multiset' in contracts.CONTRACTS['status'][2] and 'names{n, differ, cus' in contracts.CONTRACTS['status'][2]
+    assert inspect.signature(core.line_funcs).parameters.keys() >= {'t', 'o', 'r'}
+
+def o4_variants_keep_num_apart_and_name_the_scopes():
+    """`recoder variants`: (1) two variants with the same code and the same rows were one line (`= <variant>`) although their num,
+    the order of their functions or the names of their numbered symbols differed - the key of that grouping holds them now
+    (search.place_state numsig: the numbered local symbols of the object by name); (2) the figure `scopes N` said how many
+    entries of the scope tree differ, not which - a call line, the order of the sites, a block: the first lines of detail
+    stand below the line without --rows too (the call line of the original and of the rebuild)."""
+    from .. import variants as V
+    src = inspect.getsource(V.run) if hasattr(V, 'run') else inspect.getsource(V)
+    assert "'|num%s|ord%s|' % (r['num'], r.get('ord'))" in inspect.getsource(V) and "R[cu].get('numsig')" in inspect.getsource(V) and "out['numsig']" in inspect.getsource(search.place_state)
+    det = ['call line   sprintf  original main.c:229 | rebuilt main.c:531', 'call moved  f @main.c:289  original: call site 11 of 18 | rebuilt: 17 of 18', 'block      original 3 | rebuilt 4', 'extent x']
+    cell = lambda st, sc=None, d=None: dict(dict(state=st, osize=8, rsize=8, dist=0, d=0, bt=0, pool=0, rows=0, lines=0), **(dict(scopes=sum(sc[:4]), scope_kinds=dict(calls=sc[0], blocks=sc[1], extents=sc[2], decls=sc[3], kinds=sc[4]), scope_detail=d) if sc else dict(scopes=0)))
+    base = dict(cu={'c': [4, 4]}, funcs={'f': cell('MATCH', [2, 1, 1, 0, ['line', 'order']], det)}, num=0)
+    row = lambda name, c, **kw: dict(dict(name=name, judge='scopes-only', cu={'c': [4, 4]}, dcu=0, funcs={'f': c}, drows=0, dline=0, rowchg=[], scopechg=['f'], dscopes=-1, moved=0, lostmatch=[], num=0, dnum=0, order=[], other=[]), **kw)
+    v1 = row('v1', cell('MATCH', [1, 1, 1, 0, ['order']], det[1:])); v2 = row('v2', cell('MATCH', [2, 1, 1, 0, ['line', 'order']], det), judge='rows-only', dscopes=0, scopechg=[])
+    v3 = row('v3', cell('MATCH'), dscopes=-4); v4 = row('v4', cell('MATCH', [1, 1, 1, 0, ['order']], det[1:]), same_as='v1')
+    res = dict(target='demo', cus=['c'], watched=['f'], base=base, variants=[v1, v2, v3, v4], counts={'scopes-only': 3, 'rows-only': 1}, jobs=5, kept=None)
+    T = V.table(res); i0 = next(i for i, l in enumerate(T) if l.lstrip().startswith('(base)'))
+    assert 'scopes 4' in T[i0] and 'calls 2 (line, order) blocks 1 extents 1' in T[i0 + 1] and T[i0 + 2].strip() == det[0] and T[i0 + 3].strip() == det[1] and T[i0 + 4].strip() == '... (2 more: --rows)', T[i0:i0 + 6]      # the baseline: which entries, by the first lines
+    i1 = next(i for i, l in enumerate(T) if l.lstrip().startswith('v1 ')); assert 'scopes -1' in T[i1] and T[i1 + 2].strip() == det[1] and 'call line' not in T[i1 + 2], T[i1:i1 + 4]      # a variant with another tree: its lines
+    i2 = next(i for i, l in enumerate(T) if l.lstrip().startswith('v2 ')); assert T[i2 + 1].lstrip().startswith('v3 '), T[i2:i2 + 2]                               # the tree of the baseline: not said again
+    i4 = next(i for i, l in enumerate(T) if l.lstrip().startswith('v4 ')); assert '= v1' in T[i4] and (i4 + 1 == len(T) or 'call' not in T[i4 + 1]), T[i4:]
+    Tr = V.table(res, rows=True); assert sum(1 for l in Tr if l.strip() in det) >= 4 + 3 and not any('more: --rows' in l for l in Tr)                                 # --rows: every line, as before
+    # the numbered symbols whose name is not the original's: summed over the CUs, said against the baseline, and a variant that is an earlier one but for them is no `=`
+    P = V._place({'c': dict(numnames=[2, ['buf.12 -> buf.13', 'CSWTCH.4 -> CSWTCH.5']], ordgap=[0, []]), 'd': dict(numnames=[1, ['tab.7 -> -']], ordgap=[0, []])}, ['c', 'd'])
+    assert P['names'] == 3 and P['names_first'] == ['buf.12 -> buf.13', 'CSWTCH.4 -> CSWTCH.5', 'tab.7 -> -'] and V._place({'c': dict(ordgap=[0, []])}, ['c'])['names'] is None, P
+    base2 = dict(base, names=0, names_first=[]); n1 = row('n1', cell('MATCH'), judge='no-change', dscopes=0, scopechg=[], names=1, dnames=1, names_first=['buf.12 -> buf.13'], dieschg=[])
+    n2 = row('n2', cell('MATCH'), judge='no-change', dscopes=0, scopechg=[], names=0, dnames=0, names_first=[], dieschg=[]); n3 = row('n3', cell('MATCH'), judge='rows-only', dscopes=0, scopechg=[], names=1, dnames=1, names_first=['buf.12 -> buf.13'], near='n9', drows=-1)
+    T = V.table(dict(res, base=base2, variants=[n1, n2, n3])); g = lambda n: next(l for l in T if l.lstrip().startswith(n + ' '))
+    assert 'names 0→1 (buf.12 -> buf.13)' in g('n1') and 'names' not in g('n2') and 'names 0→1' in g('n3') and '[the code and the rows of n9 - another num, order of the functions or numbered symbol names: not the same variant]' in g('n3'), (g('n1'), g('n3'))
+    T = V.table(dict(res, base=dict(base, names=2, names_first=['a.1 -> a.2', 'b.3 -> -']), variants=[])); assert 'names 2 (a.1 -> a.2, b.3 -> -)' in next(l for l in T if l.lstrip().startswith('(base)'))
+    assert "r['near'] = near[dig0]" in inspect.getsource(V) and "out['numnames']" in inspect.getsource(search.place_state)
+    from ..tools import numsyms as NS
+    FILE = lambda n: (0, 0, 'FILE', 'LOCAL', 'ABS', n); R = lambda name: (0x10, 4, 'OBJECT', 'LOCAL', '3', name)
+    tx = dict(o=_readelf_syms([('.symtab', [FILE('a.c'), R('buf.12'), R('tab.3'), FILE('b.c'), R('other.9')])]), x=_readelf_syms([('.symtab', [FILE('a.c'), R('buf.13'), R('tab.3')])]), z=_readelf_syms([('.symtab', [FILE('z.c'), R('q.1')])]))
+    class _P:
+        def __init__(self, t): self.stdout = t
+    old = NS.subprocess.run; NS.subprocess.run = lambda cmd, **kw: _P(tx[cmd[-1]])
+    try: assert NS.name_diff_obj('o', 'x') == [['buf.12', 'buf.13']] and NS.name_diff_obj('o', 'o') == [] and NS.name_diff_obj('o', 'z') is None, NS.name_diff_obj('o', 'x')      # the unit of the object alone: b.c of the original is not its business
+    finally: NS.subprocess.run = old
+
+def o5_exec_says_when_the_time_limit_ended_a_run():
+    """`recoder exec` / `--exec` of apply-patch and variants: a run of 500 worlds that ended at 412 said `412 worlds` and nothing
+    else. The one bound that ends a run before its worlds is the time limit per function (60 s unless [exec] time / --time says
+    otherwise): the head line says `worlds 412 of 500 (time limit 60 s)`, the line of apply-patch / variants names the function
+    and the limit, and `--exec-time S` sets it there. And: an absolute symbol (SHN_ABS - a flag of the C library with the value
+    1) is a number, no place of the file - taken as one it gave address 0 a name in the linked file, so a call through a
+    pointer that held 1 was a call of that symbol there and a fault in an object: `another stop` in the one, none in the other."""
+    from .. import execcmp as X, variants as V, emu
+    r = dict(name='f', func='f', rebuilt='f', worlds=412, asked=500, limit=dict(kind='time', sec=60, worlds=412, asked=500), same=400, differ=0, uninit=0, cut=12, arity=0, cov=dict(orig=[50, 100], rebuilt=[50, 100]), examples=[], notes=[], sec=60.4)
+    L = X.fmt_result(r); assert 'worlds 412 of 500 (time limit 60 s): same 400' in L[0], L[0]
+    L = X.fmt_result(dict(r, limit=None, worlds=500, same=488)); assert 'worlds 500: same 488' in L[0] and 'limit' not in L[0], L[0]
+    f = dict(name='f', sym='f', verdict='no difference', worlds=412, asked=500, limit=r['limit'], same=400, differ=0, cut=12, weak=False)
+    t = V._fmt_exec(dict(funcs=[f])); assert t == 'exec: no difference in 1 function(s), 412 worlds [f 412 of 500 worlds: the time limit of 60 s per function ended the run before its worlds - --exec-time S, 0 = no limit]', t
+    assert V._fmt_exec(dict(funcs=[dict(f, limit=None, worlds=500)])) == 'exec: no difference in 1 function(s), 500 worlds'
+    src = inspect.getsource(X.compare_function); assert "res['asked'] = N" in src and "res['limit'] = dict(kind='time'" in src
+    ps = cli.build_parser(); a = ps.parse_args(['apply-patch', 't', 'p', '--exec', '500', '--exec-time', '0']); assert a.exec_ == 500 and a.exec_time == 0
+    a = ps.parse_args(['variants', 't', 's.py', '--exec', '--exec-time', '300']); assert a.exec_time == 300 and '--exec-time' in cli.VARIANT_FLAGS and "'--time', str(tlimit)" in inspect.getsource(cli._exec_linked)
+    if emu.HAVE:
+        I = object.__new__(emu.Image); I.maps = []; I.funcs = {}; I._nk = {}; I.names = {}; I.objs = []
+        I._sym('flag_used', 1, 0, 'STT_NOTYPE', 'STB_GLOBAL', True, True); assert I.names == {}, I.names                      # an absolute symbol names no address
+        I._sym('entry', 0x8001, 0, 'STT_NOTYPE', 'STB_GLOBAL', True, False); I._sym('f', 0x9001, 8, 'STT_FUNC', 'STB_GLOBAL'); assert I.names == {0x8000: 'entry', 0x9000: 'f'} and I.funcs['f'] == (0x9000, 8, 1), I.names
+        assert "s['st_shndx'] == 'SHN_ABS'" in inspect.getsource(emu.Image._load_linked) and 'if pc >= 0x1000 else None' in inspect.getsource(emu.Cpu.leave)
+
+XD_H = """#ifndef UTIL_H
+#define UTIL_H
+/* the message macro */
+#define SAY(h, k, ...)   { int _i; for (_i = 0; _i < COUNT; _i++) if (list[_i].code == (k)) break; \\
+                           emit(h, list[_i].msg, ##__VA_ARGS__); }
+#define COUNT 8
+typedef void (*notify_t)(struct event *ev, void *arg);   /* the callback */
+typedef struct {
+    int fd;
+    notify_t cb;
+    void *arg;
+} dev_t;
+@40
+int emit(int h, const char *msg, ...);
+unsigned int kind_of(void);
+static inline int twice(int v) { typedef int local_t; return v + v; }
+#endif
+"""
+XD_C = """#include "util.h"
+int set(int h, int n)
+{
+    if (n > COUNT) { SAY(h, 3, n); return -1; }
+    return twice(n);
+}
+int fire(dev_t *d, struct event *ev)
+{
+    if (d->cb) d->cb(ev, d->arg);
+    return kind_of();
+}
+"""
+def o6_crossport_definitions_a_function_depends_on():
+    """crossport carries hunks of the text of a function - a macro of a header the function uses, or the typedef of a callback
+    it calls, is no part of that text. A candidate that needs the macro of the source variant was judged `code` without it
+    (a line-table solution was never found), and a function whose text is the same in both variants got no candidate at all
+    (same-text) although the type of a callback it calls returned another type there. The definitions a function depends on
+    that the two variants write differently are found now (file_defs, dep_names, dep_diffs: macros with their continuation
+    lines, typedefs - also by way of the struct member the function reads -, prototypes), told with the pair, and the macros
+    and typedefs among them are tried as candidates of their own (with_deps: on the line of the definition, no line of the
+    header moves) - with the fullest change of the function, and alone; the stage `dependencies`, --no-deps switches it off."""
+    X = crossport
+    H2 = XD_H.replace('if (list[_i].code == (k)) break; \\\n                           emit(h, list[_i].msg, ##__VA_ARGS__); }', 'if (list[_i].code == (k)) { emit(h, list[_i].msg, ##__VA_ARGS__); break; } }')
+    H2 = H2.replace('typedef void (*notify_t)', 'typedef int (*notify_t)').replace('unsigned int kind_of(void);', 'int kind_of(void);')
+    assert H2.count('\n') == XD_H.count('\n') - 1
+    FT = {'util.h.src': XD_H, 'm.c.src': XD_C}; FS = {'util.h.src': H2, 'm.c.src': XD_C}
+    D, M = X.file_defs(FT); k = lambda n: [(d['kind'], d['line'], d['last']) for d in D[n]]
+    assert k('SAY') == [('macro', 3, 4)] and k('COUNT') == [('macro', 5, 5)] and k('notify_t') == [('typedef', 6, 6)] and k('dev_t') == [('typedef', 7, 11)] and k('emit') == [('proto', 13, 13)] and k('kind_of') == [('proto', 14, 14)], {n: k(n) for n in D}
+    assert 'local_t' not in D and 'UTIL_H' in D and k('twice') == [('head', 15, 15)] and D['twice'][0]['col'] == 31 and D['twice'][0]['norm'] == 'static inline int twice(int v)' and D['twice'][0]['calls'] == [] and M['cb'] == {'notify_t cb;'} and 'fd' in M and D['SAY'][0]['norm'].startswith('#define SAY(h,k,...){int _i;for(') and '\\' not in D['SAY'][0]['norm'] and 'message macro' not in D['SAY'][0]['norm'], (M, D['SAY'])
+    assert X._typedef_name('typedef struct a { int x; } *pa, a_t;') is None and X._typedef_name('typedef unsigned long word_t;') == 'word_t' and X._typedef_name('typedef char name_t[32];') == 'name_t' and X._typedef_name('typedef int (*cb_t)(int, char *);') == 'cb_t'
+    fn = lambda F, name: (lambda L, r: L[r[0]:r[1] + 1])(F['m.c.src'].split('\n'), core.find_func(F['m.c.src'].split('\n'), name))
+    used = X.dep_names([fn(FT, 'fire')], D, M); assert {'notify_t', 'kind_of', 'dev_t', 'cb'} <= used and 'SAY' not in used, sorted(used)          # (d->cb leads to the declaration `notify_t cb;`, and that to the typedef)
+    ds = X.dep_diffs([fn(FT, 'set')], [fn(FS, 'set')], (D, M), X.file_defs(FS))
+    assert [(d['kind'], d['name'], d['here'], d['there'], d['carry']) for d in ds] == [('macro', 'SAY', 'util.h.src:4', 'util.h.src:4', True)] and ds[0]['text_there'].endswith('break; } }') and '\\' not in ds[0]['text_there'], ds
+    df = X.dep_diffs([fn(FT, 'fire')], [fn(FS, 'fire')], (D, M), X.file_defs(FS))
+    assert [(d['kind'], d['name'], d['carry']) for d in df] == [('typedef', 'notify_t', True), ('proto', 'kind_of', True)], df                     # a prototype on one line that differs is carried too (another return type, a parameter of another type)
+    assert X.dep_diffs([fn(FT, 'set')], [fn(FT, 'set')], (D, M), (D, M)) == []
+    G, done = X.with_deps(FT, ds + df); L0 = XD_H.split('\n'); L1 = G['util.h.src'].split('\n')
+    assert done == ['SAY', 'notify_t', 'kind_of'] and len(L1) == len(L0) and L1[3] == ds[0]['text_there'] and L1[4] == '' and L1[6] == 'typedef int (*notify_t)(struct event *ev, void *arg);' and L1[14] == 'int kind_of(void);' and [i for i in range(len(L0)) if L0[i] != L1[i]] == [3, 4, 6, 14] and G['m.c.src'] == XD_C, L1[:8]
+    assert X.with_deps(FT, [dict(d, carry=False) for d in df]) == (None, 'nothing to carry') and X.dep_diffs([fn(G, 'set')], [fn(FS, 'set')], X.file_defs(G), X.file_defs(FS)) == []      # carried: the two agree
+    FP = dict(FT, **{'util.h.src': XD_H.replace('#define COUNT 8', '@7\n#define COUNT 8').replace('if (list[_i].code == (k)) break; \\\n', 'if (list[_i].code == (k)) break; \\\n@5\n')})
+    dp = X.dep_diffs([fn(FP, 'set')], [fn(FS, 'set')], X.file_defs(FP), X.file_defs(FS)); assert dp and X.with_deps(FP, dp) == (None, 'a pin inside the definition of SAY'), dp
+    FB = dict(FS, **{'util.h.src': H2.replace('    void *arg;\n} dev_t;', '    void *arg; int more;\n} dev_t;')})                                    # a struct with another member: told, not carried
+    db = [d for d in X.dep_diffs([fn(FT, 'fire')], [fn(FB, 'fire')], (D, M), X.file_defs(FB)) if d['name'] == 'dev_t']; assert db and db[0]['kind'] == 'typedef' and db[0]['carry'] is False, db
+    two = {'util.h.src': XD_H, 'util.h.other.src': XD_H.replace('#define COUNT 8', '#define COUNT 9'), 'm.c.src': XD_C}                             # a copy of the header for another variant: each file with its namesake
+    assert X.dep_diffs([fn(two, 'set')], [fn(FT, 'set')], X.file_defs(two), (D, M)) == []
+    t = X.deps_text(ds + df, 'other'); assert t.startswith('definitions the function depends on differ from those of other - no hunk of the function carries them: macro SAY (here util.h.src:4, there util.h.src:4); typedef notify_t (') and 'proto kind_of' in t, t
+    src = inspect.getsource(X.run)
+    for k_ in ("rec.get('reason') != 'same-text'", 'dep_submit(T, fnT, S, ds, e)', "lab='dep(%s)'", "'+dep(%s)'", 'deps_text(x[', "deps=dict(on=bool(deps)", 'DEPONLY.append('): assert k_ in src, k_
+    assert inspect.signature(X.run).parameters['deps'].default is True and cli.build_parser().parse_args(['crossport', '--no-deps']).no_deps and 'never applied by --apply' in inspect.getsource(cli.build_parser)
+    assert "if x.get('deps'): print('  skipped (replaces the definition" in inspect.getsource(cli.p_crossport) and 'deps (the stage `dependencies`' in X.run.__doc__
+
+def q1_same_distance_other_bytes_rows_at_other_offsets_and_the_digest():
+    """`recoder variants`: a variant whose functions are as far from the original as in the baseline was `same`, and nothing said
+    that the code of a function had changed - the grade and the size of the baseline, 101 other bytes. Such functions are
+    named (`bytes-changed:`, with --keep the bytes counted in the kept objects). A function with the rows of the original,
+    each as often, at other offsets read `rows 0` and nothing else: --rows names the rows with their offsets, original |
+    rebuild (core.row_places)."""
+    from .. import variants as V
+    A = ['0:10', '4:11', '8:12', '12:13', '16:x.h:7/d1', '20:14!']; B = ['0:10', '4:12', '8:11', '12:13', '16:x.h:7/d1', '20:14!']
+    assert core.row_bag(A) == core.row_bag(B) and core.bag_dist(core.row_bag(A), core.row_bag(B)) == 0 and core.line_dist(A, B) == 2      # the multiset measure says 0, the tables differ at two places
+    p = core.row_places(A, B); assert p['n'] == 2 and len(p['pairs']) == 2 and sorted(x for pr in p['pairs'] for x in pr if x) == ['4:11', '4:12', '8:11', '8:12'], p
+    assert core.row_places(A, A) == dict(n=0, pairs=[]) and core.row_places(['0:1'], ['0:1', '4:2'])['pairs'] == [['', '4:2']] and core.row_places(A, ['%d:1' % i for i in range(200)])['pairs'].__len__() == core.PLACES_MAX
+    assert core.place_text(dict(n=2, pairs=[['4:11', '4:12'], ['8:x.h:7/d1', '']])) == '+0x4 11 | +0x4 12; +0x8 x.h:7/d1 | -' and core.place_text(dict(n=40, pairs=[['4:11', '4:12']] * 3), 2).endswith(' ... (+38)')
+    cell = dict(rows=0, nrows=6, rows_missing=[], rows_surplus=[], rows_places=p); L = V._row_lines(lambda s: s, 'f', cell, True)
+    assert L[0] == '      f rows 0: the rows of the original, each as often (6)' and L[1].startswith('        2 row(s) at another place than in the original - offset and row, original | rebuild: ') and '+0x4 11' in L[1] and '+0x8 11' in L[1], L
+    assert len(V._row_lines(lambda s: s, 'f', dict(cell, rows_places=None), True)) == 1
+    src = inspect.getsource(core._linestate); assert "sig[f]['places'] = row_places(A, B)" in src and 'f in okset' in src and "'places': v['places']" in inspect.getsource(search.row_state) and "c['rows_places'] = bg['places']" in inspect.getsource(V._cell)
+    # the functions with the grade and the size of the baseline and other bytes
+    tn = next(iter(core.TARGETS))
+    bc = [dict(func='_Z4readv.part.10', symbol='_Z4readv.part.10', cu='m', grade='DIFF', watched=False, bytes=101), dict(func='w', symbol='w', cu='m', grade='MATCH', watched=True, bytes=0), dict(func='x', symbol='x', cu='m', grade='DIFF', watched=False)]
+    res = dict(target=tn, cus=['m'], watched=[], notes=[], counts={'same': 1}, jobs=2, kept=None, base=dict(cu={'m': [3, 4]}, funcs={}, line=0, rowdist=0, num=0),
+               variants=[dict(name='lpu', judge='same', cu={'m': [3, 4]}, dcu=0, funcs={}, other=[], moved=2, bytes_changed=bc, drows=0, dline=0, num=0, dnum=0, order=[], rowchg=[], scopechg=[], lostmatch=[])])
+    L = V.table(res); assert 'same' in L[2] and 'bytes-changed: w (relocations), ' in L[2] and '.part.10 101 B' in L[2] and ', x - the grade and the size of the baseline, other code bytes' in L[2] and 'more with other bytes' not in L[2], L[2]
+    src = inspect.getsource(V.run); assert "c['bytes_changed'] = True" in src and "r['bytes_changed'] = bchg" in src and '_bytes_count(keep' in src and "(c.get('d'), c.get('bt'), c.get('pool')) == (bc.get('d'), bc.get('bt'), bc.get('pool'))" in src
+    d_ = _tmp('bytes_')                                              # --keep: the bytes that differ, counted in the two kept objects
+    try:
+        fx = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures', 'dies'); os.makedirs(d_ + '/_base'); os.makedirs(d_ + '/v1')
+        if os.path.isfile(fx + '/dies_orig.o'):
+            raw = open(fx + '/dies_orig.o', 'rb').read(); from .. import fcmp as FC
+            O = FC.load(fx + '/dies_orig.o'); n, si = next((n, si) for n, si in O.func_syms() if n == 'leaf'); _, sh, v, sz, ty, bd = O.syms[si]; off = O.secs[sh]['sh_offset'] + (v & ~1)
+            mod = bytearray(raw); mod[off] ^= 0xff; mod[off + 2] ^= 0x01
+            open(d_ + '/_base/m.o', 'wb').write(raw); open(d_ + '/v1/m.o', 'wb').write(bytes(mod))
+            bq = [dict(func='leaf', symbol='leaf', cu='m', grade='DIFF', watched=True), dict(func='first', symbol='first', cu='m', grade='MATCH', watched=False), dict(func='nope', symbol='nope', cu='m', grade='DIFF', watched=False)]
+            V._bytes_count(d_, 'v1', bq); assert bq[0]['bytes'] == 2 and bq[1]['bytes'] == 0 and 'bytes' not in bq[2], bq
+            V._bytes_count(d_, 'gone', bq)                           # (objects that are not there: nothing is counted, nothing raised)
+    finally: shutil.rmtree(d_, ignore_errors=True)
+    for k in ('bytes_changed[{func, symbol, cu, grade, watched, bytes', 'rows_places{n, pairs'): assert k in contracts.CONTRACTS['variants'][2], k
+    assert 'bytes-changed:' in V.__doc__ and 'Rows at other offsets' in V.__doc__ and 'sha256 ... (the file of the baseline, byte for byte' in V.__doc__
+
+def q2_directive_pins():
+    """A pin '@N' is a line of the generated file and cannot go back: a block that stands later in the file than the lines it
+    is to be counted as needed `#line` directives written by hand, the returning one with a number worked out from the pin in
+    front and the lines between. The directive pins `@#N` / `@#` of an edited text are turned into those directives
+    (tools.linepad.directives; core.pin_directives for the files of an edit - `recoder variants`, `recoder apply-patch`)."""
+    src = 'int f(int a)\n{\n@10\n\tif (a) {\n\t\tlate();\n\t}\n@#5\n\tearly1();\n\tearly2();\n@#\n\ttail();\n@20\n\treturn 0;\n}'
+    for m in linepad.METHODS:
+        t = linepad.directives(m, src, 'x.c.src'); g = linepad.METHODS[m](t).split('\n')
+        assert [(i + 1, l) for i, l in enumerate(g) if l.startswith('#line')] == [(13, '#line 5'), (16, '#line 17')] and g[13] == '\tearly1();' and g[16] == '\ttail();' and g[19] == '\treturn 0;' and len(g) == 22, (m, g)      # the directive that returns names its own line + 1
+    t2 = linepad.directives('fit', src.replace('@#\n\ttail();\n', ''))                                   # no `@#`: the next pin returns by itself - the line in front of it becomes the directive
+    assert t2.split('\n')[9:12] == ['@19', '#line 20', '\treturn 0;'] and linepad.fit(t2).split('\n')[18:20] == ['#line 20', '\treturn 0;']
+    assert linepad.directives('pad', 'a\n@4\nb\n') == 'a\n@4\nb\n' and linepad.has_directive_pins('a\n@#3\n') and linepad.has_directive_pins('@#\n') and not linepad.has_directive_pins('a @#3\n@4\n')
+    lm = core.LineMap('x.c', 'x.c.src', linepad.directives('pad', src).split('\n'), linepad.linemap('pad', linepad.directives('pad', src)))
+    assert lm.cc[7] == ('x.c', 5) and lm.cc[8] == ('x.c', 6) and lm.cc[10] == ('x.c', 17) and lm.gen[10] == 17 and lm.cc[12] == ('x.c', 20)      # the block is counted as lines 5 and 6, the text behind `@#` as the lines it stands on
+    for bad, why in (('@#x\n', 'is no directive pin'), ('a\n@#\n', 'without a `@#N` in front of it'), ('a\n@#3\nb\n@1\nc', 'has no line in front of it')):
+        try: linepad.directives('pad', bad, 'x.c.src'); assert False, bad
+        except linepad.LinepadError as e: assert why in str(e) and str(e).startswith('x.c.src:'), e
+    try: linepad.pad(linepad.directives('pad', 'a\nb\nc\n@#1\nd\n@3\ne\n')); assert False                # the directive takes a line the stretch has not: the generator says so
+    except linepad.LinepadError as e: assert 'already passed' in str(e), e
+    tn = next(iter(core.TARGETS)); F = {'a.c.src': src, 'b.c.src': 'x\n@3\ny\n', 'n.h': '@#5\n'}
+    G, err = core.pin_directives(tn, F); assert err is None and G['a.c.src'].count('#line') == 2 and '@#' not in G['a.c.src'] and G['b.c.src'] == F['b.c.src'] and G['n.h'] == '@#5\n' and core.pin_directives(tn, {'b.c.src': 'x\n'})[0] == {'b.c.src': 'x\n'}
+    G, err = core.pin_directives(tn, {'a.c.src': 'a\n@#\n'}); assert G is None and err.startswith('directive pins of a.c.src: ') and 'without a `@#N`' in err, err
+    assert core.pin_hint('gen: @553 unreachable (already 556 lines)') == core.PIN_HINT and core.pin_hint('gen: line 4 already passed (at 9)') == core.PIN_HINT and core.pin_hint('cc: error') == '' and '`@#N`' in core.PIN_HINT
+    from .. import variants as V
+    src_ = inspect.getsource(V.run); assert src_.count('core.pin_directives(t, ') == 2 and "core.pin_hint('; '.join(errs))" in src_ and 'core.pin_directives(t, mods)' in inspect.getsource(cli.p_apply_patch)
+    assert 'Directive pins' in V.__doc__ and '`@#N`' in linepad.__doc__
+
+def q3_json_is_one_document_and_targets_by_any_of_their_names():
+    """`--json`: the document is all a command prints. What it writes to standard error - progress lines, notes - is the list
+    `stderr` of the document, and nothing follows it, so a caller that reads the two streams as one still parses one JSON
+    document (it failed with "Extra data"). And one way to name a target for every command: the name of the configuration,
+    the label of its build unit, the file name of its original (`variants prog.exe` said `no target` where `why prog.exe`
+    worked)."""
+    import io, contextlib
+    err = []; e0 = sys.stderr
+    with report.capture(err) as buf:
+        print('out 1'); print('progress 1', file=sys.stderr); sys.stderr.write('note\n\npartial'); print('out 2')
+    assert buf.getvalue() == 'out 1\nout 2\n' and err == ['progress 1', 'note', 'partial'] and sys.stderr is e0
+    with report.capture() as buf: print('x', file=sys.stderr if False else sys.stdout)
+    assert buf.getvalue() == 'x\n'
+    rep = report.Report('why', ['why', 'u', '--json']); assert 'stderr' not in rep.doc(); rep.stderr.append('l'); assert rep.doc()['stderr'] == ['l']
+    keep = (cli.p_contracts, sys.stderr, sys.stdout); out = io.StringIO(); real_err = io.StringIO()
+    def fake(a): print('table'); print('  [x] 1/2 build(s)', file=sys.stderr); return dict(commands=1)
+    try:
+        cli.p_contracts = fake; sys.stderr = real_err; sys.stdout = out
+        try: cli.main(['contracts', '--json'])
+        except SystemExit as e: code = e.code
+        after = sys.stderr
+    finally: cli.p_contracts, sys.stderr, sys.stdout = keep
+    doc = json.loads(out.getvalue()); assert out.getvalue().count('\n') == 1 and code == 0 and doc['result']['text'] == ['table'] and doc['stderr'] == ['  [x] 1/2 build(s)'] and real_err.getvalue() == '', (out.getvalue()[:200], real_err.getvalue())
+    assert isinstance(after, report._Null) and after.write('late') == 4 and after.flush() is None                 # what an exit handler says once the document is out is dropped
+    # ... and what a process below the command writes to the descriptors it inherits: a child that prints to both streams
+    d_ = _tmp('json_'); so_ = d_ + '/out'; se_ = d_ + '/err'
+    try:
+        prog = ('import sys, subprocess\nfrom recoder import cli\n'
+                'def fake(a):\n    print("table")\n    subprocess.run([sys.executable, "-c", "import sys; print(\'child out\'); print(\'child err\', file=sys.stderr)"])\n    return dict(commands=1)\n'
+                'cli.p_contracts = fake\ncli.main(["contracts", "--json"])\n')
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))] + [x for x in os.environ.get('PYTHONPATH', '').split(os.pathsep) if x]))
+        with open(so_, 'wb') as fo: r = subprocess.run([sys.executable, '-c', prog], stdout=fo, stderr=subprocess.STDOUT, env=env, stdin=subprocess.DEVNULL, timeout=300)      # (the two streams as one)
+        txt = open(so_).read(); doc = json.loads(txt); assert r.returncode == 0 and txt.count('\n') == 1 and doc['result']['text'] == ['table'] and doc['stray'] == ['child out'] and doc['stderr'] == ['child err'], txt[:400]
+    finally: shutil.rmtree(d_, ignore_errors=True)
+    fc = report.FdCapture(); os.write(1, b'raw out\n'); os.write(2, b'raw err\n\n'); a_, b_ = fc.stop(); assert (a_, b_) == (['raw out'], ['raw err']) and fc.stop() == ([], []), (a_, b_)
+    assert 'report.FdCapture()' in inspect.getsource(cli.main) and 'stray[lines]' in contracts.markdown(cli.build_parser())
+    import argparse as _ap                                           # `containers run` passes the output of its command on as it comes (standard error), the document alone on standard output
+    assert cli._passes_output(_ap.Namespace(cmd='containers', op='run')) and not cli._passes_output(_ap.Namespace(cmd='containers', op='list')) and not cli._passes_output(_ap.Namespace(cmd='why')) and 'stdout=sys.__stderr__ if a.json else None' in inspect.getsource(cli.p_containers)
+    assert 'stderr[lines]' in contracts.markdown(cli.build_parser()) and 'report.capture(rep.stderr)' in inspect.getsource(cli.main) and 'report.quiet_stderr()' in inspect.getsource(cli.main)
+    # target names
+    tn = next(iter(core.TARGETS)); T = core.TARGETS[tn]; ob = os.path.basename(T['orig'])
+    assert core.target_key(tn) == tn and core.target_key(tn.upper()) == tn and core.target_key('no-such-target') is None and core.target_key('') is None and core.target_key(None) is None
+    if sum(1 for x in core.TARGETS.values() if os.path.basename(x['orig']).lower() == ob.lower()) == 1 and ob.lower() not in {k.lower() for k in core.TARGETS if k != tn}: assert core.target_key(ob) == tn and core.target_key(ob.upper()) == tn
+    for u in C.units:
+        assert core.unit_key(u['name']) == u['name']
+        lab = str(u.get('label') or '')
+        if lab and sum(1 for w in C.units if lab.lower() in {w['name'].lower(), str(w.get('label', '')).lower()} | {os.path.basename(o).lower() for o, p in w['prod']}) == 1: assert core.unit_key(lab) == u['name'], lab
+    assert core.unit_key('no-such-unit') is None
+    import argparse
+    a = argparse.Namespace(cmd='variants', target=tn.upper(), spec='s.py'); cli._target_names(a, C); assert a.target == tn
+    a = argparse.Namespace(cmd='variants', target='no-such-target'); cli._target_names(a, C); assert a.target == 'no-such-target'      # (left for the command to report)
+    a = argparse.Namespace(cmd='crossport', to='%s,nope' % tn.upper(), sources=[tn.upper()], target=None); cli._target_names(a, C); assert a.to == '%s,nope' % tn and a.sources == [tn]
+    a = argparse.Namespace(cmd='why', target=tn.upper()); cli._target_names(a, C); assert a.target == tn.upper()                        # (cmp / why / lint / dies read a unit, a CU or a file themselves)
+    a = argparse.Namespace(cmd='status', targets=[C.units[0]['name'].upper()], target=None); cli._target_names(a, C); assert a.targets == [C.units[0]['name']]
+    assert 'variants' in cli.TARGET_CMDS and 'apply-patch' in cli.TARGET_CMDS and 'isolate' in cli.TARGET_CMDS and 'why' not in cli.TARGET_CMDS and '_target_names(a, cfg)' in inspect.getsource(cli.main)
+
+def q4_every_line_function_and_probabilities_for_gcc46():
+    """`status -v` cut the list of the functions whose line table differs after five (`...`) - the sixth had to be looked up
+    elsewhere: -v names them all. `recoder bbro --prob` was refused for a dump of GCC 4.6; there too an edge takes the
+    frequency of its source block x the probability asked for."""
+    from .. import status as ST, bbro as BB
+    ln = {'m': {'f%d' % i: [i, i + 1] for i in range(1, 8)}, 'n': {'g': [0, 2]}}
+    t5 = ST.line_text(ln); tall = ST.line_text(ln, show=None)
+    assert t5.startswith('line 8 over 2 CU(s), 28 row(s) differ (m: f1 1, ') and t5.endswith(' ...)') and 'f6' not in t5 and tall.endswith('m: f7 7, n: g 0 (the rows of the original at other places: 2))') and ' ...' not in tall and 'f6 6' in tall, (t5, tall)
+    assert 'line_text(cur.get(\'line\'), show=None)' in inspect.getsource(ST.link_lines) and ST.line_text(None, show=None) == ''
+    g = BB.G(); g.freq = {2: 1000, 3: 700, 4: 300, 5: 1000}; mk = lambda d, p, s: [d, p, {'can_fallthru'}, s, (g.freq[s] * p + 5000) // 10000]
+    g.succ = {2: [mk(3, 7000, 2), mk(4, 3000, 2)], 3: [mk(5, 10000, 3)], 4: [mk(5, 10000, 4)], 5: []}; g.pred = {b: [e for es in g.succ.values() for e in es if e[0] == b] for b in g.succ}
+    h = BB._reprob(g, {(2, 3): 2000, (2, 4): 8000}); assert [e[1] for e in h.succ[2]] == [2000, 8000] and [e[4] for e in h.succ[2]] == [200, 800] and [e[4] for e in g.succ[2]] == [700, 300] and [(e[3], e[0]) for e in h.pred[5]] == [(3, 5), (4, 5)]      # the edge: its source block's frequency x the new probability (the graph asked is a copy)
+    g.final = [2, 3, 4, 5]; g.entry = 2
+    fl, P = BB.flow(g, {(2, 3): 2000}); assert P == {(2, 3): 2000, (2, 4): 8000} and fl == {3: 200, 4: 800}, (fl, P)                      # the other edge of the block shares the rest; the frequencies that follow
+    src = inspect.getsource(BB.what_if); assert 'can be given for a dump of GCC 4.7 or later only' not in src and 'fl, P = flow(g, pr)' in src and 'g.entry = getattr(g, \'entry\', None) or g.first' in inspect.getsource(BB.graph)
+    hlp = inspect.getsource(cli.build_parser); assert 'what-if: the probability P in per cent of the edge from block SRC to block DST (repeatable; dumps of GCC 4.6 and of 4.7 and later)' in hlp and 'dumps of GCC 4.6 as well' in contracts.CONTRACTS['bbro'][2]
+
+def q5_crossport_one_function_under_two_names():
+    """A function that carries another name in another variant (`poll_thread` here, `poll_thr` there) got no candidate from
+    it: the pairs are made by name. `[crossport] alias` of the configuration lists such names; a function of the destination
+    is paired with the function of the source that carries another name of its group, and the text of the source is read
+    with the names of the destination, so no hunk renames the function."""
+    X = crossport; G = [['poll_thread', 'poll_thr'], ['open_dev', 'dev_open', 'open_device']]
+    assert X.alias_map(G, {'poll_thread', 'main', 'dev_open'}, {'poll_thr', 'main', 'open_dev'}) == {'poll_thread': 'poll_thr', 'dev_open': 'open_dev'}
+    assert X.alias_map(G, {'poll_thread'}, {'poll_thread', 'poll_thr'}) == {} and X.alias_map(G, {'poll_thread'}, {'main'}) == {} and X.alias_map(G, {'dev_open', 'open_device'}, {'open_dev'}) == {} and X.alias_map([], {'a'}, {'b'}) == {}      # the same name on both sides, no partner, two candidates: nothing
+    ren = {'poll_thread': 'poll_thr'}; L = ['static void *poll_thread(void *arg)', '{', '\tlog("poll_thread");  /* poll_thread_x, s.poll_thread */', '\treturn poll_thread2(arg) ? poll_thread : 0;', '}']
+    R = X.alias_lines(L, ren); assert R[0] == 'static void *poll_thr(void *arg)' and R[2] == '\tlog("poll_thr");  /* poll_thread_x, s.poll_thread */' and R[3] == '\treturn poll_thread2(arg) ? poll_thr : 0;' and X.alias_lines(L, {}) is L and X.alias_lines(['x'], ren) == ['x']
+    assert X._ren_keys({'poll_thread': 1, 'main': 2}, ren) == {'poll_thr': 1, 'main': 2} and X._ren_keys({'a': 1}, {}) == {'a': 1}
+    import collections
+    k = X._ren_keys(collections.Counter({'poll_thread': 3}), ren); assert isinstance(k, collections.Counter) and k['poll_thr'] == 3
+    c = dict(src='S', name='poll_thread', before=L, after=L, when='now'); c2 = X._ren_change(c, ren); assert c2['name'] == 'poll_thr' and c2['after'][0] == R[0] and c['after'] is L and X._ren_change(dict(c, name='other', before=['x'], after=['y']), ren)['name'] == 'other'
+    h = X._ren_change(dict(c, name='main', hname='poll_thread'), ren); assert h['name'] == 'main' and h['hname'] == 'poll_thr'
+    keep = core.C.raw.get('crossport')
+    try:
+        core.C.raw['crossport'] = dict(keep or {}, alias=[['a', 'b'], ['solo'], 'nolist', ['x', 'y', 'z']]); assert X.alias_groups() == [['a', 'b'], ['x', 'y', 'z']]
+        core.C.raw['crossport'] = {}; assert X.alias_groups() == []
+    finally:
+        if keep is None: core.C.raw.pop('crossport', None)
+        else: core.C.raw['crossport'] = keep
+    src = inspect.getsource(X.run)
+    for k_ in ('AL = alias_groups()', 'am = alias_map(AL, _own_rows(con, S), _own_rows(con, T)) if AL else {}', 'oks = _ren_keys(oks0, am)', 'chg = [_ren_change(c, am) for c in chg0]', 'skip=sk, ren=am)', 'only |= {n for g in AL if only & set(g) for n in g}', 'back.get(rec[\'name\'], rec[\'name\'])'): assert k_ in src, k_
+    src = inspect.getsource(X.current_changes); assert 'SL = alias_lines(cs.L, ren)' in src and "' [%s there]' % sname" in src and 'h = ren.get(h, h)' in src and 'alias = [["name", "other name"], ...]' in config.__doc__ and '`[crossport] alias' in X.__doc__
+
+def q6_crossport_prototypes_heads_and_the_inline_functions_of_a_header():
+    """A change of a type in a header - the parameter of an inline function `int size` there, `unsigned int size` here, the
+    prototype of the function it passes the value on to - decides the line rows of the functions the inline function is
+    inlined into, and crossport carried none of it: a prototype was told and not carried, the head of a definition was not
+    looked at, a pair whose text is the same in both variants was no pair of the line-table stage, and an inline function
+    with a body of its own was no helper. The dependencies of a function are now also the prototypes and the heads of the
+    functions it calls - through the inline functions among them -, a name with a prototype in a header and a definition in a
+    source file is carried in both files, and of a definition the head alone is replaced."""
+    X = crossport
+    Hh = '#define LIM 4\nextern "C" {\nint lib(int a, int size);\nstatic inline int get(int id, int size)\n{\n\treturn lib(id, size);\n}\nstatic int twice(int a) { return a + a; } /* note */\n}\n'
+    Cc = '#include "x.h"\nint user(int a)\n{\n\treturn get(a, 3) + twice(a);\n}\nint lib(int a,\n        int size)\n{\treturn a + size;\n}\n'
+    Fh = {'x.h.src': Hh, 'm.c.src': Cc}
+    Ft = {'x.h.src': Hh.replace('int lib(int a, int size);', 'int lib(int a, unsigned int size);').replace('get(int id, int size)', 'get(int id, unsigned int size)').replace('static int twice', 'static inline int twice'),
+          'm.c.src': Cc.replace('int lib(int a,\n        int size)', 'int lib(int a,\n        unsigned int size)')}
+    (D, M) = dh = X.file_defs(Fh); dt = X.file_defs(Ft); k = lambda n: [(d['kind'], d['file'], d['line'], d['last'], d.get('col')) for d in D[n]]
+    assert k('get') == [('head', 'x.h.src', 3, 4, 0)] and D['get'][0]['calls'] == ['lib'] and D['get'][0]['norm'] == 'static inline int get(int id,int size)' and k('twice') == [('head', 'x.h.src', 7, 7, 24)] and D['twice'][0]['calls'] == []      # (inside `extern "C" { }` too)
+    assert k('lib') == [('head', 'm.c.src', 5, 7, 0), ('proto', 'x.h.src', 2, 2, None)] and 'calls' not in D['lib'][0] and k('user') == [('head', 'm.c.src', 1, 2, 0)] and 'calls' not in D['user'][0]      # (a plain function of a source file is not inlined into the callers of another unit: its body is not followed)
+    user = Cc.split('\n')[1:5]; used = X.dep_names([user], D, M); assert {'get', 'twice', 'lib'} <= used                                 # lib: by way of the inline function that calls it
+    ds = X.dep_diffs([user], [user], dh, dt)
+    assert [(d['name'], d['kind'], d['here'], d['carry']) for d in ds] == [('get', 'head', 'x.h.src:4', True), ('lib', 'head', 'm.c.src:6', True), ('lib', 'proto', 'x.h.src:3', True), ('twice', 'head', 'x.h.src:8', True)], ds
+    assert ds[0]['text_there'] == 'static inline int get(int id, unsigned int size)' and ds[1]['text_there'] == 'int lib(int a, unsigned int size)' and ds[2]['text_there'] == 'int lib(int a, unsigned int size);'
+    G, what = X.with_deps(Fh, ds); Lh = G['x.h.src'].split('\n'); Lc = G['m.c.src'].split('\n')
+    assert what == ['get', 'lib', 'twice'] and Lh == Ft['x.h.src'].split('\n') and Lc[5:8] == ['int lib(int a, unsigned int size)', '', '{\treturn a + size;'] and len(Lc) == len(Cc.split('\n')), (Lh, Lc)      # the head on its first line, the brace and the body where they were, no line of a file moves
+    assert Lh[7] == 'static inline int twice(int a) { return a + a; } /* note */' and X.dep_diffs([user], [user], X.file_defs(G), dt) == []   # (a body behind the brace on the line of the head stays; carried: the two agree)
+    assert X.with_deps(Fh, [ds[2]])[1] == ['lib'] and X.with_deps({'x.h.src': Hh.replace('static inline int get', '@4\nstatic inline int get').replace('get(int id, int size)\n', 'get(int id, int size)\n@6\n'), 'm.c.src': Cc}, [ds[0]])[0] is None
+    Fu = dict(Ft, **{'x.h.src': Ft['x.h.src'].replace('int lib(int a, unsigned int size);', 'int lib(int a, count_t size);').replace('get(int id, unsigned int size)', 'get(int id, unsigned int len)')})
+    du = {(d['name'], d['kind']): d['carry'] for d in X.dep_diffs([user], [user], dh, X.file_defs(Fu))}
+    assert du[('lib', 'proto')] is False and du[('get', 'head')] is False and du[('lib', 'head')] is True and du[('twice', 'head')] is True, du      # a type this variant does not define, a parameter under another name: told, not carried
+    assert X.DEP_KINDS == ('macro', 'typedef', 'proto', 'head') and X._HEADER.search('a/x.h.src') and X._HEADER.search('y.inc') and not X._HEADER.search('m.c.src')
+    inf = X.info('zz', Fh); assert 'get' not in inf['funcs'] and inf['wrapped'].get('get') == 'x.h.src' and inf['funcs'].get('user') == 'm.c.src'
+    assert X.helpers_of('user', inf, set()) == [] and X.helpers_of('user', inf, set(), wide=True) == ['get', 'twice', 'lib'] and X.helpers_of('user', inf, {'get', 'lib'}, wide=True) == ['twice']      # the line-table stage follows the inline functions of a wrapped header
+    src = inspect.getsource(X.run)
+    for k_ in ("LSAME += [(T, lbad[b], S) for b, w in lsk.items() if w == 'same-text' and b in lbad]", 'for T, fnT, S in LSAME:', 'DEPONLY.append((T, fnT, S, d)); LINE.add((T, fnT))', '(BL if (T, fnT) in LINE else B).get((T, ctxs[(T, fnT)][2]))', 'same_text=LDEPS',
+               'not (lay and en not in rws and en not in rows)'): assert k_ in src, k_
+    src = inspect.getsource(X.current_changes); assert "if layout: own = own - {n for n, f in (si.get('wrapped') or si['funcs']).items() if _HEADER.search(f)}" in src and 'helpers_of(sname, si, own, wide=layout)' in src
+    for k_ in ('kind (macro | typedef | proto | head', 'lines.same_text[{target, func, name, src, deps[], tried{judge: n}}]', '`[crossport] alias` of the configuration'): assert k_ in contracts.CONTRACTS['crossport'][2], k_
+    assert 'head of a function it calls' in X.__doc__ and "d.get('calls', ())" in inspect.getsource(X.dep_names)
+
+def _mini_elf(path, secs, syms=(), loads=None, etype=2):
+    """A small ARM ELF file written by hand, for the tests that read a linked file: secs = [(name, type (1 PROGBITS, 8 NOBITS),
+    flags (2 alloc, 4 exec, 1 write), address, bytes, alignment)], syms = [(name, value, size, info (type | bind << 4), section
+    name)] - all local -; one LOAD segment over the loaded sections (loads: [(flags, first section, last section)] for more).
+    -> path."""
+    import struct
+    names = [''] + [s[0] for s in secs] + ['.symtab', '.strtab', '.shstrtab']; idx = {n: i for i, n in enumerate(names)}
+    strtab = b'\0'; so = {'': 0}
+    for s in syms:
+        if s[0] not in so: so[s[0]] = len(strtab); strtab += s[0].encode() + b'\0'
+    symtab = bytes(16) + b''.join(struct.pack('<IIIBBH', so[n], v, sz, info, 0, idx[sn]) for n, v, sz, info, sn in syms)
+    shstr = b'\0'; sho = {}
+    for n in names[1:]: sho[n] = len(shstr); shstr += n.encode() + b'\0'
+    every = list(secs) + [('.symtab', 2, 0, 0, symtab, 4), ('.strtab', 3, 0, 0, strtab, 1), ('.shstrtab', 3, 0, 0, shstr, 1)]
+    loads = loads or [(5, next(s[0] for s in secs if s[2] & 2), [s[0] for s in secs if s[2] & 2][-1])]
+    off = 52 + 32 * len(loads); body = b''; hdrs = [bytes(40)]; at = {}
+    for n, ty, fl, addr, data, al in every:
+        body += bytes((-(off + len(body))) % al); o = off + len(body); at[n] = (o, addr, len(data), ty)
+        if ty != 8: body += data
+        hdrs.append(struct.pack('<10I', sho[n], ty, fl, addr, o, len(data), idx['.strtab'] if n == '.symtab' else 0, len(syms) + 1 if n == '.symtab' else 0, al, 16 if n == '.symtab' else 0))
+    body += bytes((-(off + len(body))) % 4); shoff = off + len(body)
+    ph = b''
+    for fl, a, b in loads:
+        fsz = sum(1 for _ in ()) or (at[b][0] + (at[b][2] if at[b][3] != 8 else 0) - at[a][0]); msz = at[b][1] + at[b][2] - at[a][1]
+        ph += struct.pack('<8I', 1, at[a][0], at[a][1], at[a][1], fsz, msz, fl, 0x1000)
+    eh = b'\x7fELF' + bytes([1, 1, 1, 0]) + bytes(8) + struct.pack('<HHIIIIIHHHHHH', etype, 40, 1, 0, 52, shoff, 0x5000000, 52, 32, len(loads), 40, len(hdrs), idx['.shstrtab'])
+    with open(path, 'wb') as f: f.write(eh + ph + body + b''.join(hdrs))
+    return path
+
+def t1_link_gate_counts_veneers_debug_shares_and_the_alignment_behind_the_image_apart():
+    """layout.py (DETAIL 3): what the link gate of `apply-patch` / `variants` holds an edit to, where the sizes move for reasons
+    that are not the edit's: the veneers of the linker (function symbols without a name - Cortex-A8 erratum veneers: code in
+    `.text`, symbols in `.symtab`) are counted apart and never held; the shares the functions have of `.debug_ranges` and
+    `.debug_frame` are own parts (a function whose range lists reach the original while another function's differ the other
+    way is no regression; one whose lists end further is, and so is the remainder of the section); the alignment between the
+    sections that are not loaded is said and not held (the same edit was accepted in one target and rejected in the other by
+    2 bytes of it) - only the bytes that are exactly what the alignment of the section behind them asks for (sh_addralign),
+    no allowance; the padding of a loaded code section is excused by the code of that section or by the veneers that changed
+    there, as far as alignment goes (twice the alignment of the section per function or veneer, and the bytes of the
+    veneers) - nothing else that follows is, and no figure is by the parts of one section; a debug section whose shares one
+    of the three files does not give is judged whole. Each rule with what it accepts now and what it still rejects; the
+    parts read from a file written by hand."""
+    from .. import layout as LY, variants as V
+    import io, struct, contextlib, copy
+    def mk(sha, funcs, text, symtab=0x100, ven=(), tailpad=0, rwgap=0, other=(0, 0), al=None, rodata=0, linehdr=0x20, noal=False):
+        # funcs = {name: [code, unwind entry, line program, range lists, frame entry]}; other = bytes of .debug_ranges / .debug_frame that are no function's;
+        # al = {section | 'shdr': alignment} (`.text` 4, the others 1 when not given: no gaps), tailpad = bytes in front of the section header table that are no alignment,
+        # rodata = bytes of a `.rodata` behind the unwind tables, noal = a record without the alignments (rows of four items, no shoff / shal)
+        AL = dict({'.text': 4}, **(al or {})); A_ = lambda n: AL.get(n, 1)
+        a = 0x1000; secs = {}; sections = {}; rows = {n: ['.text', r[0], r[1], 8, 0, r[2], 0] for n, r in funcs.items()}
+        for n, sz in (('.text', text), ('.ARM.extab', sum(r[1] for r in funcs.values())), ('.ARM.exidx', 8 * len(funcs)), ('.rodata', rodata)):
+            if n == '.rodata' and not sz: continue
+            secs[n] = [a, a, sz, 1, A_(n)]; sections[n] = [a, sz]; a += sz
+        rxend = a; a += rwgap; rw = 0x10000 + a; secs['.data'] = [rw, a, 0x40, 1, A_('.data')]; sections['.data'] = [rw, 0x40]; a += 0x40
+        for n, sz in (('.debug_line', linehdr + sum(r[2] for r in funcs.values())), ('.debug_ranges', other[0] + sum(r[3] for r in funcs.values())), ('.debug_frame', other[1] + sum(r[4] for r in funcs.values())), ('.symtab', symtab)):
+            a += (-a) % A_(n); secs[n] = [0, a, sz, 0, A_(n)]; a += sz
+        shdr = 40 * (len(secs) + 1); shoff = a + (-a) % A_('shdr') + tailpad
+        d = dict(v=LY.DETAIL, secs=secs, funcs=rows, unwind=True, line=True, dbg={n: [r[3], r[4]] for n, r in funcs.items() if r[3] or r[4]}, glue=dict(veneers=[list(v) for v in ven], stubs={}), shdr=shdr, shoff=shoff, shal=A_('shdr'))
+        if noal: d['secs'] = {n: r[:4] for n, r in secs.items()}; d.pop('shoff'); d.pop('shal')
+        return dict(size=shoff + shdr, sha=sha, elf=True, type='ET_EXEC', sections=sections, loads=[dict(name='RX', offset=0, vaddr=0, filesz=rxend, memsz=rxend), dict(name='RW', offset=rxend + rwgap, vaddr=rw, filesz=0x40, memsz=0x40)], detail=d)
+    # (1) a veneer of the linker: a function reaches the original, the addresses behind it move, the linker mends a branch of a library function
+    ven = [0x1f000, 10, 3, '.text', 'g', 0x8ffe]; Fn = dict(f=[100, 0, 30, 0, 0], g=[200, 0, 30, 0, 0]); O = mk('o', Fn, 320); B = mk('b', dict(Fn, f=[96, 0, 30, 0, 0]), 316)
+    c = LY.compare(O, B, mk('a', Fn, 332, symtab=0x100 + 48, ven=[ven]))                     # before: held to `.symtab` (+48) - now accepted, and said
+    assert c['held'] == [] and c['explained'] == ['.text', '.symtab', 'RX filesz', 'RX memsz', 'RW offset', 'size'] and c['held_kind'] is None and c['parts']['veneers'] == [[], [], [ven]], (c['held'], c['explained'])
+    bd = LY.breakdown(c)
+    assert bd[0].endswith('end further from the original by parts it does not alter or by veneers of the linker') and bd[2].startswith('  veneers of the linker: 0 -> 1 (original 0) - .text +0 B -> +10 B against the original, .symtab +0 B -> +48 B against the original; they follow the addresses') and bd[3] == '    veneer of the edit at 0x1f000 (10 B, 3 symbols) for the branch at 0x8ffe in g', bd[:4]
+    assert '  .symtab 0x100 -> 0x130 (original 0x100, +0 -> +48), veneers of the linker 0 -> 48 B (original 0; not held): further by the veneers of the linker alone' in bd and LY.sections_text(c).startswith('.symtab +0 -> +48 B: veneers of the linker +0 -> +48 (not held) | .text -4 -> +12 B: veneers of the linker +0 -> +10 (not held), f code -4 -> +0, padding +0 -> +2'), (bd, LY.sections_text(c))
+    c = LY.compare(O, mk('b', Fn, 320), mk('a', Fn, 332, symtab=0x100 + 48, ven=[ven])); assert c['held'] == [] and '.symtab' in c['explained']      # the veneer alone (an instruction at the boundary became a branch): not held either
+    c = LY.compare(O, B, mk('a', dict(Fn, f=[96, 0, 30, 0, 0]), 316, symtab=0x100 + 16))       # still rejected: a symbol more that is no veneer's
+    assert c['held'] == ['.symtab', 'size'] and c['held_kind'] == 'own' and c['held_where'] == 'not loaded' and LY.sections_text(c) == '.symtab +0 -> +16 B: the section +0 -> +16 AWAY', (c['held'], LY.sections_text(c))
+    c = LY.compare(O, B, mk('a', dict(Fn, f=[92, 0, 30, 0, 0]), 324, symtab=0x100 + 48, ven=[ven]))        # still rejected: the function further, whatever the veneer does
+    assert c['held'] == ['f code', 'size'] and c['held_kind'] == 'own' and c['held_where'] == 'loaded' and '.symtab' in c['explained']
+    c = LY.compare(O, B, mk('a', dict(Fn, f=[98, 0, 30, 0, 0]), 336, symtab=0x100 + 48, ven=[ven]))        # still rejected: the function closer and not the original's, the padding 8 further (the veneer taken out of the padding first)
+    assert c['held'][0] == '.text padding' and c['held_kind'] == 'follows' and LY.held_text(c).startswith('.text padding 20 -> 28 (original 20), .text 0x13c -> 0x150 (original 0x140)') and LY.breakdown(c)[-1].startswith('  (held to what follows only: every own part the edit alters ends closer to the original or as far as before'), (c['held'], LY.breakdown(c)[-1])
+    assert 'padding +0 -> +8 AWAY, veneers of the linker +0 -> +10 (not held), f code -4 -> -2' in LY.sections_text(c) and 'in what is loaded' in LY.kind_text(c)
+    # (2) the shares of .debug_ranges and .debug_frame: f's lists reach the original, g's - which the edit does not alter - are 16 bytes over
+    Fn = dict(f=[100, 0, 33, 80, 16], g=[200, 0, 30, 368, 20]); O = mk('o', Fn, 320, other=(16, 16)); B = mk('b', dict(f=[100, 0, 29, 72, 16], g=[200, 0, 30, 384, 20]), 320, other=(16, 16))
+    c = LY.compare(O, B, mk('a', dict(f=[100, 0, 33, 80, 16], g=[200, 0, 30, 384, 20]), 320, other=(16, 16)))      # before: held to `.debug_ranges` (+8 -> +16)
+    assert c['held'] == [] and c['explained'] == ['.debug_ranges', 'size'] and '  .debug_ranges 0x1d8 -> 0x1e0 (original 0x1d0, +8 -> +16): further only by parts the edit does not alter (g range lists +16)' in LY.breakdown(c), (c['held'], LY.breakdown(c))
+    assert LY.breakdown(c)[1] == '  f: line program 29 -> 33 (original 33) =, range lists 72 -> 80 (original 80) =' and LY.sections_text(c) == '.debug_ranges +8 -> +16 B: f range lists -8 -> +0; not altered +16 (g range lists +16)'
+    c = LY.compare(O, B, mk('a', dict(f=[100, 0, 29, 64, 16], g=[200, 0, 30, 384, 20]), 320, other=(16, 16)))      # still rejected: f's lists further - although the section ends AT the original's size
+    assert c['held'] == ['f range lists'] and c['held_where'] == 'not loaded' and LY.held_text(c) == 'f range lists 72 -> 64 (original 80), .debug_ranges 0x1d8 -> 0x1d0 (original 0x1d0)', (c['held'], LY.held_text(c))
+    c = LY.compare(O, B, mk('a', dict(f=[100, 0, 29, 72, 16], g=[200, 0, 30, 384, 20]), 320, other=(24, 16)))      # still rejected: the remainder (the lists of the units) - no function's, judged by itself
+    assert c['held'] == ['.debug_ranges lists of no function', 'size'] and c['held_kind'] == 'own'
+    c = LY.compare(O, B, mk('a', dict(f=[100, 0, 29, 80, 16], g=[200, 0, 30, 384, 24]), 320, other=(16, 16)))      # still rejected: a frame entry further
+    assert c['held'] == ['g frame entry', 'size'] and c['explained'] == ['.debug_ranges'] and '  g: frame entry 20 -> 24 (original 20) AWAY' in LY.breakdown(c)
+    # (3) the alignment behind the loaded image (`.debug_frame`, `.symtab` and the section header table aligned to 4): every section closer, the
+    # sum further, the gap in front of `.debug_frame` one byte shorter - before: held to `size` by it. Taken out of what follows are the bytes
+    # that ARE alignment: a gap that is exactly what the alignment of the section behind it asks for - no allowance of a few bytes per section
+    al4 = {'.debug_frame': 4, '.symtab': 4, 'shdr': 4}; k3 = dict(other=(16, 16), al=al4)
+    O3 = mk('o', Fn, 320, **k3); B = mk('b', dict(f=[100, 0, 27, 88, 16], g=[200, 0, 24, 368, 20]), 320, symtab=0x100 - 32, **k3); fa = dict(f=[100, 0, 31, 81, 16], g=[200, 0, 24, 368, 20])
+    assert [LY._tail_pad(x) for x in (O3, B)] == [(1, 4, 1), (1, 4, 1)] and LY._tail_pad(mk('a', fa, 320, symtab=0x100 - 32, **k3)) == (0, 4, 0)
+    c = LY.compare(O3, B, mk('a', fa, 320, symtab=0x100 - 32, **k3)); r = c['rows'][-1]
+    assert c['held'] == [] and c['explained'] == ['size'] and not c['parts']['excused'] and r['name'] == 'size' and r['tail'] == [1, 1, 0] and r['before'] - r['orig'] == -36 and r['after'] - r['orig'] == -40, (c['held'], r)
+    assert LY.breakdown(c)[-1].endswith('; the alignment between the sections that are not loaded +0 -> -1 B against the original (it follows their sizes: not held)'), LY.breakdown(c)[-1]
+    c = LY.compare(O3, B, mk('a', fa, 320, symtab=0x100 - 32, rwgap=4, **k3))                       # still rejected: alignment INSIDE the loaded image (where the RW segment begins)
+    assert c['held'] == ['RW offset'] and c['held_kind'] == 'follows' and c['held_where'] == 'loaded' and '  RW offset 0x1150 -> 0x1154 (original 0x1150, +0 -> +4): AWAY - by the alignment between its sections (+0 -> +4)' in LY.breakdown(c), (c['held'], LY.breakdown(c))
+    A = mk('a', fa, 320, symtab=0x100 - 32, tailpad=80, **k3); c = LY.compare(O3, B, A)              # still rejected: bytes behind the image that are no alignment (80 in front of the table, where its alignment asks for none)
+    assert c['held'] == ['size'] and LY._tail_pad(A) == (80, 4, 0) and c['rows'][-1]['tail'] == [1, 1, 0] and c['rows'][-1]['by'] == ['the alignment between its sections (+0 -> +80)'], (c['held'], c['rows'][-1])
+    A = mk('a', fa, 320, symtab=0x100 - 32, tailpad=3, **k3); c = LY.compare(O3, B, A)               # still rejected: 3 bytes - far below the 4 x (sections + 1) a rule of thumb let pass - that no alignment asks for
+    assert LY._tail_pad(A) == (3, 4, 0) and c['held'] == ['size'] and c['rows'][-1]['tail'] == [1, 1, 0] and c['rows'][-1]['by'] == ['the alignment between its sections (+0 -> +3)'], (LY._tail_pad(A), c['held'], c['rows'][-1])
+    k3n = dict(k3, noal=True); c = LY.compare(mk('o', Fn, 320, **k3n), mk('b', dict(f=[100, 0, 27, 88, 16], g=[200, 0, 24, 368, 20]), 320, symtab=0x100 - 32, **k3n), mk('a', fa, 320, symtab=0x100 - 32, **k3n))
+    assert c['held'] == ['size'] and 'tail' not in c['rows'][-1] and LY._tail_pad(mk('o', Fn, 320, **k3n)) == (1, 4, None)      # a record without the alignments: nothing is taken for alignment
+    # (4) what follows in a section is excused by the own parts of THAT section: the code reaches the original, the line program does not yet
+    Fn = dict(s=[88, 0, 40, 0, 0], r=[40, 0, 30, 0, 0], q=[64, 0, 30, 0, 0]); O = mk('o', Fn, 204); B = mk('b', dict(Fn, s=[80, 0, 30, 0, 0], r=[44, 0, 30, 0, 0]), 204)
+    c = LY.compare(O, B, mk('a', dict(Fn, s=[88, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 216))                         # before: held to `.text padding` (the line program is not the original's: nothing was excused)
+    assert c['held'] == [] and c['explained'][0] == '.text' and not c['parts']['excused'] and next(x for x in c['parts']['secs'] if x['name'] == '.text')['excused'], (c['held'], c['explained'])
+    c = LY.compare(O, B, mk('a', dict(Fn, s=[84, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 212))                         # still rejected: the code closer and not the original's, the padding further
+    assert c['held'] == ['.text padding', 'RX filesz', 'RX memsz', 'RW offset'] and c['held_kind'] == 'follows'
+    # ... and that excuse is the PADDING of a loaded code section, as far as alignment goes - nothing wider:
+    A4 = mk('a', dict(Fn, s=[88, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 216); c = LY.compare(O, B, A4); st = next(x for x in c['parts']['secs'] if x['name'] == '.text')
+    assert st['excused_by'] == 'code' and st['pad_cap'] == 8 and [p['kind'] for p in st['padx']] == ['rest'] and c['rows'][1]['padx'] and not c['rows'][1].get('held'), (st['excused_by'], st['pad_cap'], c['rows'][1])
+    assert any(l.endswith('; the padding follows them - the code of every function the edit alters in this section ends as in the original (it moves by 4 B, within what the alignment of the section allows: 8 B)') for l in LY.breakdown(c)), LY.breakdown(c)
+    c = LY.compare(O, B, mk('a', dict(Fn, s=[88, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 224))                         # still rejected: the padding moves by 12 B - more than twice the alignment of `.text` (4) for the one function
+    assert c['held'][0] == '.text padding' and '  (.text: the padding moves by 12 B - more than the 8 B the alignment of the section and the veneers allow; not excused)' in LY.breakdown(c), (c['held'], LY.breakdown(c))
+    c = LY.compare(O, B, mk('a', dict(Fn, s=[88, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 224, al={'.text': 8})); assert c['held'] == [] and c['parts']['secs'][0]['pad_cap'] == 16      # (a section aligned to 8: within it)
+    c = LY.compare(mk('o', Fn, 204, noal=True), mk('b', dict(Fn, s=[80, 0, 30, 0, 0], r=[44, 0, 30, 0, 0]), 204, noal=True), mk('a', dict(Fn, s=[88, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 216, noal=True))
+    assert c['held'][0] == '.text padding' and c['parts']['secs'][0]['pad_cap'] is None                           # still rejected: a record without the alignments - nothing says how far the padding may move
+    # the headers of the line programs are no padding (`.debug_line` is not loaded): the line program reaches the original, the code comes closer, the file table grows 8 away
+    F2 = dict(f=[100, 0, 33, 0, 0], g=[200, 0, 30, 0, 0]); O5 = mk('o', F2, 320)
+    c = LY.compare(O5, mk('b', dict(F2, f=[92, 0, 29, 0, 0]), 312), mk('a', dict(F2, f=[96, 0, 33, 0, 0]), 316, linehdr=0x28))
+    assert c['held'] == ['.debug_line headers'] and c['held_kind'] == 'follows' and c['held_where'] == 'not loaded', (c['held'], c['held_kind'])
+    # a function only the edit has (64 B of code) is no padding either: f's code reaches the original, its line program does not
+    c = LY.compare(O5, mk('b', dict(F2, f=[96, 0, 29, 0, 0]), 316), mk('a', dict(F2, f=[100, 0, 31, 0, 0], h=[64, 0, 0, 0, 0]), 384))
+    assert c['held'][:2] == ['h code', 'h unwind index'] and 'RX filesz' in c['held'], c['held']
+    # the alignment between the loaded sections is no part of one section: f's code reaches the original (its line program comes closer), `.rodata`
+    # - a section whole, altered and not the original's yet - comes closer, the RW segment begins 64 bytes later
+    O6 = mk('o', F2, 320, rodata=64); B6 = mk('b', dict(F2, f=[96, 0, 113, 0, 0]), 316, rodata=56)
+    c = LY.compare(O6, B6, mk('a', dict(F2, f=[100, 0, 35, 0, 0]), 320, rodata=60, rwgap=64)); r = next(x for x in c['rows'] if x['name'] == 'RW offset')
+    assert c['held'] == ['RW offset'] and r['by'] == ['the alignment between its sections (+0 -> +64)'] and c['held_kind'] == 'follows' and c['held_where'] == 'loaded', (c['held'], r)
+    # ... and a section-whole part the edit alters and leaves away from the original takes the excuse of the padding away in the figures it is part of
+    Fq = dict(s=[88, 0, 40, 0, 0], r=[40, 0, 30, 0, 0], q=[64, 0, 30, 0, 0]); O7 = mk('o', Fq, 204, rodata=64); B7 = mk('b', dict(Fq, s=[80, 0, 30, 0, 0], r=[44, 0, 30, 0, 0]), 204, rodata=60)
+    c = LY.compare(O7, B7, mk('a', dict(Fq, s=[88, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 216, rodata=60)); assert c['held'] == [] and 'RX filesz' in c['explained'], c['held']      # (`.rodata` as before: the padding is excused in the figure too)
+    c = LY.compare(O7, B7, mk('a', dict(Fq, s=[88, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 216, rodata=62)); r = next(x for x in c['rows'] if x['name'] == 'RX filesz')
+    assert c['held'] == ['RX filesz', 'RX memsz', 'RW offset'] and r['by'] == ['what follows from where its parts stand'] and not r['padx'] and next(x for x in c['parts']['secs'] if x['name'] == '.text')['excused'], (c['held'], r)
+    # (5) a veneer excuses the padding next to it as far as a veneer and the alignment go: 10 B of veneer + 2 x 4 (the alignment of `.text`)
+    ven2 = [0x1f000, 10, 3, '.text', 'g', 0x8ffe]; O8 = mk('o', F2, 320); B8 = mk('b', F2, 320)
+    for pad, held in ((18, False), (20, True), (2000, True)):                                                 # no function's part altered, one veneer comes
+        c = LY.compare(O8, B8, mk('a', F2, 320 + 10 + pad, symtab=0x100 + 48, ven=[ven2])); st = c['parts']['secs'][0]
+        assert (c['held'][:1] == ['.text padding']) == held and st['pad_cap'] == 18 and bool(st['padx']) != held and (st['excused_by'] == 'glue') != held, (pad, c['held'], st['pad_cap'])
+    assert '  (.text: the padding moves by 2000 B - more than the 18 B the alignment of the section and the veneers allow; not excused)' in LY.breakdown(c)
+    c = LY.compare(O8, mk('b', F2, 330, symtab=0x100 + 48, ven=[ven2]), mk('a', F2, 320 + 2000)); assert c['held'][0] == '.text padding' and c['held_kind'] == 'follows', c['held']      # ... or goes: the same bound
+    c = LY.compare(O8, mk('b', F2, 330, symtab=0x100 + 48, ven=[ven2]), mk('a', F2, 320 + 12)); assert c['held'] == [], c['held']
+    # (6) the shares of the debug sections that one of the three files does not give: the section is judged whole (as a record of form 2 is) - a share
+    # that cannot be read is not a share of 0. Before: f's lists 8 further (72 -> 64, original 80) passed when the build before and the edit gave none
+    F3 = dict(f=[100, 0, 33, 80, 16], g=[200, 0, 30, 368, 20]); mk3 = lambda sha, fr: mk(sha, dict(f=[100, 0, 33, fr, 16], g=[200, 0, 30, 360, 20]), 320, other=(16, 16)); O9 = mk('o', F3, 320, other=(16, 16))
+    c = LY.compare(O9, mk3('b', 72), mk3('a', 64)); assert c['held'] == ['f range lists', 'size'] and c['parts']['whole'] == [], c['held']                # all three read
+    for none in (None, {}):                                                                                   # could not be read (None) / nobody's share in a section that has bytes, next to a file that has shares
+        for who in ((1, 2), (1,), (2,), (0,)):
+            X = [O9, mk3('b', 72), mk3('a', 64)]
+            for i in who: X[i] = copy.deepcopy(X[i]); X[i]['detail']['dbg'] = none
+            c = LY.compare(*X); assert c['held'] == ['.debug_ranges', 'size'] and c['parts']['whole'] == ['.debug_frame', '.debug_ranges'] and c['parts']['form'] == 3, (none, who, c['held'], c['parts']['whole'])
+    assert LY.breakdown(c)[-1] == '  (.debug_frame, .debug_ranges: the shares of the functions cannot be had from all three files - the sections are judged whole)', LY.breakdown(c)[-1]
+    X = [O9, LY.slim(copy.deepcopy(mk3('b', 72)), O9), LY.slim(copy.deepcopy(dict(mk3('a', 64), detail=dict(mk3('a', 64)['detail'], dbg=None))), O9)]      # kept slim, through JSON: None stays None
+    assert X[2]['detail']['dbg'] is None and 'dbg_gone' not in X[2]['detail'] and LY.compare(O9, json.loads(json.dumps(X[1])), json.loads(json.dumps(X[2])))['held'] == ['.debug_ranges', 'size']
+    # a record of the form before (DETAIL 2: no shares of the debug sections, no veneers) next to files of this form: all three are taken apart as form 2 did -
+    # the section whole, the veneers in the padding, the alignment behind the image in the group
+    Fn2 = dict(f=[100, 0, 33, 80, 16], g=[200, 0, 30, 368, 20]); O2 = mk('o', Fn2, 320, other=(16, 16)); B2 = mk('b', dict(f=[100, 0, 29, 72, 16], g=[200, 0, 30, 384, 20]), 320, other=(16, 16)); A2 = mk('a', dict(f=[100, 0, 33, 80, 16], g=[200, 0, 30, 384, 20]), 320, other=(16, 16))
+    assert LY.compare(O2, B2, A2)['held'] == [] and LY.compare(O2, B2, A2)['parts']['form'] == 3
+    for x in (B2, A2): x['detail']['v'] = 2; x['detail'].pop('dbg'); x['detail'].pop('glue'); x['detail'].pop('shdr')
+    c = LY.compare(O2, B2, A2); assert c['parts']['form'] == 2 and c['held'] == ['.debug_ranges', 'size'] and c['parts']['veneers'] == [[], [], []], (c['held'], c['parts']['form'])
+    old = mk('b', Fn, 204); old['detail']['v'] = 1; assert LY.compare(O, old, mk('a', Fn, 208))['parts'] is None and LY._glue_sums(dict(glue=dict(veneers=[ven, [0x1f010, 4, 2, '.text', None, None]]))) == {'.text': 14, '.symtab': 80}
+    # kept without what is the original's (the cache of the link checks), and through JSON: the same verdict
+    Bs = LY.slim(copy.deepcopy(mk('b', dict(f=[100, 0, 29, 72, 16], g=[200, 0, 30, 384, 20]), 320, other=(16, 16))), O2); As = LY.slim(copy.deepcopy(mk('a', dict(f=[100, 0, 33, 80, 16], g=[200, 0, 30, 384, 20]), 320, other=(16, 16))), O2)
+    assert Bs['detail']['dbg'] == {'f': [72, 16], 'g': [384, 20]} and As['detail']['dbg'] == {'g': [384, 20]} and As['detail']['dbg_gone'] == []
+    c = LY.compare(O2, json.loads(json.dumps(Bs)), json.loads(json.dumps(As))); assert c['held'] == [] and c['explained'] == ['.debug_ranges', 'size'], (c['held'], c['explained'])
+    assert LY.veneer_text([0x1f010, 4, 2, '.text', None, None]) == '0x1f010 (4 B, 2 symbols)' and LY.DETAIL == 3 and LY.VERSION >= 9
+    # the parts read from a file: a veneer (a function symbol without a name) with the branch it stands in for, range lists and frame entries per function
+    assert LY._thumb_branch(0xf7ff, 0xbfff, 0x8ffe) == 0x9000 and LY._thumb_branch(0xf000, 0xf800, 0x8000) == 0x8004 and LY._thumb_branch(0x4770, 0xbf00, 0) is None and LY._thumb_branch(0xf43f, 0xaffe, 0x9000) == 0x9000      # b.w, bl, (no branch), beq.w
+    d = _tmp('t1_')
+    try:
+        text = bytearray(0x1008); text[0xffe:0x1002] = bytes([0xff, 0xf7, 0xff, 0xbf])                              # a `b.w` two bytes in front of the 4 KiB boundary, to the veneer at 0x9000
+        abbrev = bytes([1, 0x11, 1, 3, 8, 0x11, 1, 0, 0,  2, 0x2e, 1, 3, 8, 0x11, 1, 0x12, 1, 0, 0,  3, 0x0b, 0, 0x55, 6, 0, 0,  0])
+        die = lambda n, lo, hi, r: bytes([2]) + n + b'\0' + struct.pack('<II', lo, hi) + bytes([3]) + struct.pack('<I', r) + b'\0'
+        body = struct.pack('<HIB', 2, 0, 4) + bytes([1]) + b'a.c\0' + struct.pack('<I', 0x8000) + die(b'f', 0x8000, 0x8010, 0) + die(b'g', 0x8010, 0x8020, 24) + b'\0'
+        ranges = struct.pack('<6I', 0x8002, 0x8006, 0x8008, 0x800c, 0, 0) + struct.pack('<4I', 0x8012, 0x8014, 0, 0) + struct.pack('<4I', 0x8000, 0x9008, 0, 0)       # f: 24 bytes, g: 16, the unit's own: 16
+        frame = struct.pack('<II', 12, 0xffffffff) + bytes(8) + struct.pack('<IIII', 12, 0, 0x8000, 0x10) + struct.pack('<IIII', 16, 0, 0x8010, 0x10) + bytes(4)
+        p = _mini_elf(d + '/v.elf', [('.text', 1, 6, 0x8000, bytes(text), 4), ('.debug_abbrev', 1, 0, 0, abbrev, 1), ('.debug_info', 1, 0, 0, struct.pack('<I', len(body)) + body, 1), ('.debug_ranges', 1, 0, 0, ranges, 1), ('.debug_frame', 1, 0, 0, frame, 4)],
+                      [('f', 0x8000, 0x10, 2, '.text'), ('g', 0x8010, 0x10, 2, '.text'), ('h', 0x8f00, 0x102, 2, '.text'), ('__alpha_from_thumb', 0x8020, 8, 2, '.text'), ('', 0x9001, 4, 2, '.text'), ('$t', 0x9000, 0, 0, '.text'), ('$t', 0x8000, 0, 0, '.text')])
+        dt = LY.detail(p)['detail']
+        assert dt['v'] == 3 and dt['glue'] == dict(veneers=[[0x9000, 4, 2, '.text', 'h', 0x8ffe]], stubs={'__alpha_from_thumb': 1}) and dt['shdr'] == 40 * 9, dt['glue']
+        assert dt['funcs']['f'] == ['.text', 16, 0, 0, 0, 0, 0] and dt['dbg'] == {'f': [24, 16], 'g': [16, 20]} and len(dt['funcs']['h']) == 7, (dt['funcs'], dt['dbg'])
+        L = dict(LY.read(p), **LY.detail(p)); pad = L['size'] - 0x1008 - (52 + 32) - sum(dt['secs'][n][2] for n in dt['secs'] if n != '.text') - dt['shdr']
+        assert LY._tail_pad(L) == (pad, 7, pad) and pad > 0 and dt['secs']['.debug_frame'][4] == 4 and dt['secs']['.text'][4] == 4 and dt['shal'] == 4 and dt['shoff'] == L['size'] - dt['shdr'], (LY._tail_pad(L), dt['secs'])      # every gap there is alignment, and counted as such
+        with open(p, 'ab') as f: f.write(b'x' * 5)                                                    # bytes behind the table are none
+        L2 = dict(LY.read(p), **LY.detail(p)); assert LY._tail_pad(L2) == (pad + 5, 7, pad)
+        keep_dp = LY._debug_parts                                                                     # debug sections that cannot be read: dbg = None (not an empty table), the rest of the parts as they are
+        try:
+            def boom(*a): raise ValueError('bad .debug_frame')
+            LY._debug_parts = boom; dn = LY.detail(p)['detail']
+        finally: LY._debug_parts = keep_dp
+        assert dn['dbg'] is None and dn['funcs'] == dt['funcs'] and dn['glue'] == dt['glue'] and LY.detail(p)['detail']['dbg'] == dt['dbg']
+        assert LY._glue_sums(dt) == {'.text': 4, '.symtab': 32}
+    finally: shutil.rmtree(d, ignore_errors=True)
+    # the apply path says it section by section, and says what kind of thing the edit is held to; `recoder variants` marks what is held outside the loaded image
+    O = mk('o', dict(s=[88, 0, 40, 0, 0], r=[40, 0, 30, 0, 0]), 140); B = mk('b', dict(s=[80, 0, 30, 0, 0], r=[44, 0, 30, 0, 0]), 140); A = mk('a', dict(s=[84, 0, 36, 0, 0], r=[44, 0, 30, 0, 0]), 148)
+    keep = cli._ORIG_LAYOUT.get('t?'); cli._ORIG_LAYOUT['t?'] = O
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): r = cli._layout_check('t?', dict(layout=B), dict(layout=A))
+        assert r['held'][0] == '.text padding' and r['held_kind'] == 'follows' and r['held_where'] == 'loaded' and r['veneers'] == [0, 0, 0] and r['by_section'].startswith('.text +0 -> +8 B: padding +4 -> +8 AWAY, s code -8 -> -4; not altered +4 (r code +4)'), r['by_section']
+        assert '\n    by section: .text +0 -> +8 B: padding +4 -> +8 AWAY' in buf.getvalue() and '\n    kind: every own part the edit alters ends closer to the original or as far as before; it is held only to what follows' in buf.getvalue(), buf.getvalue()
+    finally:
+        if keep is None: cli._ORIG_LAYOUT.pop('t?', None)
+        else: cli._ORIG_LAYOUT['t?'] = keep
+    lk = dict(rows=[], away=['size'], held=['f range lists'], changed=[], text='f range lists 72 -> 64 (original 80)', held_where='not loaded', held_kind='own', sha='a', base_sha='b', orig_sha='o', place={})
+    assert V._link_tail(dict(link=lk))[0] == '   LINK AWAY (not loaded): f range lists 72 -> 64 (original 80)' and V._link_tail(dict(link=dict(lk, held_where='loaded', held_kind='follows')))[0] == '   LINK AWAY: f range lists 72 -> 64 (original 80) [what follows only: padding, alignment]'
+    for fn in ('p_apply', 'p_apply_patch'): assert "by_section" in inspect.getsource(getattr(cli, fn)), fn
+    for k in ('by_section', 'held_kind', 'veneers'): assert k in contracts.CONTRACTS['apply-patch'][2], k
+
+def t2_status_says_where_the_bytes_differ_when_the_functions_do_not():
+    """secdiff.py / `recoder status`: a unit whose functions all match and whose SHA-256 is not the original's - the sections
+    whose bytes differ with the first difference and the symbol it lies in, the strings of `.rodata` in another order (the
+    string that moved and the function that references it: a movw / movt pair with instructions between the two, a word
+    of a literal pool), the stubs of the linker in another order, the build-id; one line in the default output (only for a
+    unit with at most a few functions that do not match), every section under -v."""
+    from .. import secdiff as SD, status as ST
+    import struct
+    def movw(rd, v): return struct.pack('<HH', 0xf240 | ((v >> 12) & 0xf) | (((v >> 11) & 1) << 10), (((v >> 8) & 7) << 12) | (rd << 8) | (v & 0xff))
+    def movt(rd, v): return struct.pack('<HH', 0xf2c0 | ((v >> 12) & 0xf) | (((v >> 11) & 1) << 10), (((v >> 8) & 7) << 12) | (rd << 8) | (v & 0xff))
+    def build(path, order, stubs, bid, extra=b''):
+        strs = {'A': b'first message\n\0', 'B': b'second message %d\n\0', 'C': b'third\0', 'D': b'not yet\n\0'}
+        ro = b''; at = {}
+        for k in order: at[k] = 0x20000 + len(ro); ro += strs[k]
+        ro += bytes((-len(ro)) % 4) + extra
+        # f (0x10000): movw / movt of "D" with an instruction between the two; g (0x10020): the address of "B" in a literal pool
+        at.setdefault('D', at['A'])
+        f = movw(0, at['D'] & 0xffff) + b'\x00\xbf' + movt(0, at['D'] >> 16) + bytes(22); g = bytes(12) + struct.pack('<I', at['B']) + bytes(16)
+        text = f + g + bytes(16)
+        syms = [('f', 0x10001, 32, 2, '.text'), ('g', 0x10021, 32, 2, '.text')] + [(n, 0x10041 + 8 * i, 8, 2, '.text') for i, n in enumerate(stubs)]
+        note = struct.pack('<III', 4, 20, 3) + b'GNU\0' + bid
+        return _mini_elf(path, [('.note.gnu.build-id', 7, 2, 0xff00, note, 4), ('.text', 1, 6, 0x10000, text, 4), ('.rodata', 1, 2, 0x20000, ro, 4)], syms)
+    d = _tmp('t2_')
+    try:
+        o = build(d + '/o.elf', 'ABCD', ['__alpha_from_thumb', '__beta_from_thumb'], bytes(range(20)))
+        r = build(d + '/r.elf', 'ABDC', ['__beta_from_thumb', '__alpha_from_thumb'], bytes(range(1, 21)))
+        x = SD.diff(o, r); by = {s['name']: s for s in x['secs']}
+        assert sorted(by) == ['.note.gnu.build-id', '.rodata', '.strtab', '.symtab', '.text'] and by['.text']['kind'] == 'code' and by['.rodata']['kind'] == 'data' and by['.symtab']['kind'] == 'symbols', sorted(by)
+        assert by['.text']['syms'] == [['f', 1]] and by['.text']['first'] == 2 and by['.text']['addr'] == 0x10002 and by['.text']['runs'] == 1 and by['.note.gnu.build-id']['differ'] == 20, by['.text']      # (the low half of the address in f's movw; g's pool word names "B", which did not move)
+        st = x['strings']; assert st['same_set'] and st['n'] == 4 and st['nmoved'] == 1 and (st['moved'][0]['s'], st['moved'][0]['by'], st['moved'][0]['refs']) in (('not yet\n', -1, ['f']), ('third', 1, [])), st['moved']
+        assert x['stubs'] == dict(orig=['__alpha_from_thumb', '__beta_from_thumb'], rebuilt=['__beta_from_thumb', '__alpha_from_thumb'], same_set=True, same_order=False, n=[2, 2]) and x['buildid'][0] == bytes(range(20)).hex() and not x['buildid_only'] and x['headers'] == 0
+        s = SD.summary(x)
+        assert s.startswith('bytes differ in .text 1 B (1 stretch, first at +0x2 = 0x10002; in f 1), .rodata ') and '.rodata: the same strings in another order - 1 moved ("not yet\\n" -1, referenced by f)' in s and 'stubs of the linker in another order: __beta_from_thumb __alpha_from_thumb (original: __alpha_from_thumb __beta_from_thumb)' in s and s.endswith('build-id differs (a digest of the link: it follows every other difference)'), s
+        L = SD.lines(x); assert any(l.startswith('.rodata strings    the same 4 strings, 1 at another place') for l in L) and any('"not yet\\n" -1  at 0x20022  referenced by f' in l for l in L) and any(l.startswith('linker stubs       rebuild : __beta_from_thumb __alpha_from_thumb') for l in L) and L[-1].startswith('build-id           0102'), L
+        # the references: a literal pool word and a movw / movt pair
+        from elftools.elf.elffile import ELFFile
+        with open(r, 'rb') as fh: rf = SD.refs_to(ELFFile(fh), [0x2000f, 0x20022, 0x20000])
+        assert rf == {0x2000f: ['g'], 0x20022: ['f'], 0x20000: []}, rf
+        # nothing but the build-id; the same file; another set of strings; a section of another size
+        b2 = build(d + '/b.elf', 'ABCD', ['__alpha_from_thumb', '__beta_from_thumb'], bytes(20)); y = SD.diff(o, b2)
+        assert [s_['name'] for s_ in y['secs']] == ['.note.gnu.build-id'] and y['buildid_only'] and y['strings'] is None and y['stubs']['same_order'] and 'build-id differs and nothing else does' in SD.summary(y)
+        assert SD.diff(o, o)['secs'] == [] and SD.summary(SD.diff(o, o)) == 'no section differs' and SD.diff(o, d) is None and SD.summary(None) == ''
+        z = SD.diff(o, build(d + '/z.elf', 'ABC', ['__alpha_from_thumb'], bytes(range(20)), extra=b'other one\0'))
+        assert not z['strings']['same_set'] and z['strings']['n_only'] == [1, 1] and z['strings']['only_orig'] == ['not yet\n'] and not z['stubs']['same_set'] and 'other stubs of the linker: 1 (original 2)' in SD.summary(z) and '.rodata: other strings - 1 only in the original ("not yet\\n"), 1 only in the rebuild ("other one")' in SD.summary(z), SD.summary(z)
+        w = SD.diff(o, build(d + '/w.elf', 'ABCD', ['__alpha_from_thumb', '__beta_from_thumb'], bytes(range(20)), extra=bytes(8)))
+        assert SD.summary(w).startswith('sections of another size: .rodata +8') and next(s_ for s_ in w['secs'] if s_['name'] == '.rodata')['runs'] is None
+        assert SD.strings_of(b'ab\0abcd\0\x01bcde\0tail', 0x100) == [(0x103, 'abcd')] and SD.string_order([(0, 'a'), (1, 'b'), (2, 'a')], [(0, 'a'), (1, 'b'), (2, 'a')]) is None and SD._bytes_diff(b'abcdef', b'abXdeY12') == (2, 2, [2, 5], 2)
+        # `recoder status`: the line of the default output - for a unit with (nearly) every function at match -, the lines under -v, the JSON key
+        row = lambda bad, sha_ok=0, why=x: ('u', 'unit.lib', False, dict(built=1, sha_ok=sha_ok, total=dict(match=9, diff=bad, align=0, missing=0, renum=0), link=dict(why=why) if why else {}), None, '')
+        wl = ST.why_lines([row(0), row(2), row(ST.WHY_FEW + 1), row(0, 1), row(0, 0, None)])
+        assert len(wl) == 2 and wl[0].startswith('  unit.lib             every function matches, sha256 differs - bytes differ in .text 1 B') and wl[1].startswith('  unit.lib             2 function(s) do not match, sha256 differs - '), wl
+        lk = dict(sha='a' * 64, orig_sha='b' * 64, identical=False, rows=[], why=x); ll = ST.link_lines([('u', 'unit.lib', False, dict(link=lk), None, '')])
+        assert any('bytes that differ, section by section' in l for l in ll) and any('.rodata strings    the same 4 strings' in l for l in ll), ll
+    finally: shutil.rmtree(d, ignore_errors=True)
+    src = inspect.getsource(cli.p_status); assert 'status.why_lines(rows) if not a.v' in src and 'why=status.why_lines(' in src and "out['why'] = w" in inspect.getsource(ST.link_info)
+    for k in ('why[]', 'link.why{secs'): assert k in contracts.CONTRACTS['status'][2], k
+
+def t3_variants_only_patterns_tsv_and_scope_figures_that_compare():
+    """`recoder variants`: --only takes several names, several times, and patterns (pick_only), and --list takes it too; --tsv prints
+    the same columns on every line (a function that matches has its d, bt and sizes too); a scope tree whose call sites come to
+    differ loses its extent count - the sum falls and nothing got better: read as worse (search.scopes_delta: the tree first, the
+    extents only between trees with as many entries there), and said in the cell and behind `scopes -N`. The same rule the other
+    way round: a tree whose call sites come to agree gets its extents compared for the first time - the sum rises (2 -> 4) and
+    the function is closer, where the sum alone called it worse; the apply path marks it (`shown`)."""
+    from .. import variants as V
+    names = ['num_a', 'num_b', 'g1x', 'g2y', 'g3z', 'plain', 'a[1]']
+    assert V.pick_only(None, names) is None and V.pick_only([], names) is None and V.pick_only('g1x', names) == ['g1x'] and V.pick_only(['plain,num_a'], names) == ['num_a', 'plain']
+    assert V.pick_only(['num_*', 'g[12]?'], names) == ['num_a', 'num_b', 'g1x', 'g2y'] and V.pick_only(['a[1]'], names) == ['a[1]'] and V.pick_only(['*'], names) == names          # (a name that holds a bracket is the name)
+    assert V.pick_only(['nosuch', 'zz*', 'g3z'], names) == ['g3z', 'nosuch', 'zz*'] and V.pick_only(['T', 'g1x'], names, taken=['T']) == ['g1x', 'T']                                # (what fits nothing is kept: the run says which names there are)
+    a = cli.build_parser().parse_args(['variants', 't', 's.py', '--only', 'a,b', '--only', 'c*', '--tsv', '--list']); assert a.only == 'a,b,c*' and a.tsv and a.list
+    # --tsv
+    tn = next(iter(core.TARGETS)); cell = lambda st, d=None, bt=None, o=100, r=100, rows=0, sc=0: dict(state=st, d=d, bt=bt, osize=o, rsize=r, rows=rows, scopes=sc)
+    res = dict(target=tn, watched=['f', 'g'], base=dict(cu={'a': [3, 4]}, funcs=dict(f=cell('DIFF', 12, 3, 100, 96), g=cell('MATCH')), num=0),
+               variants=[dict(name='v1', judge='match', cu={'a': [4, 4]}, dcu=1, funcs=dict(f=cell('MATCH'), g=cell('MATCH', rows=2)), num=0, drows=2, dline=0, dscopes=0, link=dict(identical=False, changed=[], sha='ab' * 32)),
+                         dict(name='v2', judge='worse', cu={'a': [3, 4]}, dcu=0, funcs=dict(f=cell('DIFF', 14, 3, 100, 104), g=None), num=1, drows=0, dline=0, link=dict(error='x')),
+                         dict(name='v3', judge='bad', why='edit 1: the text\tis not in a.c'), dict(name='v4', judge='same', same_as='v1', cu={'a': [4, 4]}, dcu=1, funcs=dict(f=cell('MATCH'), g=cell('MATCH')), link_away=['.text'], link=dict(changed=['.text'], sha='cd' * 32))])
+    T = [l.split('\t') for l in V.tsv(res)]
+    assert T[0] == list(V.TSV) and all(len(l) == len(V.TSV) for l in T) and len(T) == 1 + 2 + 2 + 2 + 1 + 2, [len(l) for l in T]
+    assert T[1][:13] == ['(base)', 'base', '-', '3/4', '-', 'f', 'DIFF', '12', '3', '100', '96', '0', '0'] and T[2][5:11] == ['g', 'MATCH', '0', '0', '100', '100'] and T[3][:9] == ['v1', 'match', '-', '4/4', '1', 'f', 'MATCH', '0', '0'] and T[3][-3:] == ['=', 'ab' * 32, '-']
+    assert T[6][5:8] == ['g', '(gone)', '-'] and T[5][-3] == 'error' and T[7][:2] == ['v3', 'bad'] and T[7][-1] == 'edit 1: the text is not in a.c' and T[8][2] == 'v1' and T[8][-3] == 'AWAY', T[5:]
+    # the scope figures: [calls, blocks, extents, decls, kinds, digest] per function
+    b = dict(scopes={'f': [0, 0, 5, 0, ['extent'], 'x1'], 'g': [2, 0, 0, 0, ['order'], 'x2'], 'h': [1, 0, 0, 0, ['line'], 'x3']}, funcs={'f': 1, 'g': 1, 'h': 1, 'k': 1})
+    r = dict(scopes={'f': [2, 0, 0, 0, ['order'], 'y1'], 'g': [0, 0, 4, 0, ['extent'], 'y2'], 'h': [1, 0, 0, 0, ['line'], 'y3'], 'k': [0, 0, 1, 0, ['extent'], 'y4']}, funcs={'f': 1, 'g': 1, 'h': 1, 'k': 1})
+    sd = search.scopes_delta(b, r)
+    assert sd['worse'] == [('f', 5, 2, ['order']), ('k', 0, 1, ['extent'])] and sd['closer'] == [('g', 2, 4, ['extent'])] and sd['moved'] == ['h'] and sd['blind'] == [('f', 5)] and search.scopes_blind(b, r) == [('f', 5)], sd      # before: f (5 -> 2) counted as closer, g (2 -> 4) as worse
+    assert search.scope_tree([2, 1, 7, 3, [], '']) == 6 and search.scope_tree(None) == 0 and search.scopes_delta(b, b)['worse'] == [] and search.scopes_delta({}, r)['known'] is False
+    c = dict(cell('MATCH', sc=2), scope_tree=[2, 0]); cb = dict(cell('MATCH', sc=5), scope_tree=[0, 5])      # (scope_tree: [entries of the tree itself that differ, extents that differ] - kept in the cell)
+    assert V._fmt_cell(c, cb) == 'MATCH scopes 2 [call sites / blocks differ now: its extents are not compared any more (the baseline: extents 5) - not fewer]' and V._fmt_cell(cb) == 'MATCH scopes 5' and V._scope_blind(cb, c) == '' and V._scope_blind(c, None) == ''
+    # both ways round, and the cases between: the tree first, the extents only between trees with as many entries there
+    S2 = lambda x, y: search.scopes_delta(dict(scopes={'f': x} if x else {}, funcs={'f': 1}), dict(scopes={'f': y} if y else {}, funcs={'f': 1}))
+    w, cl = (lambda x, y: [v[:3] for v in S2(x, y)['worse']]), (lambda x, y: [v[:3] for v in S2(x, y)['closer']])
+    assert w([0, 0, 5, 0, [], 'a'], [1, 0, 0, 0, [], 'b']) == [('f', 5, 1)] and cl([1, 0, 0, 0, [], 'a'], [0, 0, 5, 0, [], 'b']) == [('f', 1, 5)]      # a call site comes to differ / to agree: farther with fewer entries, closer with more
+    assert w([1, 0, 0, 0, [], 'a'], [1, 1, 0, 0, [], 'b']) == [('f', 1, 2)] and cl([1, 1, 0, 0, [], 'a'], [1, 0, 0, 0, [], 'b']) == [('f', 2, 1)]      # the tree by itself
+    assert w([0, 0, 2, 0, [], 'a'], [0, 0, 3, 0, [], 'b']) == [('f', 2, 3)] and cl([0, 0, 3, 0, [], 'a'], [0, 0, 2, 0, [], 'b']) == [('f', 3, 2)]      # the trees agree: the extents decide
+    assert w(None, [0, 0, 1, 0, [], 'b']) == [('f', 0, 1)] and cl([0, 0, 0, 1, [], 'a'], None) == [('f', 1, 0)] and S2([1, 0, 0, 0, [], 'a'], [0, 0, 5, 0, [], 'b'])['shown'] == [('f', 5)] and sd['shown'] == [('g', 4)], sd['shown']
+    st = search.scopes_state(dict(rows={'c': b}), dict(rows={'c': dict(r, scoped={})}))                           # the apply path: the closer one is marked - its count rose
+    assert [(x['func'], x['before'], x['after'], x.get('shown')) for x in st['closer']] == [('g', 2, 4, 4)] and [x['func'] for x in st['worse']] == ['f', 'k'] and all('shown' not in x for x in st['worse'])
+    import io, contextlib
+    keep = search.scopes_state; buf = io.StringIO()
+    try:
+        search.scopes_state = lambda b_, v_: st
+        with contextlib.redirect_stdout(buf): sc = cli._scopes_changed(tn, {}, {})
+    finally: search.scopes_state = keep
+    assert 'debug scopes closer to the original in 1 function(s): g 2 -> 4 (its call sites / blocks agree now: 4 extent(s) are compared that were not)' in buf.getvalue() and sc['closer'][0]['shown'] == 4 and 'warning: the debug scopes of 2 function(s) end farther' in buf.getvalue(), buf.getvalue()
+    # what the table says behind `scopes -N` of a variant whose count fell by extents that are not compared any more; the cell of a compiled function keeps the tree apart from the extents
+    R0 = lambda sc: dict(funcs={'f': [100, 100, 'MATCH'], 'g': [100, 96, 'DIFF']}, fdiff={'g': [0, 0, 3, 3, 0, 0]}, scopes={'f': sc}, scoped={'f': ['call moved x']})
+    cb_, cv_ = V._cell(R0([0, 0, 5, 0, ['extent'], 'x1']), 'f'), V._cell(R0([2, 0, 0, 0, ['order'], 'y1']), 'f'); cg = V._cell(R0(None), 'g')
+    assert (cb_['scopes'], cb_['scope_tree'], cv_['scopes'], cv_['scope_tree'], cg['scope_tree']) == (5, [0, 5], 2, [2, 0], [0, 0]), (cb_, cv_)
+    resT = dict(target=tn, cus=['a'], watched=['f', 'g'], base=dict(cu={'a': [1, 2]}, funcs=dict(f=cb_, g=cg)), counts={'rows-only': 1}, jobs=2,
+                variants=[dict(name='v1', judge='rows-only', cu={'a': [1, 2]}, dcu=0, funcs=dict(f=cv_, g=dict(cg)), drows=0, dline=0, dscopes=-3, scopes_blind=[['f', 5]], scopechg=['f'], other=[])])
+    line = next(l for l in V.table(resT) if l.lstrip().startswith('v1 '))
+    assert '   scopes -3 [no gain: the call sites / blocks of f differ now, so 5 extent(s) are not compared any more] (debug scopes changed in f)' in line and 'f MATCH scopes 2 [call sites / blocks differ now: its extents are not compared any more (the baseline: extents 5) - not fewer]' in line, line
+    # --only / --tsv / --rows-all through the command: what the run is given, and what is printed (the compiles stubbed)
+    d = _tmp('t3_'); keep = (V.run, V.read_sources, V.table, V.tsv)
+    try:
+        open(d + '/s.py', 'w').write("FILE = 'a.c'\nVARIANTS = {'num_a': [('x', 'y')], 'num_b': [('x', 'z')], 'plain': [('x', 'w')]}\n")
+        got = {}; res0 = lambda: dict(resT, variants=[dict(v) for v in resT['variants']])
+        def run_(t, spec, **kw): got.update(kw, names=[v[0] for v in spec['variants']]); return res0()
+        V.run = run_; V.read_sources = lambda t: {'a.c.src': 'int x;\n'}; seen = {}
+        V.table = lambda res, sort=False, quiet=False, rows=False: seen.update(table=dict(rows=rows, rows_all=res.get('rows_all'))) or ['TABLE']
+        V.tsv = lambda res: seen.update(tsv=True) or ['TSV']
+        P = cli.build_parser()
+        def call(*args):
+            b_ = io.StringIO()
+            with contextlib.redirect_stdout(b_), contextlib.redirect_stderr(io.StringIO()): r_ = cli.p_variants(P.parse_args(['variants', tn, d + '/s.py'] + list(args)))
+            return r_, b_.getvalue()
+        r_, txt = call('--only', 'num_*', '--only', 'plain', '--tsv'); assert got['only'] == ['num_a', 'num_b', 'plain'] and got['names'] == ['num_a', 'num_b', 'plain'] and txt == 'TSV\n' and 'table' not in seen, (got, txt, seen)
+        seen.clear(); r_, txt = call('--only', 'num_b'); assert got['only'] == ['num_b'] and txt == 'TABLE\n' and seen == dict(table=dict(rows=False, rows_all=None)), (got, seen)
+        seen.clear(); r_, txt = call('--rows-all'); assert got['only'] is None and seen == dict(table=dict(rows=True, rows_all=True)) and r_['rows_all'] is True, seen      # (--rows-all: the rows of every function, below every variant)
+        r_, txt = call('--list', '--only', 'num_*'); assert [x['name'] for x in r_['listed']] == ['num_a', 'num_b'] and '2 variant(s) of 3 (--only)' in txt and 'plain' not in txt, txt      # (--list takes --only as a run does)
+    finally: V.run, V.read_sources, V.table, V.tsv = keep; shutil.rmtree(d, ignore_errors=True)
+    for k in ('--tsv', 'scopes_blind'): assert k in contracts.CONTRACTS['variants'][2], k
+
+def t4_wait_refuses_stray_words_status_exit_codes_short_help_and_brief():
+    """`recoder wait x7.py` - a word that names no recoder command and that no running one carries - is an error with the usage
+    (exit code 2), not "nothing to wait for"; a project can refuse every word; a --pid that is gone counts as ended.
+    `recoder status --lenient`: a warning that is only a size of the linked file is no failure. `recoder help [command]`: the
+    short help. --brief / RECODER_BRIEF: no Evidence / Limitations lines, no legends."""
+    from .. import status as ST
+    import io, contextlib
+    P = cli.build_parser(); keep = (cli.recoder_procs, cli.wait_limit, os.environ.get('RECODER_WAIT_WORDS'), os.environ.get('RECODER_BRIEF'), os.environ.get('RECODER_WAIT_MINE'))
+    def wait(*args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): r = cli.p_wait(P.parse_args(['wait', '--interval', '0.2'] + list(args)))
+        return r, buf.getvalue()
+    try:
+        os.environ.pop('RECODER_WAIT_WORDS', None); os.environ['RECODER_WAIT_MINE'] = '0'; cli.wait_limit = lambda: 0
+        cli.recoder_procs = lambda root='/proc': []
+        r, t = wait('x7.py'); assert r['_exit'] == 2 and r['words'] == ['x7.py'] and t.startswith('recoder wait: `x7.py` names no recoder command, and no running recoder command has it in its arguments') and t.rstrip().split('\n')[-1] == cli.WAIT_USAGE, t
+        r, t = wait('12345'); assert r['_exit'] == 2 and 'a process is named with --pid: recoder wait --pid 12345' in t, t
+        r, t = wait('status', 'demo'); assert '_exit' not in r and r['ended'] == [] and t.startswith('nothing to wait for: no running recoder command has `status demo` in its arguments'), t      # (a recoder command by its name: as before, and said)
+        tn = next(iter(core.TARGETS)); un = next((u['name'] for u in getattr(core.C, 'units', ()) or ()), None)       # a target / a build unit of the configuration by its name, nothing running: as before too (exit 0) - only a word that means nothing is refused
+        for w in [tn, tn.upper()] + ([un] if un else []):
+            if core.target_key(w) is None and core.unit_key(w) is None: continue                    # (a name that fits several is none of them)
+            r, t = wait(w); assert '_exit' not in r and r['ended'] == [] and t.startswith('nothing to wait for: no running recoder command has `%s` in its arguments' % w), (w, r, t)
+        r, t = wait(tn + '.no-such-file.py'); assert r['_exit'] == 2 and 'a command, a target or a build unit by its name' in t, t
+        gone = 2 ** 22 + 12345; r, t = wait('--pid', str(gone)); assert '_exit' not in r and r['ended'] == [] and r['gone'] == [gone] and 'not running (ended already, or no such process): %d' % gone in t and 'nothing to wait for - ended already: %d' % gone in t, t
+        os.environ['RECODER_WAIT_WORDS'] = '0'                                                      # the project takes no words
+        r, t = wait('status'); assert r['_exit'] == 2 and 'WORD arguments (`status`) are switched off here' in t and cli.WAIT_USAGE in t and not cli.wait_words(), t
+        r, t = wait('--pid', str(gone)); assert '_exit' not in r                                    # (numbers are taken as ever)
+        os.environ['RECODER_WAIT_WORDS'] = '1'; assert cli.wait_words()
+        cli.recoder_procs = lambda root='/proc': [dict(pid=gone, ppid=1, cmd='crossport', args=['crossport', '--to', 'x7.py'], since=0, worker=False, session='')]
+        r, t = wait('x7.py', '--timeout', '0.3'); assert r['_exit'] == 3 and r['left'] == [gone] and t.startswith('waiting for %d  recoder crossport --to x7.py' % gone), t      # (a word a running recoder command carries: waited for)
+    finally:
+        cli.recoder_procs, cli.wait_limit = keep[:2]
+        for k, v in (('RECODER_WAIT_WORDS', keep[2]), ('RECODER_BRIEF', keep[3]), ('RECODER_WAIT_MINE', keep[4])):
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+    for k in ('0 / 2 (WORD arguments', 'error + words[]'): assert k in ' '.join(contracts.CONTRACTS['wait'][2:]), k
+    # status: soft warnings and failures
+    assert ST.soft('link layout: size 5 → 9, further from the original (4)') and not ST.soft('match 10 → 9') and not ST.soft('SHA equal -> different') and not ST.soft('--no-build: the build copy is not of the current sources')
+    src = inspect.getsource(cli.p_status); assert "res['failures'] = len(hard)" in src and 'if lenient and not hard:' in src and "res['_exit'] = 2" in src and 'RECODER_STATUS_LENIENT' in src
+    a = P.parse_args(['status', 'x', '--lenient', '--brief']); assert a.lenient and a.brief and not P.parse_args(['status']).lenient
+    assert '--lenient' in contracts.CONTRACTS['status'][3] and 'failures' in contracts.CONTRACTS['status'][2]
+    # the short help
+    L = cli.short_help(); names = [l.split()[0] for l in L[1:]]; assert 'status' in names and 'help' in names and all(len(l) < 170 for l in L[1:]) and len('\n'.join(L)) < 4000, max(len(l) for l in L)
+    H = cli.short_help('wait'); assert H[0] == 'recoder wait: wait until processes have ended' and H[1].startswith('usage: recoder wait [-h]') and any(l.split()[:2] == ['--pid', 'PID'] for l in H) and H[-2].startswith('exit codes: 0 / 2 (WORD arguments') and len('\n'.join(H)) < 2500, H
+    assert len('\n'.join(cli.short_help('apply-patch'))) < 0.45 * len(P._subparsers._group_actions[0].choices['apply-patch'].format_help())                  # (the whole text is several times as long)
+    try: cli.short_help('nosuch'); raise AssertionError('an unknown command was described')
+    except SystemExit as e: assert 'no command nosuch' in str(e)
+    assert cli._first_sentence('WORD / --any: only the commands of this session - those whose environment has it') == 'WORD / --any: only the commands of this session' and cli._first_sentence('wait for this process (repeatable; any process)') == 'wait for this process (repeatable; any process)'
+    assert cli._first_sentence('a ' * 100, 40).endswith(' ...') and 'help' in cli.NOCFG and 'help' in contracts.CONTRACTS
+    # --brief
+    try:
+        os.environ.pop('RECODER_BRIEF', None); assert not report.brief()
+        row = ('u', 'unit.lib', False, dict(built=1, sha_ok=0, total=dict(match=9, diff=0, align=0, missing=0, renum=0, foreign=0, extra=0, dies=1, scopes=dict(calls=[1, 2], blocks=[0, 0], extents=[0, 0], decls=[0, 0])), cu={}), None, '')
+        full = ST.table([row]); os.environ['RECODER_BRIEF'] = '1'; short = ST.table([row])
+        assert report.brief() and '(calls F/N:' in full and '(dies:' in full and '(calls F/N:' not in short and short == '\n'.join(full.split('\n')[:2]), short
+        os.environ['RECODER_BRIEF'] = '0'; assert not report.brief()
+    finally:
+        if keep[3] is None: os.environ.pop('RECODER_BRIEF', None)
+        else: os.environ['RECODER_BRIEF'] = keep[3]
+    src = inspect.getsource(cli.main); assert "os.environ['RECODER_BRIEF'] = '1'" in src and 'report.brief()' in src
+
+def t5_directive_at_the_pin_dump_twice_save_temps_and_clone_numbers():
+    """Smaller repairs: a pin whose text is the `#line` that ends a renumbered stretch is no drift (it was warned about);
+    `variants --dump` given twice adds up; `-save-temps=obj` is handed to the compiler as `-save-temps` and the files moved next
+    to the object (GCC 4.6 looked for its dump files in out/out/ and the compile failed); a clone is found by the name the
+    source has for it; the callers an inlined function is run through."""
+    from ..toolchain import base as TB
+    def drift(text):
+        L = text.split('\n'); return srctext.line_drift(L, srctext.LineMap('m.c', 'm.c.src', L, linepad.linemap('pad', text)))
+    head = 'int a(void)\n{\n@3\n\treturn 1;\n#line 30\n\tx();\n\ty();\n@9\n'
+    assert drift(head + '#line 10\n\tz();\n}\n') == [] and drift(head + '\n/* note */\n#line 12\n\tz();\n}\n') == []                      # the stretch is ended at the pin (by the pinned line itself, or behind blank lines / a comment)
+    d = drift(head + '\tz();\n#line 11\n}\n'); assert len(d) == 1 and (d[0]['text'], d[0]['pin'], d[0]['off']) == ('#line 30', 9, 25), d   # still told: code stands on the pinned line
+    # --dump twice
+    a = cli.parse_command(['variants', 't', 's.py', '--dump', '-fdump-rtl-expand', '--dump=-dA -save-temps=obj', '--only', 'a,b', '--only', 'c*'])[1]; assert a.dump == '-fdump-rtl-expand -dA -save-temps=obj' and a.only == 'a,b,c*', (a.dump, a.only)      # (before: the last --dump alone)
+    assert cli.parse_command(['variants', 't', 's.py', '--dump='])[1].dump == '' and cli.parse_command(['variants', 't', 's.py'])[1].dump is None and cli.parse_command(['variants', 't', 's.py'])[1].only is None
+    # -save-temps
+    assert TB.save_temps('-dA -save-temps=obj -fdump-rtl-expand') == ('-dA -save-temps -fdump-rtl-expand', True) and TB.save_temps('-save-temps') == ('-save-temps', True) and TB.save_temps('-dA') == ('-dA', False) and TB.save_temps('') == ('', False)
+    class Fake(TB.Toolchain):
+        kind = 'local'
+        def run(self, T, w, cmd):
+            self.cmds.append(cmd); open(w + '/out/a.o', 'w').write('o')
+            if '-save-temps' in cmd.split(): open(w + '/a.s', 'w').write('s'); open(w + '/a.i', 'w').write('i')
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+    w = _tmp('t5_')
+    try:
+        os.makedirs(w + '/d'); open(w + '/d/a.c', 'w').write('int f;\n'); open(w + '/old.s', 'w').write('a source of the target')
+        tc = Fake('fake', 'cc', 'c++'); tc.cmds = []; T = dict(cus={'a': 'd/a.c'})
+        o, e = tc.compile(T, w, 'a', '-save-temps=obj -fdump-rtl-expand')
+        assert o == w + '/out/a.o' and e is None and '-save-temps=obj' not in tc.cmds[0] and ' -save-temps ' in tc.cmds[0] and sorted(os.listdir(w + '/out')) == ['a.i', 'a.o', 'a.s'] and not os.path.exists(w + '/a.s') and os.path.exists(w + '/old.s'), (tc.cmds, os.listdir(w + '/out'))
+        o, e = tc.compile(T, w, 'a', '-dA'); assert ' -dA ' in tc.cmds[1] and sorted(os.listdir(w + '/out')) == ['a.i', 'a.o', 'a.s']
+    finally: shutil.rmtree(w, ignore_errors=True)
+    # a clone by the name the source has for it (checked: `why` / `cmp` find it with and without its number; another number is left as asked)
+    syms = ['_ZL5writejPPcPv.part.21', '_ZL5writejPPcPv', 'main', 'g.constprop.3']
+    N = lambda n: cli._cmp_names('x', syms, [n]); assert N('write.part.21') == ['_ZL5writejPPcPv.part.21'] and N('write.part') == ['_ZL5writejPPcPv.part.21'] and N('g.constprop') == ['g.constprop'] and N('write.part.22') == ['write.part.22']
+    # the callers of an inlined function, from the debug information: `inl` is inlined into f and g, h.part.0 holds a call inlined two deep
+    import struct
+    d = _tmp('t5e_')
+    try:
+        ab = bytes([1, 0x11, 1, 3, 8, 0, 0,  2, 0x2e, 0, 3, 8, 0x20, 0x0b, 0, 0,  3, 0x2e, 1, 3, 8, 0x11, 1, 0x12, 1, 0, 0,  4, 0x1d, 1, 0x31, 0x13, 0, 0,  5, 0x1d, 0, 0x31, 0x13, 0, 0,  0])
+        body = struct.pack('<HIB', 2, 0, 4) + bytes([1]) + b'a.c\0'; off = lambda: 4 + len(body)
+        o_inl = off(); body += bytes([2]) + b'inl\0' + bytes([1]); o_mid = off(); body += bytes([2]) + b'mid\0' + bytes([1])
+        sub = lambda n, lo, hi, kids: bytes([3]) + n + b'\0' + struct.pack('<II', lo, hi) + kids + b'\0'
+        body += sub(b'f', 0x8000, 0x8010, bytes([5]) + struct.pack('<I', o_inl)) + sub(b'g', 0x8010, 0x8020, bytes([5]) + struct.pack('<I', o_inl) + bytes([5]) + struct.pack('<I', o_mid))
+        body += sub(b'h', 0x8020, 0x8030, bytes([4]) + struct.pack('<I', o_mid) + bytes([5]) + struct.pack('<I', o_inl) + b'\0') + sub(b'k', 0x8030, 0x8040, b'') + b'\0'
+        p = _mini_elf(d + '/i.elf', [('.text', 1, 6, 0x8000, bytes(0x40), 4), ('.debug_abbrev', 1, 0, 0, ab, 1), ('.debug_info', 1, 0, 0, struct.pack('<I', len(body)) + body, 1)],
+                      [('f', 0x8000, 0x10, 2, '.text'), ('g', 0x8011, 0x10, 2, '.text'), ('h.part.0', 0x8020, 0x10, 2, '.text'), ('k', 0x8030, 0x10, 2, '.text')])
+        from .. import dies as DI
+        assert DI.inlined_into(p, ['inl', 'mid', 'C::inl', 'nosuch']) == {'inl': ['f', 'g', 'h'], 'mid': ['g', 'h'], 'C::inl': ['f', 'g', 'h']}, DI.inlined_into(p, ['inl', 'mid', 'C::inl', 'nosuch'])
+        assert DI.inlined_into(_mini_elf(d + '/n.elf', [('.text', 1, 6, 0x8000, bytes(8), 4)], [('f', 0x8000, 8, 2, '.text')]), ['inl']) == {}
+        # apply-patch --exec: the function without code of its own is taken out, its callers are run and carry `via`
+        keep = cli._exec_linked; ran = []
+        def fake(t, path, funcs, worlds=None, J=None, tlimit=None):
+            ran.append(list(funcs)); return dict(file=path, worlds=5, funcs=[dict(name=n, sym=n, verdict='no difference', worlds=5, same=5, differ=0, cut=0, weak=False) for n in funcs], differ=0, not_compared=0, not_run=0, text=['t'], error=None)
+        try:
+            cli._exec_linked = fake
+            x = dict(funcs=[dict(name='inl', sym='inl', verdict='not run', worlds=0, same=0, differ=0, cut=0, weak=False, missing=True), dict(name='k', sym='k', verdict='no difference', worlds=5, same=5, differ=0, cut=0, weak=False)], differ=0, not_run=1, not_compared=0, text=[])
+            c = cli._exec_callers('t', p, x); assert c == {'inl': ['f', 'g', 'h']} and ran == [['f', 'g', 'h']] and [(f['name'], f.get('via')) for f in x['funcs']] == [('k', None), ('f', 'inl'), ('g', 'inl'), ('h', 'inl')] and x['not_run'] == 0 and x['worlds'] == 5, (c, x)
+            y = dict(funcs=[dict(name='k', sym='k', verdict='no difference', worlds=5, same=5, differ=0, cut=0, weak=False)], differ=0, not_run=0, not_compared=0, text=[]); assert cli._exec_callers('t', p, y) == {} and len(ran) == 1
+            old = cli.EXEC_CALLERS; cli.EXEC_CALLERS = 2
+            try:
+                x = dict(funcs=[dict(name='inl', sym='inl', verdict='not run', worlds=0, same=0, differ=0, cut=0, weak=False, missing=True)], differ=0, not_run=1, not_compared=0, text=[])
+                c = cli._exec_callers('t', p, x); assert c == {'inl': ['f', 'g', 'h'], '(not run)': ['h']} and ran[-1] == ['f', 'g'], c
+            finally: cli.EXEC_CALLERS = old
+        finally: cli._exec_linked = keep
+    finally: shutil.rmtree(d, ignore_errors=True)
+    assert '_exec_callers(t, v[' in inspect.getsource(cli._edit_exec) and 'missing=True' in inspect.getsource(cli._exec_linked)
+
+def t6_build_files_of_a_target():
+    """`build_files` of a target: the files outside its sources `apply-patch` may write (the build script) - read from the
+    configuration (paths below the target directory only), found in an input as source files are (an edited copy by its name, a
+    file of a directory, a file a diff names), kept apart from the sources (the key BUILD), refused with the key said when the
+    configuration does not allow the script. (The whole path - builds, backup, revert - runs in the example project.)"""
+    C2 = config.Config.__new__(config.Config); C2.originals = '/o'; C2.templates = {}
+    S = lambda d, name=None: d
+    T = config.Config._target(C2, 'x', dict(toolchain='tc', orig='a.elf', cus={'a': 'a.c'}, build_files=['build.sh', './link/cmd.txt']), S); assert T['build_files'] == ('build.sh', 'link/cmd.txt')
+    assert config.Config._target(C2, 'x', dict(toolchain='tc', orig='a.elf', cus={'a': 'a.c'}), S)['build_files'] == () and config.Config._target(C2, 'x', dict(toolchain='tc', orig='a.elf', cus={'a': 'a.c'}, build_files='build.sh'), S)['build_files'] == ('build.sh',)
+    for bad in ('../build.sh', '/etc/passwd', 'a/../../b'):
+        try: config.Config._target(C2, 'x', dict(toolchain='tc', orig='a.elf', cus={'a': 'a.c'}, build_files=[bad]), S); raise AssertionError('a path outside the target directory was accepted: %s' % bad)
+        except config.ConfigError as e: assert 'build_files' in str(e)
+    assert cli._split_build({'a.c.src': 'A', cli.BUILD + 'build.sh': 'B'}) == ({'a.c.src': 'A'}, {'build.sh': 'B'}) and cli._split_build({}) == ({}, {})
+    d = _tmp('t6_'); keep = (search.read_src, cli.build_files, cli._build_script_names, core.srcroot, search.SP)
+    try:
+        F0 = {'a.c.src': 'int a;\n', 'b.c.src': 'int b;\n'}; B0 = {'build.sh': 'cc -o x a.o b.o\n'}; allow = [True]
+        search.read_src = lambda t, srcdir=None: dict(F0); cli.build_files = lambda t: dict(B0) if allow[0] else {}; cli._build_script_names = lambda t: {'build.sh'}; core.srcroot = lambda t, root=None: '/nowhere/src'; search.SP = d
+        os.makedirs(d + '/e/dir'); open(d + '/e/build.sh', 'w').write('cc -o x b.o a.o\n'); open(d + '/e/dir/build.sh', 'w').write('cc -o x a.o b.o -lm\n'); open(d + '/e/dir/a.c.src', 'w').write('int a2;\n'); open(d + '/e/same.sh', 'w').write(B0['build.sh'])
+        assert cli._manual_files('x', d + '/e/build.sh') == {cli.BUILD + 'build.sh': 'cc -o x b.o a.o\n'} and cli._manual_files('x', d + '/e/dir') == {'a.c.src': 'int a2;\n', cli.BUILD + 'build.sh': 'cc -o x a.o b.o -lm\n'}
+        assert cli._manual_files('x', d + '/e/same.sh', 'build.sh') == {} and cli._manual_files('x', d + '/e/build.sh', 'x/build.sh') == {cli.BUILD + 'build.sh': 'cc -o x b.o a.o\n'}
+        if shutil.which('patch'):
+            open(d + '/e/p.patch', 'w').write('--- a/x/build.sh\n+++ b/x/build.sh\n@@ -1 +1 @@\n-cc -o x a.o b.o\n+cc -o x a.o b.o -lrt\n--- a/x/src/b.c.src\n+++ b/x/src/b.c.src\n@@ -1 +1 @@\n-int b;\n+int b2;\n')
+            assert cli._manual_files('x', d + '/e/p.patch') == {'b.c.src': 'int b2;\n', cli.BUILD + 'build.sh': 'cc -o x a.o b.o -lrt\n'}
+        import io, contextlib
+        allow[0] = False; why = {}; buf = io.StringIO()                                               # the configuration does not name it: refused, with the key
+        with contextlib.redirect_stdout(buf): r = cli._manual_files('x', d + '/e/build.sh', None, why)
+        assert r is None and why == dict(reason='build-file-not-allowed', input='build.sh') and 'build_files = ["build.sh"] in [target.x] of recoder.toml' in buf.getvalue(), (why, buf.getvalue())
+        if shutil.which('patch'):
+            why = {}; buf = io.StringIO()
+            open(d + '/e/q.patch', 'w').write('--- a/x/build.sh\n+++ b/x/build.sh\n@@ -1 +1 @@\n-cc -o x a.o b.o\n+cc -o x a.o b.o -lrt\n')
+            with contextlib.redirect_stdout(buf): r = cli._manual_files('x', d + '/e/q.patch', None, why)
+            assert r is None and why.get('reason') == 'build-file-not-allowed', (why, buf.getvalue())
+    finally:
+        search.read_src, cli.build_files, cli._build_script_names, core.srcroot, search.SP = keep; shutil.rmtree(d, ignore_errors=True)
+    src = inspect.getsource(cli.p_apply_patch)
+    for k in ('mods, bmods = _split_build(mods)', "'build-file-strict'", 'build=bmods', "shutil.copyfile(bak + '/' + f, core.tdir(t) + '/' + f)", "RL['build_files'] = sorted(bmods)"): assert k in src, k
+    assert src.find("'build-file-strict'") < src.find('search.verify_copy(') and 'build=None' in inspect.getsource(search.verify_copy) and 'build-file-not-allowed' in contracts.CONTRACTS['apply-patch'][2]
+
+def t7_a_build_that_does_not_compile_the_edit_is_told():
+    """The apply path and the link check of `recoder variants` judge an edit by a full build in a copy. A build script that reads
+    its sources from outside the directory it is run in (a path of the project written into a script it calls, a variable for the
+    source directory that the build of the target does not set) builds the current sources twice: every figure is that of
+    before - IDENTICAL, where the target is finished - and an edit that breaks a function passed every gate. Told now: the CUs
+    the edit writes are compiled alone and held against the objects of the two full builds (search.seen_verdict, build_seen);
+    a build that did not compile the edit is BUILD BLIND - nothing is judged, also in a dry run, and --force does not help.
+    Where the check itself says nothing it says so: an edit of a header goes on through the CUs until it changes one (a bound,
+    and a warning at it); an edit that leaves the code as it is and moves line rows is judged by the object as a whole
+    (core.code_state obj); a CU that cannot be compiled alone, and an edit that changes no object, are `BUILD NOT CHECKED`
+    in a line of their own and in the result. The cache key of a link check holds what the build is made with besides the
+    sources (search.build_sig). Below a variant `--rows` names only the functions whose rows are not the baseline's."""
+    from .. import variants as V
+    import io, contextlib
+    a0 = dict(a='A', b='B', c='C', d='D', e='E', f=None); a1 = dict(a='A', b='B2', c='C2', d='D2', e='E2', f='F2')
+    cb = dict(a='A', b='B', c='C', d='D', e='Ex', f='F'); cv = dict(a='A', b='B2', c='C', d='Dy', e='Ex', f='F')
+    assert search.seen_verdict(a0, a1, cb, cv) == dict(a='unchanged', b='seen', c='blind', d='other', e='suspect', f='unknown')
+    assert search.seen_verdict(a0, a1, None, cv)['c'] == 'unknown' and search.seen_verdict({}, {}, cb, cv) == {} and 'code_all' in search.LINK_KEYS and 'obj_all' in search.LINK_KEYS
+    # the code is the same (CU a): the object as a whole decides - alone current / alone edit / build before / build after
+    ov = lambda *p: search.seen_verdict(a0, a1, cb, cv, tuple(dict(a=x) for x in p))['a']
+    assert (ov('P', 'P2', 'P', 'P'), ov('P', 'P2', 'Q', 'Q'), ov('P', 'P2', 'P', 'P2'), ov('P', 'P2', 'Q', 'Q3'), ov('P', 'P', 'Q', 'Q'), ov('P', 'P2', None, 'P'), ov(None, 'P2', 'P', 'P')) == ('blind', 'suspect', 'seen', 'other', 'unchanged', 'unchanged', 'unchanged')
+    assert search.seen_verdict(a0, a1, cb, cv, (dict(b='P'), dict(b='P2'), dict(b='P'), dict(b='P')))['b'] == 'seen'      # (where the code changes the code decides, as before)
+    # build_seen: the CUs whose own source the edit writes, compiled alone (the compiles stubbed)
+    tn = next(iter(core.TARGETS)); keep = (search.evaluate, core.base_dir, core.src_files, search.TARGETS)
+    try:
+        search.TARGETS = {tn: dict(core.TARGETS[tn], cus={'x': 'lib/x.c', 'y': 'lib/y.c', 'z': 'lib/z.c'})}; core.base_dir = lambda t: '/base'
+        core.src_files = lambda t, srcdir=None: [('x.c.src', 'lib/x.c'), ('y.c.src', './lib/y.c'), ('h.h', 'lib/h.h'), ('z.c.src', 'lib/z.c')]; asked = []
+        def ev(job): asked.append((job[1], bool(job[2]))); return 'h', dict(code=dict(all='%s%s' % (job[1], '+' if job[2] else '')))
+        search.evaluate = ev
+        b = dict(code_all=dict(x='x', y='y', z='z')); blind = dict(code_all=dict(x='x', y='y', z='z')); seen = dict(code_all=dict(x='x+', y='y', z='z'))
+        S = search.build_seen(tn, {'x.c.src': 'edit'}, b, blind); assert S == dict(known=True, cus={'x': 'blind'}, blind=['x'], suspect=[], seen=[], via={'x': 'code'}, errors={}, tried=1, left=0, unjudged=None) and asked == [('x', False), ('x', True)], (S, asked)
+        assert search.build_seen(tn, {'x.c.src': 'edit'}, b, seen)['seen'] == ['x'] and search.build_seen(tn, {'y.c.src': 'e'}, b, blind)['blind'] == ['y']
+        assert sorted(search.build_seen(tn, {'h.h': 'edit'}, b, blind)['blind']) == ['x', 'y', 'z']                         # an edit of a header alone: the CUs of the target
+        none = dict(known=False, cus={}, blind=[], suspect=[], seen=[], via={}, errors={}, tried=0, left=0, unjudged=None)
+        assert search.build_seen(tn, {}, b, blind) == none and search.build_seen(tn, {'x.c.src': 'e'}, {}, blind) == dict(none, unjudged='no-digests')      # nothing edited: nothing to say / a result without digests: said
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): S = cli._seen_check(tn, {'x.c.src': 'edit'}, b, blind)
+        assert S['blind'] == ['x'] and S['text'].startswith('the full build in the copy did not compile the edit - CU x:') and buf.getvalue().startswith('! BUILD BLIND: the full build in the copy did not compile the edit') and '<VARIABLE> = "{root}"' in buf.getvalue(), buf.getvalue()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): S = cli._seen_check(tn, {'x.c.src': 'edit'}, b, seen)
+        assert not S['blind'] and S['text'] == '' and buf.getvalue() == ''
+        b2 = dict(code_all=dict(x='other', y='y', z='z')); buf = io.StringIO()                                              # the two ways of compiling do not agree on the current sources: a warning, no verdict
+        with contextlib.redirect_stdout(buf): S = cli._seen_check(tn, {'x.c.src': 'edit'}, b2, b2)
+        assert S['suspect'] == ['x'] and not S['blind'] and buf.getvalue().startswith('warning: the object(s) of CU x did not change in the full build of the edit')
+        # --- where the check judged nothing, it says so
+        def check(mods, ev_, bb=None, vv=None, **kw):
+            search.evaluate = ev_; buf = io.StringIO(); bb = bb or dict(code_all={c: c for c in cus6}); vv = vv or dict(code_all={c: c for c in cus6})
+            with contextlib.redirect_stdout(buf): S = cli._seen_check(tn, mods, bb, vv) if not kw else search.build_seen(tn, mods, bb, vv, **kw)
+            return S, buf.getvalue()
+        cus6 = {c: 'lib/%s.c' % c for c in 'abcdef'}; search.TARGETS = {tn: dict(core.TARGETS[tn], cus=cus6)}
+        core.src_files = lambda t, srcdir=None: [('%s.c.src' % c, 'lib/%s.c' % c) for c in 'abcdef'] + [('h.h', 'lib/h.h')]
+        code = lambda f: (lambda job: ('h', dict(code=dict(all=job[1] + ('+' if (job[2] and f(job[1])) else '')))))
+        # a header only the fifth and sixth CU read: before, the first four were compiled and the blind build passed without a word
+        S, out = check({'h.h': 'x'}, code(lambda cu: cu in 'ef')); assert S['blind'] == ['e'] and S['tried'] == 5 and S['left'] == 1 and S['cus']['d'] == 'unchanged' and out.startswith('! BUILD BLIND:'), (S, out)
+        S, out = check({'h.h': 'x'}, code(lambda cu: cu in 'ef'), wide=4); assert S['unjudged'] == 'limit' and (S['tried'], S['left'], S['known']) == (4, 2, False), S      # the bound: said
+        keep_w = search.SEEN_WIDE
+        try:
+            search.SEEN_WIDE = 4; search.build_seen.__defaults__ = (search.SEEN_CUS, 4)
+            S, out = check({'h.h': 'x'}, code(lambda cu: cu in 'ef'))
+        finally: search.SEEN_WIDE = keep_w; search.build_seen.__defaults__ = (search.SEEN_CUS, keep_w)
+        assert S['warning'].startswith('BUILD NOT CHECKED: whether the full build in the copy compiled the edit is not shown - compiled alone the edit changes nothing of the objects of the 4 CU(s) tried (a, b, c, d); 2 more CU(s) were not compiled') and out == 'warning: ' + S['warning'] + '\n', out
+        S, out = check({'h.h': 'x', 'a.c.src': 'y'}, code(lambda cu: cu == 'f')); assert list(S['cus']) == list('abcdef') and S['blind'] == ['f'], S      # (a source file and a header: its own CU first, then on)
+        S, out = check({'a.c.src': 'x'}, code(lambda cu: False)); assert list(S['cus']) == ['a'] and S['unjudged'] == 'unchanged' and 'changes nothing of the object(s) of CU a - not the code, not the line rows' in out, (S, out)      # (its own source file alone: no other CU reads it)
+        # the CU cannot be compiled alone (the compiler says no / the compile raises): before `unknown`, and not a word
+        S, out = check({'a.c.src': 'x'}, lambda job: ('h', dict(error='cc: a.c:3: error: expected `;`') if job[2] else dict(code=dict(all=job[1]))))
+        assert S['unjudged'] == 'unknown' and S['cus'] == {'a': 'unknown'} and S['errors'] == {'a': 'the edit: cc: a.c:3: error: expected `;`'} and out.startswith('warning: BUILD NOT CHECKED: ') and 'CU a could not be compiled alone (a - the edit: cc: a.c:3: error: expected `;`)' in out, (S, out)
+        def boom(job):
+            if job[2]: raise RuntimeError('boom')
+            return 'h', dict(code=dict(all=job[1]))
+        S, out = check({'a.c.src': 'x'}, boom); assert S['unjudged'] == 'unknown' and "RuntimeError('boom')" in S['errors']['a'] and 'BUILD NOT CHECKED' in out and not S['blind'], (S, out)
+        search.evaluate = boom; buf = io.StringIO(); keep_bs = search.build_seen                    # the check itself fails: said too
+        try:
+            search.build_seen = lambda *a_, **k_: 1 / 0
+            with contextlib.redirect_stdout(buf): S = cli._seen_check(tn, {'a.c.src': 'x'}, {}, {})
+        finally: search.build_seen = keep_bs
+        assert S['unjudged'] == 'error' and 'the check failed (ZeroDivisionError' in buf.getvalue() and S['blind'] == []
+        # the code stays, the line rows move: judged by the object as a whole
+        objs = lambda f: (lambda job: ('h', dict(code=dict(all=job[1], obj=job[1] + ('~' if job[2] and f(job[1]) else '')))))
+        full = lambda **o: dict(code_all={c: c for c in cus6}, obj_all=dict({c: c for c in cus6}, **o))
+        S, out = check({'a.c.src': 'x'}, objs(lambda cu: True), full(), full()); assert S['blind'] == ['a'] and S['via'] == {'a': 'debug'} and 'the edit changes what its object carries besides the code (line rows, debug sections, the symbol table), and the object the build script made in the copy is that of the current sources, byte for byte' in out and out.startswith('! BUILD BLIND:'), (S, out)
+        S, out = check({'a.c.src': 'x'}, objs(lambda cu: True), full(), full(a='a~')); assert S['seen'] == ['a'] and S['via'] == {'a': 'debug'} and out == '' and S['warning'] == '', (S, out)
+        S, out = check({'a.c.src': 'x'}, objs(lambda cu: True), full(a='q'), full(a='q')); assert S['suspect'] == ['a'] and 'changes the object - its line rows, its debug sections; the code stays - when the CU is compiled alone' in out, (S, out)
+        S, out = check({'a.c.src': 'x'}, objs(lambda cu: False), full(), full()); assert S['unjudged'] == 'unchanged' and 'BUILD NOT CHECKED' in out      # (nothing of the object changes: nothing a build could show)
+        S, out = check({'h.h': 'x'}, objs(lambda cu: cu == 'f'), full(), full()); assert S['blind'] == ['f'] and S['tried'] == 6, S      # (a header that moves line rows of the last CU only)
+        # --- the apply path stops at a blind build before any figure is read, also in a dry run (the builds stubbed; no gate behind it is asked, nothing is written)
+        keep2 = (cli._manual_files, search.read_src, cli.build_files, search.verify_copy, search.lint_gate, search.backup, cli.resolve, search.combine)
+        try:
+            def never(*a_, **k_): raise AssertionError('asked behind a blind build')
+            search.TARGETS = {tn: dict(core.TARGETS[tn], cus={'x': 'lib/x.c'})}; core.src_files = lambda t, srcdir=None: [('x.c.src', 'lib/x.c')]; search.evaluate = code(lambda cu: True)
+            F0 = {'x.c.src': 'int f(void) { return 1; }\n'}; F1 = {'x.c.src': 'int f(void) { return 2; }\n'}; built = []
+            cli._manual_files = lambda t, spec, as_=None, why=None: dict(F1); search.read_src = lambda t, srcdir=None: dict(F0); cli.build_files = lambda t: {}
+            def vc(t, F=None, **kw): built.append(bool(F)); return dict(match=3, line=0, numgap=0, size=10, identical=True, code_all={'x': 'x'}, obj_all={'x': 'x'})
+            search.verify_copy = vc; search.lint_gate = never; search.backup = never
+            a = cli.build_parser().parse_args(['apply-patch', tn, '/nowhere/x.c.src', '--dry-run']); buf = io.StringIO()
+            with contextlib.redirect_stdout(buf): r = cli.p_apply_patch(a)
+            assert (r['applied'], r['reason'], r['_exit']) == (False, 'build-blind', 7) and r['build_seen']['blind'] == ['x'] and built == [False, True] and 'dry-run: not applied, and a real apply would be rejected: the full build in the copy did not compile the edit' in buf.getvalue(), (r, buf.getvalue())
+            a = cli.build_parser().parse_args(['apply-patch', tn, '/nowhere/x.c.src', '--dry-run', '--force']); buf = io.StringIO()      # --force does not get past it
+            with contextlib.redirect_stdout(buf): r = cli.p_apply_patch(a)
+            assert r['reason'] == 'build-blind' and r['_exit'] == 7
+            cli.resolve = lambda t, f: f; search.combine = lambda t, F, fn, names: dict(F1); buf = io.StringIO()                         # `apply` of a pattern variant: the same
+            with contextlib.redirect_stdout(buf): r = cli.p_apply(cli.build_parser().parse_args(['apply', tn, 'f', 'v1']))
+            assert (r['applied'], r['reason'], r['_exit']) == (False, 'build-blind', 7) and r['build_seen']['blind'] == ['x'] and 'not applied: the full build in the copy did not compile the variant' in buf.getvalue(), (r, buf.getvalue())
+        finally: cli._manual_files, search.read_src, cli.build_files, search.verify_copy, search.lint_gate, search.backup, cli.resolve, search.combine = keep2
+    finally: search.evaluate, core.base_dir, core.src_files, search.TARGETS = keep
+    _t7_build()
+    assert 'build-blind' in contracts.CONTRACTS['apply-patch'][2] and contracts.CONTRACTS['apply-patch'][3].startswith('0 / 7 (build-blind') and 'unjudged (null, or why no CU was judged' in contracts.CONTRACTS['apply-patch'][2] and 'BUILD NOT CHECKED' in contracts.CONTRACTS['apply-patch'][2]
+    # the link check of `recoder variants`: a variant the full build did not compile is not judged by its linked file
+    O = dict(size=10, sha='o', elf=True, type='ET_EXEC', sections={'.text': [0, 8]}, loads=[]); Lb = dict(O, sha='b')
+    rows = [dict(name='v1', judge='better', _mods={'f': '1'}, _vargs=(False, False, 0, False, -5, False, False, False, False, False), _code={'x': 'x+'}),
+            dict(name='v2', judge='better', _mods={'f': '2'}, _vargs=(False, False, 0, False, -5, False, False, False, False, False), _code={'x': 'x++'})]
+    from .. import layout as LYm
+    base = dict(_code={'x': 'x'}); notes = []; keep = (V.search.link_states, LYm.read)
+    try:
+        V.search.link_states = lambda t, jobs, J=1, tick=None: [dict(size=10, identical=True, layout=Lb, num={}, numgap=0, code_all={'x': 'x'}), dict(size=10, identical=True, layout=Lb, num={}, numgap=0, code_all={'x': 'x'}),
+                                                               dict(size=10, identical=False, layout=dict(Lb, sha='v'), num={}, numgap=0, code_all={'x': 'x++'})]
+        LYm.read = lambda p, digest=True: O
+        V.link_check(tn, rows, base, 'auto', 1, notes)
+    finally: V.search.link_states = keep[0]; LYm.read = keep[1]
+    assert rows[0]['link'] == dict(error='BUILD BLIND', blind=['x']) and rows[0]['judge'] == 'better' and 'link_away' not in rows[0] and len(notes) == 1 and notes[0].startswith('link check: BUILD BLIND - the full build in a copy did not compile the variants (CU x:'), (rows[0]['link'], notes)
+    assert V._link_tail(rows[0])[0].startswith('   LINK NOT CHECKED (BUILD BLIND: the full build did not compile the variant - CU x') and 'error' not in rows[1]['link'] and rows[1]['link']['sha'] == 'v'
+    # --rows below a variant: the functions whose rows are not the baseline's
+    cell = lambda **kw: dict(dict(rows=1, nrows=6, rows_missing=['5'], rows_surplus=[], rows_places=None), **kw); sh = lambda s: s
+    assert V.rows_as_base(cell(), cell()) and not V.rows_as_base(cell(rows=2), cell()) and not V.rows_as_base(cell(rows_lost=['7']), cell()) and not V.rows_as_base(cell(rows_changed=True), cell()) and not V.rows_as_base(None, cell()) and not V.rows_as_base(cell(), None)
+    assert V._row_lines(sh, 'f', cell(), False, cell()) == [] and len(V._row_lines(sh, 'f', cell(), False, None)) == 1 and len(V._row_lines(sh, 'f', cell(rows=2, rows_surplus=['9']), False, cell())) == 1 and len(V._row_lines(sh, 'f', cell(), True, cell())) == 1
+    a = cli.build_parser().parse_args(['variants', 't', 's.py', '--rows-all']); assert a.rows_all and not a.rows      # (what the command makes of it: t3)
+    c2 = lambda **kw: dict(dict(state='DIFF', d=2, bt=0, osize=8, rsize=8, scopes=0), **cell(**kw))
+    resR = lambda: dict(target=tn, cus=['a'], watched=['f', 'g'], base=dict(cu={'a': [0, 2]}, funcs=dict(f=c2(), g=c2())), counts={'rows-only': 1}, jobs=2,
+                        variants=[dict(name='v1', judge='rows-only', cu={'a': [0, 2]}, dcu=0, funcs=dict(f=c2(rows=2, rows_surplus=['9']), g=c2()), drows=1, dline=0, other=[])])
+    L1 = V.table(resR(), rows=True); L2 = V.table(dict(resR(), rows_all=True), rows=True)
+    assert '      (rows as in the baseline, not repeated: g)' in L1 and not any('not repeated' in l for l in L2) and len(L2) == len(L1), (L1, L2)      # (--rows: g, whose rows are the baseline's, is named in one line; --rows-all: its rows again)
+
+def t8_lint_of_a_function_does_not_depend_on_what_was_linted_before():
+    """lint: the calls that do not return (a call in the set ends its block - the paths, the argument sources, the return values
+    follow) are those the files of ONE lint show: the original, the object, its peers. Before, the set of a loaded original
+    grew with every object linted against it, the facts kept on the loaded files stayed as they were worked out under the set
+    of that moment, and what was kept per file was kept by its path - so the lint of a function depended on which objects
+    the process had linted earlier (a regression test that passed alone failed behind others), and the apply gate, which
+    lints the objects of the build before an edit and of the build with it at the same paths, read the second with the scan
+    of the first."""
+    from . import demo
+    from .. import fcmp, lint
+    if not demo.have_fixtures(): return
+    orig = demo.fix('demo.elf'); obj = demo.fix('codec.o'); FXD = os.path.dirname(demo.FIX)
+    items = lambda rows: sorted((r['name'], k, s, tuple(sorted(lint._fmt_item(k, x) for x in side))) for r in rows for k, v in r['diff'].items() for s, side in enumerate(v))
+    d = _tmp('t8_'); real = lint.noret_scan; keep = (dict(lint._NRSCAN), dict(lint._NORET), dict(lint._NORET_AT), dict(lint._REG))
+    try:
+        peer = d + '/peer.o'; shutil.copyfile(demo.fix('util.o'), peer)
+        def scan(X, sis=None, L=None): return set(real(X, sis, L)) | ({'note'} if X.path == peer else set())      # (a peer that shows `note` as a call that does not return)
+        lint.noret_scan = scan
+        def three(first_with_peer):
+            lint._NRSCAN.clear(); lint._NORET.clear(); lint._REG.clear(); fcmp.forget(orig); fcmp.forget(obj); fcmp.forget(peer)
+            plain = lambda: items(lint.lint_obj(orig, obj, all_funcs=True)); withp = lambda: items(lint.lint_obj(orig, obj, all_funcs=True, peers=[peer]))
+            return (withp(), plain(), withp()) if first_with_peer else (plain(), withp(), plain())
+        p1, w1, p2 = three(False); w2, p3, w3 = three(True)
+        assert p1 != w1, 'the fixture no longer tells `note` returning from not returning'       # (else the test says nothing)
+        assert p1 == p2 == p3 and w1 == w2 == w3, [len(x) for x in (p1, w1, p2, w2, p3, w3)]      # whatever was linted before (before: w1 == p1 - the facts of the lint before were taken)
+        O = fcmp.load(orig); lint.lint_obj(orig, obj, peers=[peer]); assert 'note' in lint._NORET[id(O)] and lint._noret(O) == lint._NORET[id(O)] and O.__dict__['_lint_under'] == (O.path, lint._NORET[id(O)])
+        lint.lint_obj(orig, obj); assert 'note' not in lint._NORET[id(O)] and O.__dict__['_lint_under'][1] == lint._NORET[id(O)]      # the set of this lint - not what the lints before left
+        lint._NORET_AT[id(O)] = '/another/original.elf'; assert lint._noret(O) == frozenset()      # (an entry of a file that stood at this address before is not this file's)
+        # an object rewritten at its path - the build before and the build with the edit - is scanned and registered again
+        lint.noret_scan = real; p = d + '/x.o'; A = FXD + '/exec/cx_o_arm.o'; names = lambda q: set(lint.registry(O, [q]))
+        shutil.copyfile(A, p); lint.lint_obj(orig, obj, peers=[p]); sa = lint._NORET[id(O)]; ra = names(p)
+        fcmp.forget(p); shutil.copyfile(demo.fix('util.o'), p); os.utime(p, ns=(1, 1)); lint.lint_obj(orig, obj, peers=[p]); sb = lint._NORET[id(O)]; rb = names(p)
+        assert '__cxa_end_cleanup' in sa and '__cxa_end_cleanup' not in sb and sb == frozenset(real(fcmp.load(orig), L=fcmp.load(orig))) | frozenset(real(fcmp.load(obj), L=fcmp.load(orig))), (sorted(sa), sorted(sb))
+        assert ra == names(A) and rb == names(demo.fix('util.o')) and ra != rb and lint._file_sig(p) == lint._file_sig(demo.fix('util.o')) != lint._file_sig(A), (sorted(ra)[:4], sorted(rb)[:4])
+        assert lint.VERSION >= 13
+    finally:
+        lint.noret_scan = real; shutil.rmtree(d, ignore_errors=True)
+        for x in (peer, d + '/x.o', orig, obj): fcmp.forget(x)
+        for m, k in zip((lint._NRSCAN, lint._NORET, lint._NORET_AT, lint._REG), keep): m.clear(); m.update(k)
+
+def _t7_build():
+    """The full build of a target in a copy (search.fullbuild; a build command written here, no compiler): the digests of the
+    objects it leaves, `{root}` in the environment of the target, and the cache key of the link check."""
+    from .demo import fix
+    tn = next(iter(core.TARGETS)); d = _tmp('t7_'); keep = (search.TARGETS, core.orig, core.product, core.tdir, core.base_dir)
+    try:
+        root = d + '/copy'; os.makedirs(root); open(root + '/build.sh', 'w').write('mkdir -p "$OUT" && cp "$FIX/codec.o" "$OUT/codec.o" && cp "$FIX/demo.elf" "$OUT/demo.elf" && echo "$SRCDIR" > "$OUT/srcdir.txt"\n')
+        T = dict(core.TARGETS[tn], cus={'codec': 'lib/codec.c', 'gone': 'lib/gone.c'}, build=dict(cmd=['sh', '{root}/build.sh'], env={'OUT': '{out}', 'FIX': os.path.dirname(fix('demo.elf'))}, cwd=None, out='abs'),
+                 env={'SRCDIR': '{root}/src'}, build_files=('build.sh',), aux=[])
+        search.TARGETS = {tn: T}; core.orig = lambda t: fix('demo.elf'); core.product = lambda t: 'demo.elf'; core.tdir = lambda t: root; core.base_dir = lambda t: '/base/abc'
+        res = search.fullbuild(tn, root, score=False, keep=d + '/kept.elf'); st = core.code_state(fix('codec.o'), obj=True)
+        assert 'error' not in res and res['identical'] and res['code_all'] == {'codec': st['all'], 'gone': None} and res['obj_all'] == {'codec': st['obj'], 'gone': None} and st['obj'] != st['all'], res
+        assert open(d + '/kept.elf', 'rb').read() == open(fix('demo.elf'), 'rb').read() and not os.path.exists(root + '/' + core.C.build_dir)      # (the output directory goes, the linked file is kept where asked)
+        # the cache key of a link check: the sources, and what the build is made with besides them
+        k0 = search.link_key(tn, {}); s0 = search.build_sig(tn); assert k0 == search.link_key(tn, {}) and k0 != search.link_key(tn, {'a.c.src': 'x'})
+        T['env'] = {'SRCDIR': '/somewhere/else'}; k1 = search.link_key(tn, {}); assert k1 != k0 and search.build_sig(tn) != s0      # the environment of the target (a build that was blind until it got `{root}`)
+        T['env'] = {'SRCDIR': '{root}/src'}; assert search.link_key(tn, {}) == k0
+        T['build'] = dict(T['build'], env=dict(T['build']['env'], LINK='1')); assert search.link_key(tn, {}) != k0; T['build'] = dict(T['build'], env={k: v for k, v in T['build']['env'].items() if k != 'LINK'}); assert search.link_key(tn, {}) == k0
+        T['build'] = dict(T['build'], cmd=['sh', '{root}/build.sh', '-x']); assert search.link_key(tn, {}) != k0; T['build'] = dict(T['build'], cmd=['sh', '{root}/build.sh']); assert search.link_key(tn, {}) == k0
+        open(root + '/build.sh', 'a').write('# another link line\n'); k2 = search.link_key(tn, {}); assert k2 != k0                 # the build script itself
+        T['build_files'] = (); assert search.link_key(tn, {}) == k2                                                              # (the script the command names counts whether `build_files` names it or not)
+    finally: search.TARGETS, core.orig, core.product, core.tdir, core.base_dir = keep; shutil.rmtree(d, ignore_errors=True)
+    # the digest of the whole object: the same code with other line rows is another object; the sections that carry the compile directory do not count
+    from .. import fcmp
+    d = _tmp('t7o_')
+    try:
+        import struct
+        def obj(path, line, info):                                                      # one function, one `.debug_line` / `.debug_info` / `.debug_str` each (bytes that stand for them)
+            return _mini_elf(path, [('.text', 1, 6, 0, bytes([0x1e, 0xff, 0x2f, 0xe1]), 4), ('.debug_line', 1, 0, 0, line, 1), ('.debug_info', 1, 0, 0, info, 1), ('.debug_str', 1, 0x30, 0, info + b'\0', 1)], [('f', 0, 4, 0x12, '.text')], etype=1)
+        S = [core.code_state(obj(d + '/%d.o' % i, ln, inf), obj=True) for i, (ln, inf) in enumerate(((b'rows-1', b'/work/a'), (b'rows-2', b'/work/a'), (b'rows-1', b'/elsewhere/b')))]
+        assert S[0]['all'] == S[1]['all'] == S[2]['all'] and S[0]['funcs'] == S[1]['funcs'] and S[0]['obj'] != S[1]['obj'] and S[0]['obj'] == S[2]['obj'] and core.CODE_VERSION >= 13, S
+        for i in range(3): fcmp.forget(d + '/%d.o' % i)
+    finally: shutil.rmtree(d, ignore_errors=True)
+
 TESTS = [g1_branches, g2_inject, g3_natural_forms, g4_ds_hints, g5_profile_parse, g6_diag_gate, g7_expect_patch, g8_probe_expect_modes, g9_probe_two_branches, g13_probe_sweep_with_50, g14_probe_first_match, g15_probe_control, g10_line_numbers, g11_case_guard_entries, g12_case_groups_that_run_on, p1_prov_marks_and_mentions, p2_prov_counts_functions, h1_port_exact, h2_port_other_version, h3_families, h4_source_queries, h6_port_pins, h7_port_precheck, h14_error_reasons, h15_port_arg_count, h16_port_structure, h8_port_helpers, h9_states_of_current_sources, h20_skipped_pairs, h10_semantic_verdict_wired, h11_clone_numbers_follow_the_compile, h12_line_rows, h13_line_rows_of_fixture, h17_line_layout, h19_line_directives, h18_line_judge, h23_rows_of_functions_an_edit_does_not_touch, h24_line_directive_still_in_force_at_a_pin, h26_line_directive_judged_by_the_line_table, h27_directive_paths_stay_the_destination_s, h28_a_definition_the_carried_call_needs, k1_locks, k2_lock_waits_are_told, k3_log_options_need_a_name, k4_wait_finds_commands_by_their_own_arguments, k5_wait_limit, h5_patch_names, h21_edited_copy_names, h22_evidence_comments, l1_guard_relations, l2_value_source_rules, l3_bit_tests_locals_and_computed,
          i3_cxx_names, i10_brackets_in_comments, i4_plugin_interface, i11_container_names, i12_variants_spec_and_edits, i13_variants_rows_keep_and_names, i14_cmp_names, i15_type_sweep, i16_signs_verdicts_and_a_pool_that_survives, h25_pins_locals_and_heads, g16_probe_quick_and_progress, g17_probe_bisect, j1_scope_trees, j2_call_sites_by_offset, j3_variants_tell_function_order_and_lost_matches, j4_jump_tables_parse_and_text, i6_linepad, i7_config, i8_scrub, i9_scrub_allow, e1_env_parsers, e2_env_dockerfile, e3_env_detect_host_object, r1_report, r5_contracts,
          m1_tables_one_side_has, m2_wait_sessions, m3_type_sweep_combinations_and_callees, m4_stack_frames, m5_lint_inlined_destructor, m6_bool_results_of_callees, m7_isolate_pruning_and_marked_probability, g18_branches_not_in_comments_and_over_lines, m8_isolate_grid_passes_verdicts_pairs, m9_statement_marker_and_predictor_copy, m10_containers_that_stay,
-         n1_a_jump_table_ends_where_its_literal_pool_begins, n2_link_layout_figures_and_what_moves_away, n3_variants_link_check_and_num_labels, n4_isolate_says_what_it_is_at, n5_status_names_the_linked_file_and_the_num, n6_block_order_simulator, n7_block_order_of_gcc5, n8_link_layout_taken_apart, n9_where_things_stand, n10_names_of_clones_and_an_object_of_ones_own]
+         n1_a_jump_table_ends_where_its_literal_pool_begins, n2_link_layout_figures_and_what_moves_away, n3_variants_link_check_and_num_labels, n4_isolate_says_what_it_is_at, n5_status_names_the_linked_file_and_the_num, n6_block_order_simulator, n7_block_order_of_gcc5, n8_link_layout_taken_apart, n9_where_things_stand, n10_names_of_clones_and_an_object_of_ones_own,
+         o1_function_order_reads_one_symbol_table, o2_stubs_of_the_linker_are_no_functions, o3_numbered_names_lines_and_what_status_says, o4_variants_keep_num_apart_and_name_the_scopes, o5_exec_says_when_the_time_limit_ended_a_run, o6_crossport_definitions_a_function_depends_on,
+         q1_same_distance_other_bytes_rows_at_other_offsets_and_the_digest, q2_directive_pins, q3_json_is_one_document_and_targets_by_any_of_their_names, q4_every_line_function_and_probabilities_for_gcc46, q5_crossport_one_function_under_two_names,
+         q6_crossport_prototypes_heads_and_the_inline_functions_of_a_header,
+         t1_link_gate_counts_veneers_debug_shares_and_the_alignment_behind_the_image_apart, t2_status_says_where_the_bytes_differ_when_the_functions_do_not, t3_variants_only_patterns_tsv_and_scope_figures_that_compare,
+         t4_wait_refuses_stray_words_status_exit_codes_short_help_and_brief, t5_directive_at_the_pin_dump_twice_save_temps_and_clone_numbers, t6_build_files_of_a_target,
+         t7_a_build_that_does_not_compile_the_edit_is_told, t8_lint_of_a_function_does_not_depend_on_what_was_linted_before]
 
 def run(verbose=False, out=print):
     ok = bad = 0

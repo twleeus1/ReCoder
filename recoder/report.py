@@ -21,6 +21,8 @@ class Report:
     def __init__(self, command, argv=None, target=None):
         self.command, self.argv, self.target = command, list(argv or []), target
         self.result = {}; self.evidence = []; self.limitations = []; self.text = []; self.ok = True; self.exit = 0
+        self.stderr = []                              # --json: the lines the command wrote to standard error (progress, notes) - part of the document, not of the stream
+        self.stray = []                               # --json: lines a process below the command wrote to standard output itself (a worker, a tool)
     def ev(self, kind, what, **kw):
         assert kind in EV_KINDS, kind
         d = dict(kind=kind, what=what); d.update(kw)
@@ -32,8 +34,11 @@ class Report:
         if d not in self.limitations: self.limitations.append(d)
         return self
     def doc(self):
-        return dict(schema=SCHEMA, command=self.command, argv=self.argv, target=self.target, ok=self.ok, exit=self.exit,
-                    result=dict(self.result, text=self.text), evidence=self.evidence, limitations=self.limitations, versions=versions())
+        d = dict(schema=SCHEMA, command=self.command, argv=self.argv, target=self.target, ok=self.ok, exit=self.exit,
+                 result=dict(self.result, text=self.text), evidence=self.evidence, limitations=self.limitations, versions=versions())
+        if self.stderr: d['stderr'] = list(self.stderr)
+        if self.stray: d['stray'] = list(self.stray)
+        return d
     def trailer(self):
         L = []
         if self.evidence: L.append('Evidence: ' + ' | '.join('[%s] %s' % (e['kind'], e['what']) for e in self.evidence))
@@ -44,6 +49,11 @@ class Report:
         if as_json: out.write(json.dumps(self.doc(), ensure_ascii=False, default=_js) + '\n')
         elif not quiet:
             for l in self.trailer(): out.write(l + '\n')
+
+def brief():
+    """Short text output was asked for: --brief on the command line (the command sets the variable) or RECODER_BRIEF=1 (not
+    0 / empty) in the environment - no Evidence / Limitations lines, no legends below tables."""
+    return os.environ.get('RECODER_BRIEF', '') not in ('', '0')
 
 def _js(o):
     if isinstance(o, (set, frozenset, tuple)): return sorted(o, key=str) if isinstance(o, (set, frozenset)) else list(o)
@@ -57,11 +67,62 @@ def versions():
     return v
 
 @contextlib.contextmanager
-def capture():
-    """Collect standard output (with --json the text output goes into result.text)."""
-    buf = io.StringIO(); old = sys.stdout; sys.stdout = buf
+def capture(err=None):
+    """Collect standard output (with --json the text output goes into result.text). err: a list that takes, line by line,
+    what is written to standard error meanwhile (progress lines, notes): with --json the command prints one JSON document and
+    nothing else - a caller that reads the two streams as one (`2>&1`, a harness that merges them) still gets one document."""
+    buf = io.StringIO(); old = sys.stdout; sys.stdout = buf; olde = sys.stderr; ebuf = None
+    if err is not None: ebuf = io.StringIO(); sys.stderr = ebuf
     try: yield buf
-    finally: sys.stdout = old
+    finally:
+        sys.stdout = old
+        if ebuf is not None:
+            sys.stderr = olde; err += [l for l in ebuf.getvalue().split('\n') if l.strip()]
+
+FD_LINES = 2000        # lines of each stream of the processes below a --json command that the document keeps (the last ones)
+
+class FdCapture:
+    """--json: the file descriptors of standard output and standard error point at temporary files while the command runs.
+    The text output of the command itself is collected in Python (capture); this is for the processes below it - a worker
+    process that prints, a tool that complains, a client of a container - which write to the descriptors they inherit, at any
+    time, also after the command is through (a helper process that outlives it). stop() puts the descriptors back and gives
+    what was written: (lines to standard output, lines to standard error). The document then is all that reaches the stream.
+    Where the descriptors cannot be redirected nothing is captured and stop() gives two empty lists."""
+    def __init__(self):
+        import tempfile
+        self.saved = {}; self.tmp = {}
+        for fd, stream in ((1, sys.__stdout__), (2, sys.__stderr__)):
+            try:
+                if stream is not None: stream.flush()
+                t = tempfile.TemporaryFile(); old = os.dup(fd); os.dup2(t.fileno(), fd); self.saved[fd] = old; self.tmp[fd] = t
+            except (OSError, ValueError, AttributeError): pass
+    def stop(self):
+        out = {1: [], 2: []}
+        for fd, stream in ((1, sys.__stdout__), (2, sys.__stderr__)):
+            old = self.saved.pop(fd, None); t = self.tmp.pop(fd, None)
+            if old is None: continue
+            try:
+                if stream is not None: stream.flush()             # (what this process wrote through the stream object itself: into the file, not out behind the document)
+            except (OSError, ValueError): pass
+            try: os.dup2(old, fd); os.close(old)
+            except OSError: pass
+            try:
+                t.seek(0); out[fd] = [l for l in t.read().decode('utf-8', 'replace').split('\n') if l.strip()][-FD_LINES:]; t.close()
+            except (OSError, ValueError): pass
+        return out[1], out[2]
+
+class _Null:
+    """Where standard error goes once the JSON document is out: nothing may follow it (a message of an exit handler, of a
+    finaliser)."""
+    def write(self, s): return len(s)
+    def flush(self): pass
+    def isatty(self): return False
+
+def quiet_stderr():
+    """After the JSON document of --json: what Python still writes to standard error while the process ends is dropped."""
+    try: sys.stderr.flush()
+    except Exception: pass
+    sys.stderr = _Null()
 
 def sha(path, n=16):
     try:
@@ -160,7 +221,10 @@ def attach(rep, a, ret=None):
         if pl.get('known'):
             rep.ev('bytes', 'debug-information entries: the entries directly below each compilation unit of .debug_info of the linked file before and after (functions, variables, types, the abstract instances of inlined functions - written in the order the compiler first inlines them) were compared with the original as sequences of names: %d -> %d out of place; %s' % (
                 pl['dies'][0], pl['dies'][1], 'held to: ' + ', '.join(pl['held']) if pl.get('held') else 'no unit moved away'), away=list(pl.get('held') or ()))
-            rep.lim('coverage', 'debug-information entries: their order, not their contents (attributes, children, the other debug sections); the same number out of place in another order is said and is no regression')
+            if pl.get('attrs') is not None:
+                rep.ev('bytes', 'debug-information attributes: the attributes of the entries the two files pair (down to parameters, locals, members; DW_AT_inline, types, declaration lines - without addresses, locations, ranges, call sites and the subtree of an inlined call) were compared with the original before and after: %d -> %d rows differ; %s' % (
+                    pl['attrs'][0], pl['attrs'][1], 'held to: ' + ', '.join(pl['attrs_held']) if pl.get('attrs_held') else 'no entry both builds have carries more than before'), away=list(pl.get('attrs_held') or ()))
+            rep.lim('coverage', 'debug-information entries: their order and the attributes of the paired entries that the declarations decide - not what follows from the code (locations, extents, the subtree of an inlined call: the scope trees say that) and not the other debug sections; the same number out of place in another order is said and is no regression; an entry the build before lacked is compared for the first time and is not held against the change')
         rc = (ret.get('rows_changed') or {}) if isinstance(ret, dict) else {}
         if rc.get('known'):
             rep.ev('bytes', 'line rows: for every function the rows of its line table (line and discriminator, each row as often as it is there) were compared with the original before and after the edit - %d function(s) the edit does not touch changed, %d of them farther from the original (a warning, not a rejection); `#line` directives of the edit still in force at a pin: %d (%d of them with the rows of the original behind them, as the line rows of the build say - a note; the others a warning)' % (
@@ -183,7 +247,7 @@ def attach(rep, a, ret=None):
         rep.lim('coverage', 'missing in targets without DWARF is estimated from the address range of user code. Units without .o files are compared linked file against linked file (address words masked by guess)')
         if any((r.get('total') or {}).get('scopes') for r in ret.get('rows') or ()): ev_scopes(rep)
         if any(r.get('link') for r in ret.get('rows') or ()):
-            rep.ev('bytes', 'linked file (-v): SHA-256 of the product and of the original; layout = size of .text, filesz / memsz of the LOAD segments, file offset of the later ones, size of the file; order = the FUNC symbols of both files by address, the fewest that stand at another place among the others; unwind = the entries of .ARM.exidx / .ARM.extab of the functions both have (kind, opcodes, personality routine, the bytes of the table entry); num = per CU what the apply path counts (numbered symbols whose gap differs, or functions out of place in the object)')
+            rep.ev('bytes', 'linked file (-v): SHA-256 of the product and of the original; layout = size of .text, filesz / memsz of the LOAD segments, file offset of the later ones, size of the file; order = the FUNC symbols of both files by address, the fewest that stand at another place among the others; unwind = the entries of .ARM.exidx / .ARM.extab of the functions both have (kind, opcodes, personality routine, the bytes of the table entry); num = per CU what the apply path counts (numbered symbols whose gap differs, or functions out of place in the object - of a name several units define the copy below the FILE symbol of the object, read from one symbol table); line = per CU the functions whose code matches and whose line table differs row by row; names = the numbered local symbols of the symbol table whose name is not the original\'s, per FILE symbol; the stubs of the linker (interworking stubs, veneers) are left out of order and counted apart')
             rep.lim('approx', 'unwind: the handler data of a C++ function is read (call sites, action records, type table, exception specifications): the words that stand for types are compared by the type the slot they point to names - the same types at another address are the same entry -, every other byte as it is; an entry of another form whose whole words differ while the tables stand at other addresses, or a type no symbol names, is counted apart - not shown to be a difference, not shown to be none; order pairs a name that several units define by its turn among them')
         if ret.get('no_build'): rep.lim('coverage', '--no-build: only the existing products of the copy were compared (they may differ from the current sources)')
     elif cmd == 'lint':
@@ -299,6 +363,8 @@ def attach(rep, a, ret=None):
         else: rep.ev('record', 'patterns table of the state DB', db=core.DB if cfg is not None else None)
     elif cmd == 'mcp':
         rep.ev('record', 'each tool call runs the corresponding command in a child process and returns its --json document unchanged; submit_patch is apply-patch --strict')
+    elif cmd == 'help':
+        rep.ev('record', 'the argparse definitions of this version: the first sentence of each help text (`recoder <command> --help` prints the whole text)')
     elif cmd == 'contracts':
         rep.ev('source', 'generated from the argparse definitions and the contracts.CONTRACTS table')
     elif cmd == 'variants':
@@ -346,7 +412,8 @@ def attach(rep, a, ret=None):
         rep.lim('coverage', 'GCC 4.6: <source>.206r.bbro. GCC 4.7 and later: the dump needs -details-blocks (the plain dump has no blocks and edges); the size of a block the log does not name is estimated from its insn patterns (ARM port, ARM and Thumb-2 code); profile feedback and hot / cold partitioning are not followed. The exceptions of connect_traces are learned from the real order of the base dump, so a what-if is most reliable near the base')
     elif cmd == 'dies':
         rep.ev('bytes', 'the entries directly below each compilation unit of .debug_info (DW_TAG children of the unit: functions, the abstract instances of inlined functions, variables, types) were read from both files with pyelftools and compared as sequences of names, unit by unit (paired by DW_AT_name); out of place = the fewest entries that have to move to turn one order into the other, plus the entries one side only has')
-        rep.lim('coverage', 'the order of the entries, not their contents: attributes, the children of an entry (parameters, scopes - `recoder cmp --calls`) and the other debug sections are not compared here; entries of one name in one unit are paired by their turn')
+        rep.ev('bytes', 'the attributes of the entries the two files pair were compared too, each entry with what stands below it (parameters, locals, members, enumerators): a reference by the entry it names, a file number by the file of the line table; left out is what follows from the code - addresses, locations, ranges, the frame base, DW_AT_sibling, the call line and the subtree of an inlined call or a call site, the constant value of a variable')
+        rep.lim('coverage', 'the order of the entries and the attributes the declarations decide: the scopes of the code (`recoder cmp --calls`) and the other debug sections are not compared here; entries of one name in one unit are paired by their turn, entries below an entry by tag and name in their turn - an entry that moved among others of its name is compared with another one')
     elif cmd == 'early':
         rep.ev('diag', 'ipa_reverse_postorder of GCC 4.9 (ipa-utils.c) run on the symbol table of the dump: nodes in dump order, a depth-first search over the caller lists and the aliases, pass 0 from the externally visible functions whose address is not taken, pass 1 from the rest; edges from an always-inline caller to a callee that is not are not followed' + ('; compared with the `;; Function` order of the einline dump' if isinstance(ret, dict) and ret.get('check') else ''))
         rep.lim('approx', 'a simulation of the function of one compiler version (verified: GCC 4.9.3, 177 of 177 functions of a C++ unit, base and variant, and the packaged fixture; GCC 5.4 on the small source of the fixture only). The dump does not print always_inline: `extern inline` functions with a body count as such, others are named with --always. A what-if (--addr / --drop) changes the graph of the dump, not the source: the edit that does it can change more - compile it and check with --einline')
